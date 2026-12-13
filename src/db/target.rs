@@ -7,7 +7,7 @@ use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
     DbError, Engine, Fields, Property, RelationKind, SchemaExport, ServerConfig, Syntax,
-    clickhouse, duckdb, external, mssql, postgres, redis, turso,
+    clickhouse, external, mssql, postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,24 +123,17 @@ impl Target {
     }
 
     /// Whether a profile can have a command print its password at each login.
-    /// Every server login DBDelve performs itself, except MongoDB's: its driver
-    /// redials with the credentials it parsed at connect, so a token would go
-    /// stale under it unseen.
+    /// Every server login DBDelve performs itself.
     pub fn takes_password_command(self) -> bool {
         self.driver == Driver::BuiltIn
             && matches!(
                 self.engine,
-                Engine::Postgres
-                    | Engine::MySql
-                    | Engine::MariaDb
-                    | Engine::SqlServer
-                    | Engine::Redis
-                    | Engine::ClickHouse
+                Engine::Postgres | Engine::SqlServer | Engine::Redis | Engine::ClickHouse
             )
     }
 
     /// A proxy forwards to a server's host and port or an ODBC string's: a
-    /// file has none, and Snowflake's driver dials its account itself.
+    /// file has none.
     pub fn takes_proxy(self) -> bool {
         matches!(
             self.fields(),
@@ -148,13 +141,9 @@ impl Target {
         )
     }
 
-    /// SSM forwards what a proxy does, never MongoDB: its driver redials the
-    /// forward without asking `Tunnel::dial`, and the session manager can
-    /// exit and free the port while the tunnel is still held. A proxy's
-    /// forward is a listener in this process that keeps its port until the
-    /// tunnel drops, which a MongoDB connection does after its runtime.
+    /// SSM forwards what a proxy does.
     pub fn takes_ssm_tunnel(self) -> bool {
-        self.takes_proxy() && self.engine != Engine::MongoDb
+        self.takes_proxy()
     }
 
     /// Whether a profile can carry a startup script: DBDelve's own driver
@@ -258,15 +247,9 @@ impl Target {
     }
 
     /// Whether a relation's rows can be edited on this target at all, which
-    /// is where a view has an edit mode to choose. Snowflake's keys are
-    /// declared and not enforced, so no result of it is editable
-    /// (`QueryResult::edit` is always `None`); Turso's driver names no
-    /// column's table (`docs/agents/engines.md`), so none of its results is
-    /// editable either.
+    /// is where a view has an edit mode to choose.
     pub fn edits_relations(self) -> bool {
         self.edits_rows()
-            && !(matches!(self.driver, Driver::BuiltIn)
-                && matches!(self.engine, Engine::Snowflake | Engine::Turso))
     }
 
     /// Whether a query tab's Apply is shown in the review dialog, as an object
@@ -283,26 +266,13 @@ impl Target {
         self.reviews_query_edits() || (self.row_edits() && self.verifies_applies())
     }
 
-    /// Whether a grid of this target applies its edits in order, one document
-    /// at a time, with no transaction around them: a built-in MongoDB target
-    /// that edits rows. An apply that stops part way has written the statements
-    /// before the one that failed, so those rows leave the draft by their
-    /// identity and the rest is kept (`ResultGrid::drop_applied`), where a
-    /// transactional engine's rolled-back draft is kept whole.
-    pub fn ordered_edits(self) -> bool {
-        matches!(self.driver, Driver::BuiltIn)
-            && self.engine.syntax() == Syntax::Mongo
-            && self.edits_rows()
-    }
-
     /// Whether an edit sent to this target leaves the grid and the draft where
     /// they are until the server answers: the transactional engines
-    /// ([`Self::row_edits`]), whose failure rolls the draft back, and the
-    /// ordered ones ([`Self::ordered_edits`]), whose failure removes from the
-    /// draft what applied. A target that is neither blanks the grid as the send
-    /// starts, which a draft kept behind would be sent twice from.
+    /// ([`Self::row_edits`]), whose failure rolls the draft back. A target that
+    /// is not blanks the grid as the send starts, which a draft kept behind
+    /// would be sent twice from.
     pub fn keeps_edits(self) -> bool {
-        self.row_edits() || self.ordered_edits()
+        self.row_edits()
     }
 
     /// Whether this target is one of the transactional SQL engines dbdelve
@@ -314,8 +284,7 @@ impl Target {
     pub fn row_edits(self) -> bool {
         // ClickHouse reviews a query tab's edits (`reviews_query_edits`): its
         // one-row guard is not in the statement text, so a batch there is not
-        // one the draft can be kept behind. Snowflake and Turso have no
-        // editable row for Row mode to send (`edits_relations`).
+        // one the draft can be kept behind.
         matches!(self.driver, Driver::BuiltIn)
             && self.engine.syntax() == Syntax::Sql
             && self.edits_relations()
@@ -357,7 +326,6 @@ impl Target {
             && match self.engine.syntax() {
                 Syntax::Redis => true,
                 Syntax::Sql => self.reviews_query_edits(),
-                Syntax::Mongo => false,
             }
     }
 
@@ -388,12 +356,6 @@ impl Target {
     /// between, which [`super::Connection::databases`] lists.
     pub fn switches_database(self) -> bool {
         self.abilities().switches_database
-    }
-
-    /// Whether moving the profile onto another database is a `USE` on the
-    /// connection already open rather than a new connection.
-    pub fn switches_database_in_session(self) -> bool {
-        self.abilities().switches_database_in_session
     }
 
     /// Whether a profile picks the schema unqualified names resolve in.
@@ -429,12 +391,6 @@ impl Target {
             (true, false, true) => Levels::DatabaseHoldsObjects,
             (true, false, false) => Levels::DatabaseThenSchema,
         }
-    }
-
-    /// Whether the row count the catalog carries for a table is exact rather
-    /// than the statistics' estimate.
-    pub fn exact_row_estimates(self) -> bool {
-        self.abilities().exact_row_estimates
     }
 
     /// Whether a schema can be drawn as an ER diagram, through
@@ -478,15 +434,8 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
     };
     match engine {
         Engine::Postgres => message == "canceling statement due to user request",
-        Engine::MySql | Engine::MariaDb => message == "Query execution was interrupted",
         Engine::Sqlite => message == "interrupted",
-        Engine::Turso => message == turso::INTERRUPTED,
-        // Followed by what became of the transaction a bracketed batch opened.
-        Engine::DuckDb => message.starts_with(duckdb::INTERRUPTED),
-        // The second is dbdelve's own, a cancel between partitions.
-        Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),
         Engine::SqlServer => message.starts_with(mssql::CANCELLED),
-        Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
         // Nothing built in reaches it.
@@ -535,16 +484,6 @@ pub fn cancel_cost(
              back."
                 .into(),
         ),
-        Engine::Turso if !reads => Some(
-            "If the statement was inside a transaction, Turso will not commit it: the COMMIT \
-             fails and the transaction is rolled back."
-                .into(),
-        ),
-        Engine::DuckDb => Some(
-            "A cancel aborts the transaction it lands in: if one was open, it refuses every \
-             statement until a ROLLBACK, and a COMMIT rolls it back."
-                .into(),
-        ),
         // Redis has no way to stop a command short of ending its session.
         Engine::Redis => Some(
             "A cancel closes the session it lands on: a MULTI or WATCH it held is gone, and the \
@@ -556,14 +495,7 @@ pub fn cancel_cost(
              stays."
                 .into(),
         ),
-        Engine::ClickHouse
-        | Engine::Sqlite
-        | Engine::Turso
-        | Engine::MySql
-        | Engine::MariaDb
-        | Engine::Snowflake
-        | Engine::MongoDb
-        | Engine::Generic => None,
+        Engine::ClickHouse | Engine::Sqlite | Engine::Generic => None,
     }
 }
 
@@ -582,30 +514,26 @@ mod tests {
 
     #[test]
     fn a_proxy_is_offered_wherever_a_host_and_port_are_forwarded() {
-        for engine in [Engine::Postgres, Engine::MongoDb, Engine::ClickHouse] {
+        for engine in [
+            Engine::Postgres,
+            Engine::SqlServer,
+            Engine::ClickHouse,
+            Engine::Redis,
+        ] {
             assert!(Target::built_in(engine).takes_proxy(), "{engine:?}");
+            assert!(Target::built_in(engine).takes_ssm_tunnel(), "{engine:?}");
         }
-        for engine in [Engine::Snowflake, Engine::Sqlite, Engine::DuckDb] {
-            assert!(!Target::built_in(engine).takes_proxy(), "{engine:?}");
-        }
+        assert!(!Target::built_in(Engine::Sqlite).takes_proxy());
         let plugged = Target {
             engine: Engine::Generic,
             driver: Driver::Plugin(odbc()),
         };
         assert!(plugged.takes_proxy());
-        assert!(!Target::built_in(Engine::MongoDb).takes_ssm_tunnel());
     }
 
     #[test]
     fn bytes_are_written_back_only_through_a_built_in_driver_that_spells_them() {
-        let writes = [
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::Turso,
-            Engine::SqlServer,
-        ];
+        let writes = [Engine::Postgres, Engine::Sqlite, Engine::SqlServer];
         for engine in Engine::ALL {
             let built_in = Target::built_in(engine).edits_bytes();
             assert_eq!(built_in, writes.contains(&engine), "{engine:?}");
@@ -630,8 +558,7 @@ mod tests {
         // Verified, so its edits are reviewed; and guarded, so ClickHouse's are.
         assert!(Target::built_in(Engine::Sqlite).reviews_query_apply());
         assert!(Target::built_in(Engine::ClickHouse).reviews_query_apply());
-        // Neither: their query-tab edits stay appended to the buffer.
-        assert!(!Target::built_in(Engine::MongoDb).reviews_query_apply());
+        // Neither: its query-tab edits stay appended to the buffer.
         assert!(!Target::built_in(Engine::Redis).reviews_query_apply());
         let plugin = Target {
             engine: Engine::Postgres,
@@ -647,12 +574,7 @@ mod tests {
                 Target::built_in(engine).row_edits(),
                 matches!(
                     engine,
-                    Engine::Postgres
-                        | Engine::MySql
-                        | Engine::MariaDb
-                        | Engine::Sqlite
-                        | Engine::DuckDb
-                        | Engine::SqlServer
+                    Engine::Postgres | Engine::Sqlite | Engine::SqlServer
                 ),
                 "{engine:?}"
             );
@@ -668,14 +590,10 @@ mod tests {
     }
 
     #[test]
-    fn every_target_that_edits_rows_edits_a_relations_but_snowflake_and_turso() {
+    fn every_target_that_edits_rows_edits_relations() {
         for engine in Engine::ALL {
             let target = Target::built_in(engine);
-            assert_eq!(
-                target.edits_relations(),
-                target.edits_rows() && !matches!(engine, Engine::Snowflake | Engine::Turso),
-                "{engine:?}"
-            );
+            assert_eq!(target.edits_relations(), target.edits_rows(), "{engine:?}");
         }
         let plugin = Target {
             engine: Engine::Postgres,
@@ -685,44 +603,27 @@ mod tests {
     }
 
     #[test]
-    fn only_mongodb_orders_its_edits_and_keeps_them_with_the_transactional_engines() {
+    fn transactional_engines_keep_and_verify_their_edits() {
         for engine in Engine::ALL {
             let target = Target::built_in(engine);
-            // Row mode is offered where edits are kept, and a Row send with no
-            // `Verification` is refused only on a target that verifies: so a
-            // target that keeps its edits must verify them.
             assert!(
                 !target.keeps_edits() || target.verifies_applies(),
-                "{engine:?}"
-            );
-            assert_eq!(
-                target.ordered_edits(),
-                engine == Engine::MongoDb,
                 "{engine:?}"
             );
             assert_eq!(
                 target.keeps_edits(),
                 matches!(
                     engine,
-                    Engine::Postgres
-                        | Engine::MySql
-                        | Engine::MariaDb
-                        | Engine::Sqlite
-                        | Engine::DuckDb
-                        | Engine::SqlServer
-                        | Engine::MongoDb
+                    Engine::Postgres | Engine::Sqlite | Engine::SqlServer
                 ),
                 "{engine:?}"
             );
         }
-        for engine in [Engine::Postgres, Engine::MongoDb] {
-            let plugin = Target {
-                engine,
-                driver: Driver::Plugin(odbc()),
-            };
-            assert!(!plugin.ordered_edits(), "{engine:?}");
-            assert!(!plugin.keeps_edits(), "{engine:?}");
-        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: Driver::Plugin(odbc()),
+        };
+        assert!(!plugin.keeps_edits());
     }
 
     #[test]
@@ -730,14 +631,7 @@ mod tests {
         for engine in Engine::ALL {
             assert_eq!(
                 Target::built_in(engine).keeps_alive(),
-                matches!(
-                    engine,
-                    Engine::Postgres
-                        | Engine::MySql
-                        | Engine::MariaDb
-                        | Engine::SqlServer
-                        | Engine::Redis
-                ),
+                matches!(engine, Engine::Postgres | Engine::SqlServer | Engine::Redis),
                 "{engine:?}"
             );
         }
@@ -774,10 +668,8 @@ mod tests {
                 target.takes_inserts(RelationKind::View),
                 target.copies_ddl(),
                 target.switches_database(),
-                target.switches_database_in_session(),
                 target.picks_schema(),
                 target.catalog_is_per_database(),
-                target.exact_row_estimates(),
                 target.takes_service(),
                 target.draws_diagrams(),
                 target.manages_roles(),
@@ -794,12 +686,12 @@ mod tests {
         }
         assert_eq!(
             Target {
-                engine: Engine::MySql,
+                engine: Engine::SqlServer,
                 driver: Driver::Plugin(plugin),
             }
             .unwritable()
             .unwrap(),
-            "Editing rows through a plugin driver is not supported for MySQL yet, so these rows \
+            "Editing rows through a plugin driver is not supported for SQL Server yet, so these rows \
              are read-only."
         );
         assert_eq!(
@@ -813,12 +705,12 @@ mod tests {
     }
 
     #[test]
-    fn roles_are_listed_on_postgres_mysql_and_mariadb_and_managed_only_on_postgres() {
+    fn roles_are_listed_and_managed_only_on_postgres() {
         for engine in Engine::ALL {
             let target = Target::built_in(engine);
             assert_eq!(
                 target.lists_roles(),
-                matches!(engine, Engine::Postgres | Engine::MySql | Engine::MariaDb),
+                engine == Engine::Postgres,
                 "{engine:?}"
             );
             assert_eq!(
@@ -905,8 +797,6 @@ mod tests {
             taking,
             [
                 Engine::Postgres,
-                Engine::MySql,
-                Engine::MariaDb,
                 Engine::ClickHouse,
                 Engine::SqlServer,
                 Engine::Redis,
@@ -923,12 +813,10 @@ mod tests {
     fn each_target_has_the_levels_its_abilities_give() {
         for engine in Engine::ALL {
             let levels = match engine {
-                Engine::Postgres | Engine::SqlServer | Engine::Snowflake | Engine::DuckDb => {
-                    Levels::DatabaseThenSchema
-                }
-                Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
-                Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
-                Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,
+                Engine::Postgres | Engine::SqlServer => Levels::DatabaseThenSchema,
+                Engine::ClickHouse => Levels::DatabaseIsSchema,
+                Engine::Redis => Levels::DatabaseHoldsObjects,
+                Engine::Sqlite | Engine::Generic => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");
             // A plugin has none of the abilities whatever dialect it speaks.

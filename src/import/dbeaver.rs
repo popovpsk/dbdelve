@@ -11,12 +11,10 @@ use std::{
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::Value;
 
-use super::{
-    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
-};
+use super::{Imported, Report, Skipped, client_certificate, port, root_certificate};
 use crate::{
     db::{
-        ConnectionConfig, Engine, ServerConfig, SshTunnel, SslMode,
+        ConnectionConfig, ServerConfig, SshTunnel, SslMode,
         proxy::{Proxy, ProxyKind},
     },
     store,
@@ -171,15 +169,6 @@ fn target(provider: &str, driver: &str) -> Result<Target, String> {
     match provider {
         // Redshift, Timescale, CockroachDB and the rest are drivers under it.
         "postgresql" => Ok(Target::Server(ConnectionConfig::postgres)),
-        // DBeaver files its MariaDB driver under the MySQL provider too.
-        "mysql" if driver.eq_ignore_ascii_case("mariadb") => {
-            Ok(Target::Server(ConnectionConfig::MariaDb))
-        }
-        "mysql" => Ok(Target::Server(ConnectionConfig::MySql)),
-        "mariadb" => Ok(Target::Server(ConnectionConfig::MariaDb)),
-        // Only DBeaver's paid editions have MongoDB, and this is the provider
-        // id its documentation gives; it is unverified against a real file.
-        "mongodb" => Ok(Target::Server(mongo)),
         // The id of DBeaver's ClickHouse plugin, from its source and unverified
         // against a real file.
         "clickhouse" => Ok(Target::Server(ConnectionConfig::ClickHouse)),
@@ -190,7 +179,6 @@ fn target(provider: &str, driver: &str) -> Result<Target, String> {
             Err("Sybase isn't supported".into())
         }
         "sqlserver" | "mssql" => Ok(Target::Server(ConnectionConfig::SqlServer)),
-        "snowflake" => Err("DBDelve's Snowflake signs in with a key file only".into()),
         "oracle" => Err("Oracle isn't supported".into()),
         "generic" => Err(format!("{driver} isn't supported")),
         other => Err(format!("{other} isn't supported")),
@@ -238,7 +226,7 @@ fn import(
                 .or_else(|| field("password"))
                 .unwrap_or_default();
             let mut config = if by_url {
-                from_jdbc(url.as_deref().unwrap_or_default(), &user, &password, engine)?
+                from_jdbc(url.as_deref().unwrap_or_default(), &user, &password)?
             } else {
                 engine(ServerConfig {
                     host: field("host").ok_or("it has no host")?,
@@ -252,15 +240,6 @@ fn import(
             let clickhouse = matches!(config, ConnectionConfig::ClickHouse(_));
             let microsoft = matches!(config, ConnectionConfig::SqlServer(_))
                 && !driver.to_ascii_lowercase().contains("jtds");
-            if matches!(config, ConnectionConfig::MongoDb(_))
-                && configuration["properties"]
-                    .as_object()
-                    .is_some_and(|properties| !properties.is_empty())
-            {
-                // Which of them are MongoDB's options, and how DBeaver
-                // spells them, is unverified, so none are carried over.
-                notes.push("driver properties left off".into());
-            }
             let target = config.target();
             if let Some(server) = config.server_mut() {
                 let ssh_login =
@@ -312,24 +291,16 @@ fn import(
     })
 }
 
-/// The three JDBC URLs that are the same URL as DBDelve's once `jdbc:` is
-/// off. The user and password go in from the credentials file, which is where
-/// DBeaver keeps them even for a URL connection.
-fn from_jdbc(
-    url: &str,
-    user: &str,
-    password: &str,
-    engine: fn(ServerConfig) -> ConnectionConfig,
-) -> Result<ConnectionConfig, String> {
+/// The JDBC URL that is the same URL as DBDelve's once `jdbc:` is off. The
+/// user and password go in from the credentials file, which is where DBeaver
+/// keeps them even for a URL connection.
+fn from_jdbc(url: &str, user: &str, password: &str) -> Result<ConnectionConfig, String> {
     const UNREADABLE: &str = "only a JDBC URL, which DBDelve can't read for this database";
-    if engine(ServerConfig::default()).engine() == Engine::MongoDb {
-        return mongo_url(url, user, password);
-    }
     let url = match url
         .strip_prefix("jdbc:")
         .and_then(|url| url.split_once("://"))
     {
-        Some(("postgresql" | "mysql" | "mariadb", _)) => url["jdbc:".len()..].to_string(),
+        Some(("postgresql", _)) => url["jdbc:".len()..].to_string(),
         _ => return Err(UNREADABLE.into()),
     };
     let mut url = url::Url::parse(&url).map_err(|error| error.to_string())?;
@@ -342,18 +313,6 @@ fn from_jdbc(
         _ = url.set_username("user");
     }
     let mut config = ConnectionConfig::from_url(url.as_str())?;
-    // The driver says which of the two it is; a MariaDB driver is as often
-    // given a `jdbc:mysql://` URL as the other way round.
-    if matches!(
-        (config.engine(), engine(ServerConfig::default()).engine()),
-        (
-            Engine::MySql | Engine::MariaDb,
-            Engine::MySql | Engine::MariaDb
-        )
-    ) && let Some(server) = config.server()
-    {
-        config = engine(server.clone());
-    }
     if let Some(server) = config.server_mut() {
         if fill_user {
             server.user = user.to_string();
@@ -681,61 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mongodb_connection_takes_its_fields_and_login_like_the_others() {
-        let mongo = imported(
-            connection("mongodb", "mongo", manual("db.example.com", "27018", "app")),
-            Some(login("alice", "s3cret")),
-        )
-        .unwrap();
-        let ConnectionConfig::MongoDb(config) = &mongo.config else {
-            panic!("{:?}", mongo.config)
-        };
-        assert_eq!(
-            (
-                config.server.host.as_str(),
-                config.server.port,
-                config.server.database.as_str()
-            ),
-            ("db.example.com", Some(27018), "app")
-        );
-        assert_eq!(
-            (config.server.user.as_str(), config.server.password.as_str()),
-            ("alice", "s3cret")
-        );
-        assert!(!config.srv);
-        assert!(mongo.notes.is_empty(), "{:?}", mongo.notes);
-    }
-
-    #[test]
-    fn a_mongodb_url_connection_reads_srv_and_options_and_takes_the_login_from_credentials() {
-        let url = json!({
-            "url": "mongodb+srv://cluster0.example.mongodb.net/app?authSource=admin&tls=true",
-            "configurationType": "URL",
-        });
-        let mongo = imported(connection("mongodb", "mongo", url), None).unwrap();
-        let ConnectionConfig::MongoDb(config) = &mongo.config else {
-            panic!("{:?}", mongo.config)
-        };
-        assert!(config.srv);
-        assert_eq!(config.server.host, "cluster0.example.mongodb.net");
-        assert_eq!(config.options, "authSource=admin");
-        assert_eq!(config.server.sslmode, SslMode::VerifyFull);
-
-        let jdbc = json!({ "url": "jdbc:mongodb://h:27017/app", "configurationType": "URL" });
-        assert!(imported(connection("mongodb", "mongo", jdbc), None).is_ok());
-        let wrong = json!({ "url": "jdbc:postgresql://h/app", "configurationType": "URL" });
-        assert!(imported(connection("mongodb", "mongo", wrong), None).is_err());
-    }
-
-    #[test]
-    fn mongodb_driver_properties_are_left_off_and_said() {
-        let mut configuration = manual("h", "27017", "app");
-        configuration["properties"] = json!({ "authSource": "admin" });
-        let mongo = imported(connection("mongodb", "mongo", configuration), None).unwrap();
-        assert_eq!(mongo.notes, ["driver properties left off"]);
-    }
-
-    #[test]
     fn credentials_decrypt_with_dbeavers_key() {
         let credentials = json!({ "id": login("alice", "s3cret") });
         let encrypted = encrypt(credentials.to_string().as_bytes());
@@ -756,9 +660,6 @@ mod tests {
         use crate::db::Engine;
         assert_eq!(engine("postgresql", "postgres-jdbc"), Ok(Engine::Postgres));
         assert_eq!(engine("postgresql", "redshift"), Ok(Engine::Postgres));
-        assert_eq!(engine("mysql", "mysql8"), Ok(Engine::MySql));
-        assert_eq!(engine("mysql", "mariaDB"), Ok(Engine::MariaDb));
-        assert_eq!(engine("mariadb", "mariaDB"), Ok(Engine::MariaDb));
         assert_eq!(engine("sqlserver", "microsoft"), Ok(Engine::SqlServer));
         assert_eq!(engine("mssql", "jtds"), Ok(Engine::SqlServer));
         assert_eq!(
@@ -766,10 +667,6 @@ mod tests {
             Err("Sybase isn't supported".into())
         );
         assert_eq!(engine("mssql", "sypase_jconnect").ok(), None);
-        assert_eq!(
-            engine("snowflake", "snowflake"),
-            Err("DBDelve's Snowflake signs in with a key file only".into())
-        );
         assert_eq!(
             engine("oracle", "oracle_thin"),
             Err("Oracle isn't supported".into())
@@ -810,10 +707,14 @@ mod tests {
 
     #[test]
     fn the_plain_login_in_data_sources_is_the_fallback() {
-        let mut configuration = manual("h", "3306", "app");
+        let mut configuration = manual("h", "5432", "app");
         configuration["user"] = json!("root");
         configuration["password"] = json!("pw");
-        let imported = imported(connection("mysql", "mysql8", configuration), None).unwrap();
+        let imported = imported(
+            connection("postgresql", "postgres-jdbc", configuration),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             (
                 server(&imported).user.as_str(),
@@ -863,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn url_connections_read_postgres_mysql_and_mariadb_urls() {
+    fn url_connections_read_postgres_urls() {
         let by_url_driver = |provider: &str, driver: &str, url: &str| {
             imported(
                 connection(
@@ -893,14 +794,6 @@ mod tests {
             ),
             ("db.example.com", Some(5433), "app", "a@b", "p")
         );
-        let ConnectionConfig::MySql(mysql) = by_url("mysql", "jdbc:mysql://h:3306/app").unwrap()
-        else {
-            panic!("not MySQL");
-        };
-        assert_eq!(
-            (mysql.user.as_str(), mysql.database.as_str()),
-            ("a@b", "app")
-        );
         let encoded = imported(
             connection(
                 "postgresql",
@@ -917,15 +810,6 @@ mod tests {
             ),
             ("a%40b", "p%41ss")
         );
-        // The driver wins over the URL's scheme for the MySQL family.
-        assert!(matches!(
-            by_url_driver("mysql", "mariaDB", "jdbc:mysql://h/app"),
-            Ok(ConnectionConfig::MariaDb(_))
-        ));
-        assert!(matches!(
-            by_url_driver("mysql", "mysql8", "jdbc:mariadb://h/app"),
-            Ok(ConnectionConfig::MySql(_))
-        ));
         assert_eq!(
             by_url("sqlserver", "jdbc:sqlserver://h;databaseName=app"),
             Err("only a JDBC URL, which DBDelve can't read for this database".into())
@@ -1222,24 +1106,6 @@ mod tests {
                 json!({ "sslmode": "verify-full" })
             ),
             (VerifyFull, vec![])
-        );
-        assert_eq!(
-            ssl("mysql", "mysql8", json!({ "sslMode": "VERIFY_IDENTITY" })),
-            (VerifyFull, vec![])
-        );
-        assert_eq!(
-            ssl(
-                "mysql",
-                "mysql8",
-                json!({ "useSSL": "true", "requireSSL": "true" })
-            ),
-            (
-                Prefer,
-                vec![
-                    "driver property useSSL left off".to_string(),
-                    "driver property requireSSL left off".to_string(),
-                ]
-            )
         );
         assert_eq!(
             ssl("postgresql", "postgres-jdbc", json!({})),

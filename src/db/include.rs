@@ -830,9 +830,8 @@ mod tests {
             "dbdelve_archive",
             "dbdelve_dev",
             "information_schema",
-            "mysql",
-            "performance_schema",
-            "sys",
+            "INFORMATION_SCHEMA",
+            "system",
         ];
         let shown = |entries: &[&str], own: Option<&str>| {
             Include::from_stored(text(entries), Vec::new()).resolve(
@@ -841,7 +840,7 @@ mod tests {
                 None,
             )
         };
-        let engine = Engine::MySql;
+        let engine = Engine::ClickHouse;
 
         assert_eq!(
             shown(&["dbdelve_arch*"], None).matched_databases(&listed(&server, None), engine),
@@ -866,9 +865,9 @@ mod tests {
             "each listed spelling, in the server's order"
         );
         assert_eq!(
-            shown(&["dbdelve_arch*"], Some("mysql"))
-                .matched_databases(&listed(&server, Some("mysql")), engine),
-            Some((text(&["dbdelve_archive", "mysql"]), 1)),
+            shown(&["dbdelve_arch*"], Some("system"))
+                .matched_databases(&listed(&server, Some("system")), engine),
+            Some((text(&["dbdelve_archive", "system"]), 1)),
             "a system database the session is on is still its own"
         );
     }

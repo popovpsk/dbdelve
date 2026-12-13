@@ -200,11 +200,6 @@ pub enum Source {
     Owner(Option<String>),
     /// A grant to the role itself.
     Direct,
-    /// A grant on every database of the server, `*.*`.
-    Global,
-    /// A grant on every database whose name matches a `LIKE` pattern, as
-    /// the grant spells it.
-    Pattern(String),
     /// A grant to a role it inherits from: the grantee, not every role on
     /// the way to it.
     Via(String),
@@ -225,8 +220,6 @@ impl Source {
             Self::Owner(None) => "owner".into(),
             Self::Owner(Some(role)) => format!("owner, as {role}"),
             Self::Direct => "direct".into(),
-            Self::Global => "global, *.*".into(),
-            Self::Pattern(pattern) => format!("through {pattern}"),
             Self::Via(role) => format!("through {role}"),
             Self::Public => "PUBLIC".into(),
             Self::Predefined(roles) => roles.clone(),
@@ -241,12 +234,10 @@ impl Source {
             Self::Superuser => 0,
             Self::Owner(_) => 1,
             Self::Direct => 2,
-            Self::Global => 3,
-            Self::Pattern(_) => 4,
-            Self::Via(_) => 5,
-            Self::Predefined(_) => 6,
-            Self::Public => 7,
-            Self::Implicit => 8,
+            Self::Via(_) => 3,
+            Self::Predefined(_) => 4,
+            Self::Public => 5,
+            Self::Implicit => 6,
         }
     }
 }
@@ -524,48 +515,12 @@ pub fn set_login(name: &str, login: bool) -> String {
 /// it removes. `connected` is the user the connection signs in as: an
 /// account of that user gets a warning line, never a refusal.
 pub fn drop_text(
-    engine: Engine,
+    _engine: Engine,
     role: &Role,
     connected: Option<&str>,
     databases: &[String],
 ) -> String {
-    match engine {
-        Engine::MySql | Engine::MariaDb => drop_account_text(role, connected),
-        _ => drop_role_text(role, connected, databases),
-    }
-}
-
-/// [`drop_text`] for a MySQL or MariaDB account.
-fn drop_account_text(role: &Role, connected: Option<&str>) -> String {
-    let flat = |text: &str| text.replace(['\n', '\r'], " ");
-    let account = super::mysql_roles::Account::parse(&role.name);
-    let quoted = account.quoted();
-    let named = flat(&quoted);
-    let login = role.login || role.deactivated();
-    let mut lines = vec![match login {
-        true => format!(
-            "-- DROP USER removes {named} and every grant it holds; what it created stays, and a view, routine, trigger or event it is the DEFINER of fails until another definer is set."
-        ),
-        false => format!(
-            "-- DROP ROLE removes {named} and every grant it holds, from each account it was granted to as well."
-        ),
-    }];
-    if let Some(user) = connected.filter(|user| *user == account.user) {
-        lines.push(format!(
-            "-- Warning: this connection signs in as {}, which may be this account: dropping it locks this login out.",
-            flat(user)
-        ));
-    }
-    if role.superuser {
-        lines.push(format!(
-            "-- Warning: {named} holds every privilege: dropping it removes everything it can do."
-        ));
-    }
-    lines.push(match login {
-        true => format!("DROP USER {quoted};"),
-        false => format!("DROP ROLE {quoted};"),
-    });
-    lines.join("\n")
+    drop_role_text(role, connected, databases)
 }
 
 /// The statements that drop `role`, for Copy DROP ROLE: text for the
@@ -1532,69 +1487,6 @@ mod tests {
             "{root}"
         );
         assert!(root.contains("TO \"ana\";"));
-    }
-
-    #[test]
-    fn a_mysql_login_is_dropped_as_its_quoted_account() {
-        let text = drop_text(
-            Engine::MySql,
-            &plain_role("o'k@corp@%", false),
-            Some("root"),
-            &["shop".to_string()],
-        );
-        assert_eq!(
-            text,
-            "-- DROP USER removes 'o''k@corp'@'%' and every grant it holds; what it created stays, and a view, routine, trigger or event it is the DEFINER of fails until another definer is set.\n\
-             DROP USER 'o''k@corp'@'%';"
-        );
-        let own = drop_text(
-            Engine::MySql,
-            &plain_role("root@localhost", true),
-            Some("root"),
-            &[],
-        );
-        assert!(
-            own.contains("-- Warning: this connection signs in as root, which may be"),
-            "{own}"
-        );
-        assert!(own.contains("-- Warning: 'root'@'localhost' holds every privilege"));
-        assert!(own.ends_with("\nDROP USER 'root'@'localhost';"), "{own}");
-    }
-
-    #[test]
-    fn a_mysql_role_and_a_mariadb_role_are_dropped_as_roles() {
-        let role = |name: &str| Role {
-            login: false,
-            has_password: Some(false),
-            ..plain_role(name, false)
-        };
-        let mysql = drop_text(Engine::MySql, &role("app_read@%"), None, &[]);
-        assert!(
-            mysql.starts_with("-- DROP ROLE removes 'app_read'@'%'"),
-            "{mysql}"
-        );
-        assert!(mysql.ends_with("\nDROP ROLE 'app_read'@'%';"), "{mysql}");
-        let mariadb = drop_text(Engine::MariaDb, &role("o'k"), Some("x"), &[]);
-        assert_eq!(mariadb.lines().count(), 2, "{mariadb}");
-        assert!(mariadb.ends_with("\nDROP ROLE 'o''k';"), "{mariadb}");
-        let postgres = drop_text(Engine::Postgres, &role("ana"), None, &[]);
-        assert_eq!(postgres, drop_role_text(&role("ana"), None, &[]));
-    }
-
-    #[test]
-    fn a_mysql_account_name_cannot_end_the_comment_it_sits_in() {
-        let text = drop_text(
-            Engine::MySql,
-            &plain_role("a\nb@%", false),
-            Some("a\nb"),
-            &[],
-        );
-        let comments = text
-            .lines()
-            .take_while(|line| line.starts_with("--"))
-            .count();
-        assert_eq!(comments, 2, "{text}");
-        assert!(text.ends_with("DROP USER 'a\nb'@'%';"), "{text}");
     }
 
     #[test]

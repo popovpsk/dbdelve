@@ -11,7 +11,7 @@ use crate::db::{
     RoutineKind, Schema, SelectTop, Shown, Syntax, Target, Truncate,
 };
 use crate::fuzzy::{Fuzzy, Query};
-use crate::{mql, redis_cmd};
+use crate::redis_cmd;
 
 /// The row counts a preview can be asked for besides none at all, and the one
 /// it opens with. The grid shows which one is in effect.
@@ -1441,7 +1441,6 @@ pub fn preview_sql(
 ) -> String {
     match engine.syntax() {
         Syntax::Sql => sql_preview(engine.spec(), schema, relation, filter, limit, offset),
-        Syntax::Mongo => mql::browse::find_preview(relation, filter, limit, offset),
         // No limit or offset to write: see `Engine::pages`.
         Syntax::Redis => redis_cmd::browse::preview(filter),
     }
@@ -1486,7 +1485,6 @@ pub fn select_top_sql(engine: Engine, schema: &str, relation: &str) -> Option<St
                 }
             }
         }
-        Syntax::Mongo => mql::browse::find_preview(relation, "", Some(100), 0),
         Syntax::Redis => return None,
     })
 }
@@ -1500,7 +1498,6 @@ pub fn drop_sql(
     kind: RelationKind,
 ) -> Option<String> {
     let keyword = match (engine.syntax(), kind) {
-        (Syntax::Mongo, _) => return Some(format!("{}.drop()", mql::browse::handle(relation))),
         (Syntax::Redis, _) => return None,
         (Syntax::Sql, RelationKind::Table | RelationKind::PartitionedTable) => "TABLE",
         (Syntax::Sql, RelationKind::View) => "VIEW",
@@ -1513,7 +1510,6 @@ pub fn drop_sql(
         }
         (Syntax::Sql, RelationKind::ForeignTable) => match engine.spec().sql.foreign_table {
             ForeignTable::Foreign => "FOREIGN TABLE",
-            ForeignTable::External => "EXTERNAL TABLE",
             ForeignTable::Table => "TABLE",
         },
     };
@@ -1530,7 +1526,6 @@ pub fn truncate_sql(engine: Engine, schema: &str, relation: &str) -> String {
             Truncate::Truncate => format!("TRUNCATE TABLE {qualified};"),
             Truncate::DeleteFrom => format!("DELETE FROM {qualified};"),
         },
-        Syntax::Mongo => format!("{}.deleteMany({{}})", mql::browse::handle(relation)),
         Syntax::Redis => "FLUSHDB".into(),
     }
 }
@@ -1576,7 +1571,7 @@ pub fn open_row_sql<'a>(
 ) -> Option<String> {
     match engine.syntax() {
         Syntax::Redis => redis_cmd::browse::read(cell("key")?, cell("type")?, rows),
-        Syntax::Sql | Syntax::Mongo => None,
+        Syntax::Sql => None,
     }
 }
 
@@ -1594,7 +1589,6 @@ pub fn probe_sql(engine: Engine, schema: &str, relation: &str, filter: &str) -> 
 pub fn count_sql(engine: Engine, schema: &str, relation: &str, filter: &str) -> String {
     match engine.syntax() {
         Syntax::Sql => sql_count(engine.spec(), schema, relation, filter),
-        Syntax::Mongo => mql::browse::count_documents(relation, filter),
         Syntax::Redis => redis_cmd::browse::count(filter),
     }
 }
@@ -1630,9 +1624,8 @@ mod tests {
     fn a_count_counts_what_the_preview_pages_through_and_passes_both_gates() {
         for (engine, aggregate) in [
             (Engine::Postgres, "COUNT(*)"),
-            (Engine::MySql, "COUNT(*)"),
             (Engine::Sqlite, "COUNT(*)"),
-            (Engine::Snowflake, "COUNT(*)"),
+            (Engine::ClickHouse, "COUNT(*)"),
             // An `int` past 2^31 rows anywhere else.
             (Engine::SqlServer, "COUNT_BIG(*)"),
         ] {
@@ -1672,9 +1665,8 @@ mod tests {
     fn a_probe_passes_the_select_gate_and_pages_on_every_engine() {
         for engine in [
             Engine::Postgres,
-            Engine::MySql,
             Engine::Sqlite,
-            Engine::Snowflake,
+            Engine::ClickHouse,
             Engine::SqlServer,
         ] {
             let probe = probe_sql(engine, "public", "orders", "account_id = 7");
@@ -3118,53 +3110,6 @@ mod tests {
         ids
     }
 
-    #[test]
-    fn a_duckdb_sequence_reaches_a_sequences_category_of_its_own() {
-        use crate::db::{CancelToken, Connection, ConnectionConfig, DUCKDB_IN_MEMORY, Fetch};
-        let connection =
-            Connection::open(ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0)).unwrap();
-        connection
-            .query(
-                "CREATE TABLE t (id INTEGER); CREATE SEQUENCE s;",
-                &CancelToken::default(),
-                Fetch::default(),
-            )
-            .unwrap();
-        let mut catalog = connection.catalog(&crate::db::Shown::everything()).unwrap();
-        catalog.merge(
-            connection
-                .routines(&crate::db::Shown::everything())
-                .unwrap(),
-        );
-
-        let tree = tree(&catalog, "");
-        let ids = row_ids(&tree.items);
-        assert!(
-            ids.contains(&"category-Sequences-main".to_string()),
-            "{ids:?}"
-        );
-        let id = "sequence-main\0s";
-        assert!(ids.contains(&id.to_string()), "{ids:?}");
-        let sequences = tree
-            .items
-            .iter()
-            .flat_map(|schema| &schema.children)
-            .find(|category| category.id == "category-Sequences-main")
-            .expect("the category is in the schema");
-        assert_eq!(
-            sequences
-                .children
-                .iter()
-                .map(|row| &*row.id)
-                .collect::<Vec<_>>(),
-            [id]
-        );
-        let leaf = tree.leaves[id];
-        assert_eq!(leaf.kind, ObjectKind::Sequence);
-        assert!(matches!(leaf.target, ExplorerTarget::Sequence { .. }));
-        assert_eq!(leaf.size, None);
-    }
-
     fn sequence(schema: &str, name: &str) -> Member {
         Member::Object(ObjectRef {
             database: None,
@@ -3244,8 +3189,12 @@ mod tests {
     #[test]
     fn a_flagged_target_with_no_sequence_shows_no_sequences_category_and_a_schema_of_only_sequences_is_listed()
      {
-        // DuckDB lists sequences, and this schema of its has none.
-        assert!(Target::built_in(Engine::DuckDb).abilities().lists_sequences);
+        // Postgres lists sequences, and this schema of its has none.
+        assert!(
+            Target::built_in(Engine::Postgres)
+                .abilities()
+                .lists_sequences
+        );
         let ids = row_ids(&tree(&catalog(), "").items);
         assert!(ids.iter().all(|id| !id.starts_with("category-Sequences-")));
 
@@ -3274,16 +3223,12 @@ mod tests {
             r#"SELECT TOP 100 * FROM "dbo"."t""#
         );
         assert_eq!(
-            select_top_sql(Engine::MySql, "db", "t").unwrap(),
+            select_top_sql(Engine::ClickHouse, "db", "t").unwrap(),
             "SELECT * FROM `db`.`t` LIMIT 100"
         );
         assert_eq!(
             drop_sql(Engine::Postgres, "public", "v", RelationKind::View).unwrap(),
             r#"DROP VIEW "public"."v";"#
-        );
-        assert_eq!(
-            drop_sql(Engine::Snowflake, "S", "e", RelationKind::ForeignTable).unwrap(),
-            r#"DROP EXTERNAL TABLE "S"."e";"#
         );
         assert_eq!(
             drop_sql(Engine::ClickHouse, "db", "d", RelationKind::Dictionary).unwrap(),
@@ -3292,14 +3237,6 @@ mod tests {
         assert_eq!(
             truncate_sql(Engine::Sqlite, "main", "t"),
             r#"DELETE FROM "main"."t";"#
-        );
-        assert_eq!(
-            drop_sql(Engine::MongoDb, "db", "c", RelationKind::Table).unwrap(),
-            r#"db.getCollection("c").drop()"#
-        );
-        assert_eq!(
-            truncate_sql(Engine::MongoDb, "db", "c"),
-            r#"db.getCollection("c").deleteMany({})"#
         );
     }
 
@@ -3385,7 +3322,7 @@ mod tests {
         );
         assert_eq!(
             preview_sql(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "dbdelve_dev",
                 "accounts",
                 "`state` = 'ok'",
@@ -3412,7 +3349,7 @@ mod tests {
         // Byte-identical, per engine, with and without a page offset. Every
         // preview dbdelve has ever run is this statement, and a stray space or a
         // bare WHERE would change what the gate and `with_order_by` read back.
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::ClickHouse, Engine::Sqlite] {
             let qualified = engine.qualified("public", "accounts");
             assert_eq!(
                 preview_sql(engine, "public", "accounts", "", Some(1_000), 0),

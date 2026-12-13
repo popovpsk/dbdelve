@@ -36,17 +36,6 @@ fn explains_per_engine() {
                 "delete",
                 sql::delete_row(engine, schema, relation, &[("id", "7")], &types).unwrap(),
             )),
-            Syntax::Mongo => {
-                let c = r#"db.getCollection("accounts")"#;
-                bases.extend([
-                    (
-                        "out stage",
-                        format!(r#"{c}.aggregate([{{"$out": "copy"}}])"#),
-                    ),
-                    ("delete one", format!("{c}.deleteOne({{_id: 1}})")),
-                    ("insert one", format!("{c}.insertOne({{a: 1}})")),
-                ]);
-            }
             Syntax::Redis => {}
         }
         for mode in ExplainMode::ALL {
@@ -110,15 +99,6 @@ fn formats_per_engine() {
         ("go with count", "select 1\ngo 5\nselect 2"),
         ("go inline", "select 1 GO"),
     ];
-    let mongo_texts = [
-        ("find", r#"db.getCollection("a").find({a:1,b:{$gt:2}})"#),
-        (
-            "multi-line find",
-            "db.getCollection(\"a\")\n  .find({a:1,\n b:{$gt:2}})\n  .limit(5)",
-        ),
-        ("unterminated", "db.getCollection(\"a\").find({"),
-        ("empty", ""),
-    ];
     let redis_texts = [("get", "GET k"), ("empty", "")];
     let mut out = String::new();
     for engine in Engine::ALL {
@@ -130,7 +110,6 @@ fn formats_per_engine() {
                 }
                 texts
             }
-            Syntax::Mongo => mongo_texts.to_vec(),
             Syntax::Redis => redis_texts.to_vec(),
         };
         for (case, text) in texts {

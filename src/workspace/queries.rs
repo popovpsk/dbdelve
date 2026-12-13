@@ -2292,16 +2292,9 @@ impl Workspace {
             });
         // An edit sent to a transactional SQL engine leaves the grid and the
         // draft where they are until the server answers, so a refusal or a
-        // failure costs the user nothing. So does a verified one sent to an
-        // ordered target, MongoDB, whose batch has no transaction: what failed
-        // part way there has applied some of the draft, and the landing
-        // removes exactly those rows from it by identity
-        // (`ResultGrid::drop_applied`), so the kept draft is never sent twice
-        // (`keeps_draft`).
+        // failure costs the user nothing.
         let kept = edit && keeps_draft(target, verification.is_some());
-        // Whether a failed apply of this target has written the statements before
-        // the one that failed (`Target::ordered_edits`).
-        let ordered = target.ordered_edits();
+        let ordered = false;
         // A relation's Delete row over selected rows holds no draft for what
         // an ordered apply wrote before it stopped to leave, so the rows are
         // read again instead, or the deleted ones would stay on screen.
@@ -2618,9 +2611,7 @@ impl Workspace {
         let explained = explain
             .map(|mode| {
                 let prefix = engine.explain_prefix(mode).unwrap_or_default();
-                let suffix = engine.explain_suffix(mode);
-                let bare = sql.strip_prefix(prefix).unwrap_or(&sql);
-                bare.strip_suffix(suffix).unwrap_or(bare).to_string()
+                sql.strip_prefix(prefix).unwrap_or(&sql).to_string()
             })
             .or(typed.map(|_| sql.clone()));
         if let Tab::Query(query) = tab
@@ -2685,17 +2676,6 @@ impl Workspace {
             leaves.transaction = leaves
                 .transaction
                 .or_else(|| sql::transaction_uncertain(engine, text).then_some(true));
-            // MySQL's `autocommit` turned on commits only from off: from on,
-            // a `START TRANSACTION`'s writes are still pending after it.
-            if leaves.transaction == Some(false)
-                && !profile.autocommit_off
-                && sql::ends_by_autocommit_alone(engine, text)
-            {
-                leaves.transaction = None;
-            }
-            if let Some(on) = sql::autocommit_assigned(engine, text) {
-                profile.autocommit_off = !on;
-            }
             // An end that opens the next transaction behind it, as Manual's
             // Commit sends it, keeps the record until it lands too: if its
             // end fails, the transaction the record lists can still be open.
@@ -2852,11 +2832,8 @@ impl Workspace {
         // database shares. An edit of dbdelve's is refused while one is open
         // (`Profile::bound_write_refusal`), and the user's statements go on
         // running as typed; the upgrade is a session of the tab's own.
-        // Not a MySQL statement that commits implicitly, which moves the
-        // session as freely as anything else and must run where it is bound.
-        let ends_transaction = binding.is_some()
-            && sql::leaves(engine, &sql).transaction == Some(false)
-            && (!sql::implicitly_commits(engine) || sql::ends_transaction(engine, &sql));
+        let ends_transaction =
+            binding.is_some() && sql::leaves(engine, &sql).transaction == Some(false);
         let bound_db = binding.as_ref().map(|binding| binding.database.clone());
         // A `USE` or `SET` in a bound tab is undone, not rewritten: the
         // binding stays what the tab was opened for, and the next run puts the
@@ -4759,14 +4736,8 @@ fn verified_result(
             rows_affected: Some(affected),
             ..QueryResult::default()
         }),
-        // An ordered target's failure after its first write is told with what
-        // applied (`verified_message`); every other is the driver's own words.
         ApplyOutcome::Failed { stage, error }
-            if !(ordered
-                && matches!(
-                    stage,
-                    ApplyStage::Write(_) | ApplyStage::Unanswered(_) | ApplyStage::Concern(_)
-                )) =>
+            if !(ordered && matches!(stage, ApplyStage::Write(_))) =>
         {
             Err(error)
         }
@@ -4779,51 +4750,28 @@ fn verified_result(
 
 /// Whether an edit sent to `target` leaves the grid and its draft in place
 /// until the server answers. A transactional engine's failure rolls the whole
-/// batch back (`Target::row_edits`). An ordered target's (MongoDB's) failure
-/// leaves the statements before it applied, and only a `verified` apply says
-/// which, for the landing to take them out of the draft: a query tab's
-/// unverified batch there is not kept, or its next Apply would send again
-/// what already landed.
-fn keeps_draft(target: Target, verified: bool) -> bool {
-    target.row_edits() || (target.ordered_edits() && verified)
+/// batch back (`Target::row_edits`).
+fn keeps_draft(target: Target, _verified: bool) -> bool {
+    target.row_edits()
 }
 
 /// Whether nobody can know what `outcome` left on the server: a `COMMIT` with
-/// no answer, or on an ordered target, which has no transaction to undo it, a
-/// write nothing answered, which may have reached the server before its
-/// answer was lost (`ApplyStage::Unanswered`). Kept in the draft, that write
-/// would otherwise go again on the next Apply, and an insert with no `_id` of
-/// its own would land twice. A write the server refused applied nothing, and
-/// its draft may be applied again once corrected.
+/// no answer.
 fn unknown_outcome(outcome: &ApplyOutcome) -> bool {
-    matches!(
-        outcome,
-        ApplyOutcome::Unknown(_)
-            | ApplyOutcome::Failed {
-                stage: ApplyStage::Unanswered(_),
-                ..
-            }
-    )
+    matches!(outcome, ApplyOutcome::Unknown(_))
 }
 
 /// How many statements of an ordered apply were written when it stopped, the
-/// ones before the step it names: a statement the server refused, or counted
-/// other than one row. Nothing was sent after it. A drift and a failure
-/// before the first write wrote nothing.
-///
-/// A read-back that failed follows its step's write, so that step counts too:
-/// only a Row send's step carries one, and the draft's own steps never do. So
-/// does a write whose write concern failed, which applied. One nothing
-/// answered is not counted: whether it applied is not known.
+/// ones before the step it names.
 fn written_before_stop(outcome: &ApplyOutcome) -> usize {
     match outcome {
         ApplyOutcome::Miscounted { step, .. }
         | ApplyOutcome::Failed {
-            stage: ApplyStage::Write(step) | ApplyStage::Unanswered(step),
+            stage: ApplyStage::Write(step),
             ..
         } => *step,
         ApplyOutcome::Failed {
-            stage: ApplyStage::ReadBack(step) | ApplyStage::Concern(step),
+            stage: ApplyStage::ReadBack(step),
             ..
         } => step + 1,
         _ => 0,
@@ -4989,37 +4937,6 @@ fn verified_message(
                 ),
             ));
         }
-        // Nothing answered for this write, so it is neither among the
-        // statements that applied nor among those never sent.
-        ApplyOutcome::Failed {
-            stage: ApplyStage::Unanswered(step),
-            error,
-        } if ordered => {
-            let (said, stop) = closed(&error.message);
-            return Some(told_part_way(
-                verify,
-                (*step, (*step > 0).then_some(*step)),
-                format!(
-                    "Statement {} ({}) got no answer, so it may have been applied: {said}{stop}",
-                    step + 1,
-                    named(*step)
-                ),
-                Some("Read the rows again to see what the server holds."),
-            ));
-        }
-        // It applied, and has left the draft with the ones before it.
-        ApplyOutcome::Failed {
-            stage: ApplyStage::Concern(step),
-            error,
-        } if ordered => {
-            let (said, stop) = closed(&error.message);
-            return Some(told_part_way(
-                verify,
-                (step + 1, Some(*step)),
-                format!("Statement {} ({}): {said}{stop}", step + 1, named(*step)),
-                None,
-            ));
-        }
         ApplyOutcome::Unknown(_) => {
             return Some(
                 "The connection was lost during COMMIT; whether the changes were applied is not \
@@ -5140,11 +5057,6 @@ mod tests {
             RowDeletes::Marks
         );
         assert_eq!(row_deletes(sqlite, query, EditMode::Draft), RowDeletes::Not);
-        let mongo = Target::built_in(Engine::MongoDb);
-        assert_eq!(
-            row_deletes(mongo, table, EditMode::Classic),
-            RowDeletes::Selected
-        );
         let clickhouse = Target::built_in(Engine::ClickHouse);
         assert_eq!(
             row_deletes(clickhouse, table, EditMode::Classic),
@@ -5221,101 +5133,6 @@ mod tests {
         }
     }
 
-    /// A collection's three documents keyed by `_id`, as a `find` on it reads
-    /// them, each cell carrying its own `$type` tag.
-    fn mongo_grid() -> ResultGrid {
-        let id = |n: u8| Some(format!("ObjectId('65a4f1c0ffffffffffffff{n:02x}')"));
-        let column = |name: &str, data_type: &str| db::Column {
-            name: name.into(),
-            data_type: Some(data_type.into()),
-        };
-        ResultGrid::new(
-            QueryResult {
-                columns: vec![column("_id", "objectId"), column("name", "string")],
-                rows: db::rows(vec![
-                    vec![id(1), Some("Ann".into())],
-                    vec![id(2), Some("Bo".into())],
-                    vec![id(3), Some("Cy".into())],
-                ]),
-                cell_types: vec![vec!["objectId", "string"]; 3],
-                edit: Some(db::EditTarget {
-                    schema: "dbdelve_dev".into(),
-                    table: "accounts".into(),
-                    columns: vec![Some("_id".into()), Some("name".into())],
-                    keys: vec![0],
-                    ..Default::default()
-                }),
-                ..QueryResult::default()
-            },
-            crate::sql::Mode::ReadWrite,
-        )
-        .with_engine(Engine::MongoDb)
-    }
-
-    #[test]
-    fn a_mongo_collection_tab_offers_draft_rows_and_marks() {
-        let mut grid = mongo_grid();
-        let (mongo, object) = (Target::built_in(Engine::MongoDb), Tab::Object(0));
-        assert!(grid.toggle_marks(&[0]), "a document is marked by its _id");
-        assert!(grid.set_pending(1, 1, NewValue::Value("Boris".into())));
-        let added = grid
-            .add_row()
-            .expect("a collection takes an added document");
-        assert!(grid.set_pending(added, 1, NewValue::Value("Di".into())));
-
-        // The row the ring is on is the added one, which Delete row removes.
-        assert!(markable_row(mongo, object, EditMode::Draft, &grid));
-        assert!(!markable_row(mongo, object, EditMode::Row, &grid));
-        assert!(!markable_row(mongo, object, EditMode::Classic, &grid));
-        assert!(!markable_row(mongo, Tab::Query(0), EditMode::Draft, &grid));
-        assert!(!markable_row(
-            Target::built_in(Engine::Redis),
-            object,
-            EditMode::Draft,
-            &grid
-        ));
-
-        // The manifest of its draft, as Apply draft builds it.
-        let batch = sql::draft_batch(
-            Engine::MongoDb,
-            &grid.draft_deletes(),
-            &grid.pending_updates(),
-            &grid
-                .draft_inserts()
-                .expect("the added document holds a value"),
-        )
-        .expect("the draft is written");
-        let verify = super::super::editing::verification(Engine::MongoDb, &grid, &batch, false)
-            .expect("a collection's draft can be verified");
-        let kinds: Vec<_> = verify.steps.iter().map(|step| step.kind).collect();
-        assert_eq!(
-            kinds,
-            [StepKind::Delete, StepKind::Update, StepKind::Insert]
-        );
-        assert_eq!(
-            verify.rows,
-            [
-                "_id = ObjectId('65a4f1c0ffffffffffffff01')",
-                "_id = ObjectId('65a4f1c0ffffffffffffff02')",
-                "added row 1"
-            ]
-        );
-        for step in &verify.steps[..2] {
-            assert!(step.reread.is_some(), "{}", step.sql);
-            let tags: Vec<_> = step
-                .before
-                .iter()
-                .map(|cell| (cell.column.as_str(), cell.cell_type.as_deref()))
-                .collect();
-            assert_eq!(
-                tags,
-                [("_id", Some("objectId")), ("name", Some("string"))],
-                "each fetched cell carries its $type tag"
-            );
-        }
-        assert!(verify.steps[2].reread.is_none() && verify.steps[2].before.is_empty());
-    }
-
     #[test]
     fn a_verified_outcome_names_each_row_in_what_happened() {
         let verify = verification();
@@ -5380,200 +5197,7 @@ mod tests {
         );
     }
 
-    /// A lone New Row whose write concern failed was inserted, though no row
-    /// names it: it counts as written, so its review is dropped rather than
-    /// left to insert it again.
-    #[test]
-    fn a_write_concern_failure_counts_a_step_no_row_names_as_written() {
-        let concern = ApplyOutcome::Failed {
-            stage: db::ApplyStage::Concern(0),
-            error: DbError {
-                message: "waiting for replication timed out".into(),
-                position: None,
-            },
-        };
-        assert_eq!(written_rows_of(&concern, &[]), (Vec::new(), 1));
-        let refused = ApplyOutcome::Failed {
-            stage: db::ApplyStage::Write(0),
-            error: DbError {
-                message: "duplicate key".into(),
-                position: None,
-            },
-        };
-        assert_eq!(written_rows_of(&refused, &[]), (Vec::new(), 0));
-    }
-
-    #[test]
-    fn a_mongo_apply_that_stops_part_way_says_which_statements_were_applied() {
-        let step = |kind| db::VerifiedStep {
-            sql: String::new(),
-            kind,
-            reread: None,
-            before: Vec::new(),
-            read_back: None,
-            by_key: true,
-        };
-        // A delete, an update and three added documents, as a draft orders them.
-        let verify = Verification {
-            steps: vec![
-                step(db::StepKind::Delete),
-                step(db::StepKind::Update),
-                step(db::StepKind::Insert),
-                step(db::StepKind::Insert),
-                step(db::StepKind::Insert),
-            ],
-            rows: vec![
-                "_id = 1".into(),
-                "_id = 2".into(),
-                "added row 1".into(),
-                "added row 2".into(),
-                "added row 3".into(),
-            ],
-            identities: Vec::new(),
-            leaves_draft: true,
-        };
-        let failed = |stage| ApplyOutcome::Failed {
-            stage,
-            error: DbError {
-                message: "duplicate key".into(),
-                position: None,
-            },
-        };
-        let said = |outcome: ApplyOutcome| verified_message(&outcome, &verify, true);
-
-        assert_eq!(
-            said(failed(db::ApplyStage::Write(2))).as_deref(),
-            Some(
-                "Statements 1 to 2 were applied and have left the draft. Statement 3 \
-                 (added row 1) failed: duplicate key. Statements 4 to 5 were not sent."
-            )
-        );
-        assert_eq!(
-            said(failed(db::ApplyStage::Write(3))).as_deref(),
-            Some(
-                "Statements 1 to 3 were applied and have left the draft. Statement 4 \
-                 (added row 2) failed: duplicate key. Statement 5 was not sent."
-            ),
-            "one statement left reads in the singular"
-        );
-        assert_eq!(
-            said(failed(db::ApplyStage::Write(4))).as_deref(),
-            Some(
-                "Statements 1 to 4 were applied and have left the draft. Statement 5 \
-                 (added row 3) failed: duplicate key."
-            ),
-            "nothing after the failure, so nothing is said was not sent"
-        );
-        assert_eq!(
-            said(failed(db::ApplyStage::Write(1))).as_deref(),
-            Some(
-                "Statement 1 was applied and has left the draft. Statement 2 (row _id = 2) \
-                 failed: duplicate key. Statements 3 to 5 were not sent."
-            )
-        );
-        assert_eq!(
-            said(failed(db::ApplyStage::Write(0))).as_deref(),
-            Some(
-                "Nothing was applied. Statement 1 (row _id = 1) failed: duplicate key. \
-                 Statements 2 to 5 were not sent."
-            )
-        );
-        assert_eq!(
-            said(ApplyOutcome::Miscounted {
-                step: 0,
-                count: Some(0)
-            })
-            .as_deref(),
-            Some(
-                "Nothing was applied. DELETE 1 (row _id = 1) affected 0 rows. \
-                 Statements 2 to 5 were not sent."
-            )
-        );
-        assert_eq!(
-            said(ApplyOutcome::Miscounted {
-                step: 1,
-                count: Some(2)
-            })
-            .as_deref(),
-            Some(
-                "Statement 1 was applied and has left the draft. UPDATE 2 (row _id = 2) \
-                 affected 2 rows. Statements 3 to 5 were not sent."
-            )
-        );
-        // A write nothing answered may have applied: it is said apart from
-        // the writes before it, which applied, and those after, never sent.
-        let unanswered = |step| ApplyOutcome::Failed {
-            stage: db::ApplyStage::Unanswered(step),
-            error: DbError {
-                message: "connection reset by peer".into(),
-                position: None,
-            },
-        };
-        assert_eq!(
-            said(unanswered(2)).as_deref(),
-            Some(
-                "Statements 1 to 2 were applied and have left the draft. Statement 3 \
-                 (added row 1) got no answer, so it may have been applied: connection reset by \
-                 peer. Statements 4 to 5 were not sent. Read the rows again to see what the \
-                 server holds."
-            )
-        );
-        let first = said(unanswered(0)).expect("a first write nothing answered is said");
-        assert_eq!(
-            first,
-            "Statement 1 (row _id = 1) got no answer, so it may have been applied: connection \
-             reset by peer. Statements 2 to 5 were not sent. Read the rows again to see what \
-             the server holds."
-        );
-        assert!(!first.contains("Nothing was applied"), "{first}");
-        // One whose write concern failed applied, and has left the draft.
-        assert_eq!(
-            said(ApplyOutcome::Failed {
-                stage: db::ApplyStage::Concern(1),
-                error: DbError {
-                    message: "The writes applied, but their write concern failed: timed out".into(),
-                    position: None,
-                },
-            })
-            .as_deref(),
-            Some(
-                "Statements 1 to 2 were applied and have left the draft. Statement 2 \
-                 (row _id = 2): The writes applied, but their write concern failed: timed out. \
-                 Statements 3 to 5 were not sent."
-            )
-        );
-        let landed = verified_result(unanswered(2), &verify, true)
-            .expect_err("a write nothing answered is an error");
-        assert!(
-            landed.message.contains("may have been applied"),
-            "{}",
-            landed.message
-        );
-        // A failure before any write, and a drift, wrote nothing and keep the
-        // sentences of a transactional engine.
-        assert_eq!(said(failed(db::ApplyStage::Reread(1))), None);
-        assert_eq!(
-            said(ApplyOutcome::Drifted(vec![(1, Drift::Gone)])).as_deref(),
-            Some("Nothing was applied. Row _id = 2 is no longer on the server.")
-        );
-        // A transactional target rolled it all back, whichever step it was.
-        let rolled_back = |outcome: ApplyOutcome| verified_message(&outcome, &verify, false);
-        assert_eq!(rolled_back(failed(db::ApplyStage::Write(2))), None);
-        assert_eq!(
-            rolled_back(ApplyOutcome::Miscounted {
-                step: 1,
-                count: Some(0)
-            })
-            .as_deref(),
-            Some("Nothing was applied. UPDATE 2 (row _id = 2) affected 0 rows.")
-        );
-        // What lands in the draft's notice is the same sentence.
-        let landed = verified_result(failed(db::ApplyStage::Write(2)), &verify, true)
-            .expect_err("a part-way failure is an error");
-        assert!(landed.message.starts_with("Statements 1 to 2 were applied"));
-    }
-
-    /// A Delete row over selected documents holds no draft, so a stop part
+    /// A Delete row over selected rows holds no draft, so a stop part
     /// way says what was applied and not that it left one.
     #[test]
     fn a_stop_part_way_with_no_draft_does_not_speak_of_one() {
@@ -5674,38 +5298,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_ordered_write_nothing_answered_leaves_the_outcome_unknown() {
-        let error = DbError {
-            message: "connection reset by peer".into(),
-            position: None,
-        };
-        let failed_at = |stage| ApplyOutcome::Failed {
-            stage,
-            error: error.clone(),
-        };
-        // A write the server answered with a refusal applied nothing, and one
-        // whose write concern failed applied: both are known.
-        assert!(!unknown_outcome(&failed_at(ApplyStage::Write(1))));
-        assert!(!unknown_outcome(&failed_at(ApplyStage::Concern(1))));
-        assert!(!unknown_outcome(&failed_at(ApplyStage::Reread(0))));
-        // One nothing answered may have applied.
-        assert!(unknown_outcome(&failed_at(ApplyStage::Unanswered(1))));
-        assert_eq!(
-            written_before_stop(&failed_at(ApplyStage::Unanswered(1))),
-            1
-        );
-        assert_eq!(written_before_stop(&failed_at(ApplyStage::Concern(1))), 2);
-        assert!(unknown_outcome(&ApplyOutcome::Unknown(error)));
-    }
-
-    /// A MongoDB batch has no transaction: one a query tab appended to its
-    /// buffer is not verified, so nothing says which of its statements applied
-    /// before one failed, and its draft is not kept to be sent again.
-    #[test]
-    fn only_a_verified_mongo_apply_keeps_its_draft() {
-        let mongo = Target::built_in(Engine::MongoDb);
-        assert!(!keeps_draft(mongo, false), "a query tab's buffer apply");
-        assert!(keeps_draft(mongo, true), "a reviewed draft or a Row send");
+    fn only_a_transactional_target_keeps_its_draft() {
         let sqlite = Target::built_in(Engine::Sqlite);
         assert!(keeps_draft(sqlite, false) && keeps_draft(sqlite, true));
         assert!(!keeps_draft(Target::built_in(Engine::Redis), true));

@@ -32,7 +32,6 @@ Dark = 0.7
 name = "Billing"
 connections = [
     "pg",
-    "mongo",
     "legacy",
 ]
 
@@ -162,49 +161,6 @@ open_queries = []
 open_objects = []
 
 [[profiles]]
-id = "mysql"
-name = "MySQL shop"
-host = "mysql.internal"
-port = 3306
-database = "shop"
-user = "root"
-sslmode = "require"
-engine = "mysql"
-statement_timeout = 0
-color = "orange"
-confirmed = []
-open_queries = []
-
-[[profiles.open_objects]]
-schema = "shop"
-name = "orders"
-routine = false
-structure = false
-kind = "table"
-filter = ""
-filters = [[
-    "status",
-    "paid",
-]]
-active = false
-filter_engine = "mysql"
-bars = []
-
-[[profiles]]
-id = "maria"
-name = "MariaDB"
-host = "127.0.0.1"
-port = 3307
-database = "dbdelve_dev"
-user = "dbdelve"
-sslmode = "prefer"
-engine = "mariadb"
-mode = "full"
-confirmed = ["unfiltered-delete"]
-open_queries = []
-open_objects = []
-
-[[profiles]]
 id = "lite"
 name = "Local SQLite"
 host = ""
@@ -246,50 +202,6 @@ conjunction = "OR"
 raw = true
 
 [[profiles]]
-id = "turso"
-name = "Turso edge"
-host = ""
-database = ""
-user = ""
-engine = "turso"
-path = "/Users/ada/data/edge.db"
-confirmed = []
-open_queries = []
-open_objects = []
-
-[[profiles]]
-id = "duck"
-name = "Lake"
-host = ""
-database = "other"
-user = ""
-engine = "duckdb"
-path = "/Users/ada/data/lake.duckdb"
-schema = "analytics"
-statement_timeout = 60
-confirmed = []
-open_queries = []
-open_objects = []
-
-[[profiles]]
-id = "snow"
-name = "Snowflake"
-host = ""
-database = "PROD"
-user = "ADA"
-engine = "snowflake"
-account = "acme-prod"
-private_key = "/Users/ada/.ssh/snowflake.p8"
-warehouse = "COMPUTE_WH"
-role = "ANALYST"
-schema = "PUBLIC"
-statement_timeout = 120
-color = "purple"
-confirmed = []
-open_queries = []
-open_objects = []
-
-[[profiles]]
 id = "mssql"
 name = "SQL Server"
 host = "sql.internal"
@@ -300,21 +212,6 @@ sslmode = "verify-ca"
 root_certificate = "/certs/mssql.pem"
 engine = "mssql"
 schema = "dbo"
-confirmed = []
-open_queries = []
-open_objects = []
-
-[[profiles]]
-id = "mongo"
-name = "Mongo Atlas"
-host = "cluster0.example.net"
-database = "app"
-user = "ada"
-sslmode = "require"
-engine = "mongodb"
-srv = true
-options = "retryWrites=true&w=majority"
-login_database = "admin"
 confirmed = []
 open_queries = []
 open_objects = []
@@ -356,7 +253,7 @@ user = "jump"
 id = "proxied"
 name = "Behind a proxy"
 host = "db.internal"
-port = 3306
+port = 8123
 database = "app"
 user = "app"
 statement_timeout = 0
@@ -365,7 +262,7 @@ open_queries = []
 open_objects = []
 
 [profiles.engine.proxy]
-engine = "mysql"
+engine = "clickhouse"
 
 [profiles.proxy]
 kind = "http"

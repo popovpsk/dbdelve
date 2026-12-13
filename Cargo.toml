@@ -22,7 +22,7 @@ publish = false
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.9" }
-gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-javascript", "tree-sitter-bash"] }
+gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-bash"] }
 
 # gpui-component keeps its parse tree private, so we run our own parser to find
 # statement boundaries. Versions match what gpui-component pulls, to avoid
@@ -34,15 +34,6 @@ gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitt
 # dependency, not a formatting one.
 tree-sitter = "=0.26.13"
 tree-sitter-sequel = "=0.3.13"
-
-# The grammar `mql.rs` reads mongosh statements with: they are JavaScript
-# expressions, and this is what finds their boundaries, comments and regex
-# literals in a half-typed buffer. A correctness pin like tree-sitter-sequel's,
-# since it decides what a Mongo statement is and so what the mode gate is shown.
-# Pinned to the version gpui-component's own `tree-sitter-javascript` feature
-# resolves -- that feature is what highlights a Mongo buffer -- so the graph
-# links one copy, not two.
-tree-sitter-javascript = "=0.23.1"
 
 # The vocabulary gpui-component's completion provider speaks, and nothing more:
 # no language server is started, and none could be -- the completions come from
@@ -92,49 +83,6 @@ rusqlite = { version = "0.40", default-features = false, features = [
     "column_metadata",
     "column_decltype",
 ] }
-# DuckDB, embedded the way SQLite is: no server, the engine compiled into the
-# binary. `parquet` and `json` are DuckDB's own readers, linked in so a file
-# opens with no extension downloaded at run time; `vtab` is duckdb-rs's
-# table-function API, through which `db::xlsx` adds `read_xlsx`. Its default
-# features only add a prebuilt-library download that `bundled` has no use for.
-duckdb = { version = "=1.20000.1", default-features = false, features = [
-    "bundled",
-    "parquet",
-    "json",
-    "vtab",
-] }
-# Spreadsheets for DuckDB's `read_xlsx` (`db::xlsx`): DuckDB's own excel
-# extension is not one libduckdb-sys can link in, and a download at run time is
-# not something a database client should need to open a file.
-calamine = { version = "=0.37.0", features = ["dates"] }
-# A DuckDB `UUID` arrives as its sixteen bytes and a `BIGNUM` as its digits in
-# base 256; see `db::duckdb::printable`.
-uuid = "=1.24.1"
-num-bigint = "=0.4.8"
-
-# Turso, a local file only, through the blocking rsapi; turso_core for its Value
-# and its schema parser (`db::turso::foreign_keys`), which the ER diagram reads
-# foreign keys through, so this pin also decides which keys a diagram draws.
-turso_sdk_kit = { version = "=0.8.2", default-features = false, features = ["fts"] }
-turso_core = "=0.8.2"
-
-# MySQL. Blocking, and with no tokio anywhere in its tree -- rust-mysql-simple
-# is the sibling of the blocking `postgres` client, not of `mysql_async`.
-#
-# `rustls-tls-ring` rather than `rustls-tls`: the latter selects the aws-lc-rs
-# provider, which is the same second-crypto-library hazard documented on
-# `rustls` below. `minimal-rust` takes flate2's pure-Rust backend over zlib for
-# the same reason -- no C built for something already solved in the graph.
-#
-# It verifies certificates itself, against webpki-roots rather than the
-# Keychain the Postgres path reads. That divergence is deliberate and recorded
-# in the multi-engine spec, section 4.3: it fails loudly rather than quietly
-# accepting less than the sslmode asked for.
-mysql = { version = "28", default-features = false, features = [
-    "minimal-rust",
-    "buffer-pool",
-    "rustls-tls-ring",
-] }
 
 # PostGIS sends geometry through the simple query protocol as hex EWKB. Decode
 # that server value at the database boundary so the UI still receives strings,
@@ -168,26 +116,22 @@ tokio-postgres-rustls = { version = "0.14", default-features = false, features =
     "ring",
 ] }
 
-# Snowflake and ClickHouse. Snowflake publishes no Rust driver, and the
-# community ones are tokio plus reqwest, so this speaks its documented SQL REST
-# API over a blocking client -- the same "blocking, owns no runtime GPUI has to
-# host" rule as the three drivers above. ClickHouse is raw HTTP on the same
-# client, with `ureq::unversioned` for the tunnel resolver and the watched
-# transport; that module is not semver-covered, which the exact pin makes safe.
+# ClickHouse and the self-updater. Raw HTTP over a blocking client -- the same
+# "blocking, owns no runtime GPUI has to host" rule as the other drivers -- with
+# `ureq::unversioned` for the tunnel resolver and the watched transport; that
+# module is not semver-covered, which the exact pin makes safe.
 #
-# Default features off for the usual reason, though here they happen to be the
-# right ones: `rustls` is ureq's spelling of rustls *on ring* with webpki-roots,
-# both already in the graph through `mysql`. Stated rather than inherited so a
-# ureq that changes its defaults cannot bring aws-lc-rs in behind us. `gzip` is
-# not optional: every result partition after the first arrives compressed.
+# Default features off so a ureq that changes its defaults cannot bring
+# aws-lc-rs in behind us: `rustls` is ureq's spelling of rustls *on ring* with
+# webpki-roots.
 ureq = { version = "=3.4.2", default-features = false, features = [
     "rustls",
     "gzip",
     "json",
 ] }
-# Key-pair authentication: an RS256 signature and a SHA-256 fingerprint per
-# request. Both crates were already linked, `ring` as the TLS provider. Pinned
-# to the locked versions so naming them adds nothing to the build.
+# Random tokens, SHA-256 digests and base64 encoding (ClickHouse query IDs,
+# SCRAM verifiers, HTTP proxy credentials, binary cells). Both crates are
+# already linked (`ring` as the TLS provider).
 ring = "=0.17.14"
 base64 = "=0.22.1"
 
@@ -220,13 +164,10 @@ tiberius = { version = "=0.12.3", default-features = false, features = [
     "tds73",
     "rustls",
 ] }
-# The runtime tiberius is driven on, and the adapter from tokio's socket to the
-# `futures` I/O traits tiberius speaks. Pinned to the versions already locked,
-# so naming them adds no copy. `rt-multi-thread`, `sync` and `macros` are for
-# MongoDB's runtime, below, which already enables all three itself.
+# The runtime tiberius and tokio-postgres are driven on, and the adapter from
+# tokio's socket to the `futures` I/O traits tiberius speaks.
 tokio = { version = "=1.53.1", default-features = false, features = [
     "rt",
-    "rt-multi-thread",
     "net",
     "time",
     "sync",
@@ -243,31 +184,12 @@ futures-util = { version = "=0.3.34", default-features = false }
 tracing = "=0.1.44"
 
 # The diagnostic log (`src/logging.rs`): a level filter the Settings toggle
-# reloads, written to a daily file a bug report can attach. Both pinned to the
-# versions turso_sdk_kit already links, so naming them adds no copy; the
-# features listed are the ones the log needs, the rest arrive through turso.
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter"] }
+# reloads, written to a daily file a bug report can attach.
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter", "registry", "std"] }
 tracing-appender = { version = "=0.2.5", default-features = false }
 
-# MongoDB. The official driver, async on tokio like tiberius and driven the
-# same way: each connection owns a runtime and every call is a `block_on` on
-# the background thread it already runs on. A multi-thread runtime of one
-# worker rather than tiberius's current-thread one, because this driver spawns
-# server monitors and pool maintenance that have to keep running between calls.
-#
-# `default-features = false` states what its defaults happen to be, as on
-# `ureq`: named so a release that changes them cannot bring aws-lc-rs in.
-# `rustls-tls` is rustls 0.23 *on ring* with webpki-roots, the copies already in
-# the graph; `dns-resolver` is what resolves `mongodb+srv`; `compat-3-0-0` is
-# the 3.x API, which the crate makes every user name.
-mongodb = { version = "=3.9.1", default-features = false, features = [
-    "compat-3-0-0",
-    "rustls-tls",
-    "dns-resolver",
-] }
 # Redis, and what speaks its protocol (Valkey, KeyDB, Dragonfly). redis-rs's
-# blocking client, the sibling of `mysql` above rather than of the drivers
-# that own a runtime: `aio` and every `*-comp` feature stay off, so no tokio.
+# blocking client: `aio` and every `*-comp` feature stay off, so no tokio.
 #
 # `default-features = false` drops the typed command helpers (`acl`,
 # `streams`, `geospatial`, `script`) and `num-bigint`: every command goes out
@@ -279,10 +201,6 @@ redis = { version = "=1.7.1", default-features = false, features = [
     "tls-rustls",
     "tls-rustls-insecure",
 ] }
-# A MongoDB profile's user, password and database, escaped into the connection
-# string the driver reads its options from. Already in the graph through `url`;
-# pinned to the locked version so naming it links no second copy.
-percent-encoding = "=2.3.2"
 
 # The palette's scorer. gpui-component ships the list, the virtualized scroll
 # and the search field, but no fuzzy matching at all -- and ranking that reads
@@ -307,10 +225,7 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value` lets Import Rows keep a JSON number's own text (`import_rows::Json`),
 # which `Value` reads through an f64. Already on in the graph through gpui; named
 # so it does not depend on that. Not `arbitrary_precision`: that feature unifies
-# into every serde_json user in the graph (bson, mysql_common, gpui's settings)
-# and changes how they read numbers.
-# `float_roundtrip` enables correctly rounded f64 parsing for every serde_json
-# user in the graph. The JSON view needs it to preserve nested BSON doubles.
+# into every serde_json user in the graph and changes how they read numbers.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 # VS Code theme files are JSONC: comments and trailing commas, which serde_json
 # refuses. dprint's parser, straight into a serde_json `Value`; its `serde`
@@ -323,11 +238,9 @@ url = "2"
 # links no second copy.
 walkdir = "=2.5.0"
 
-# ISO-8601 dates in mongosh statements (`ISODate(…)`, `{"$date": …}`), for
-# `mql.rs`, and in the cells of a MongoDB result. Already in the graph through
-# bson (under mongodb); pinned to the version the lockfile already holds so
-# naming it links no second copy. Default features off: `parsing`,
-# `formatting` and the `format_description!` macro are all it is used for.
+# Date/time formatting and parsing for Import Rows, palette timestamps, and
+# stable import backups. Default features off: `parsing`, `formatting` and the
+# `format_description!` macro are all it is used for.
 time = { version = "=0.3.55", default-features = false, features = [
     "parsing",
     "formatting",
@@ -373,8 +286,7 @@ dbdelve-plugin-protocol = { path = "plugins/protocol" }
 # identity, retry scheduling and the cleanup notices.
 ssm-tunnel = "=0.1.3"
 # A plugin's Arrow batches, turned into the text the grid shows. `arrow-cast`
-# for display formatting only; all four are already in the graph through
-# duckdb, at the version it locks.
+# for display formatting only.
 arrow-array = "=60.0.0"
 arrow-buffer = "=60.0.0"
 arrow-cast = { version = "=60.0.0", default-features = false }
@@ -442,8 +354,7 @@ windows-sys = { version = "=0.61.2", features = [
 # Where the installer recorded an install, read by the updater. Already locked
 # (winresource's build uses it), on the windows-sys 0.59 the graph already has.
 winreg = "=0.55.0"
-# Unpacking the portable zip update. Already in the graph through calamine,
-# which turns on the same deflate support.
+# Unpacking the portable zip update.
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 
 # pthread_sigmask for SSH shutdown and native no-overwrite query renames.
@@ -456,10 +367,8 @@ libc = "=0.2.189"
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 minisign-verify = "=0.3.0"
 
-# Unpacking a Linux update tarball. Both already in the graph (tar through
-# libduckdb-sys's build, flate2 through mysql and zip) and pinned to the
-# versions locked there, so naming them adds no crate. No default features:
-# tar's only one restores extended attributes, which a release never carries.
+# Unpacking a Linux update tarball. No default features: tar's only one
+# restores extended attributes, which a release never carries.
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = { version = "=0.4.46", default-features = false }
 flate2 = "=1.1.9"

@@ -1585,9 +1585,9 @@ mod tests {
             "a schema under the database it sits in, spelled as the server listed it"
         );
         assert_eq!(
-            offered(Engine::MySql, None, "shop"),
+            offered(Engine::ClickHouse, None, "shop"),
             (Some("shop".into()), None),
-            "MySQL lists a database as a schema"
+            "ClickHouse lists a database as a schema"
         );
         assert_eq!(
             offered(Engine::Sqlite, None, "main"),

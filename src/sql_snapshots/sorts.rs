@@ -98,88 +98,11 @@ fn sql_statements(engine: Engine) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn mongo_statements() -> Vec<(&'static str, String)> {
-    let engine = Engine::MongoDb;
-    let (schema, relation) = home(engine);
-    let c = r#"db.getCollection("accounts")"#;
-    let filtered = sample_filter(engine);
-    vec![
-        (
-            "find",
-            preview_sql(engine, schema, relation, "", Some(PREVIEW_ROW_LIMIT), 0),
-        ),
-        (
-            "find skip",
-            preview_sql(engine, schema, relation, "", Some(PREVIEW_ROW_LIMIT), 200),
-        ),
-        (
-            "find filtered",
-            preview_sql(
-                engine,
-                schema,
-                relation,
-                &filtered,
-                Some(PREVIEW_ROW_LIMIT),
-                0,
-            ),
-        ),
-        (
-            "find sorted",
-            format!(r#"{c}.find({{}}).sort({{"id": -1}})"#),
-        ),
-        (
-            "find sorted, paged",
-            format!(r#"{c}.find({{}}).sort({{"id": 1}}).skip(200).limit(1000)"#),
-        ),
-        (
-            "find sorted on own line",
-            format!("{c}.find({{}})\n  .sort({{\"id\": -1}})\n  .limit(1000)"),
-        ),
-        (
-            "find sorted, two keys",
-            format!(r#"{c}.find({{}}).sort({{"id": 1, "Name": -1}})"#),
-        ),
-        ("aggregate empty", format!("{c}.aggregate([])")),
-        (
-            "aggregate no sort",
-            format!(r#"{c}.aggregate([{{"$match": {{}}}}])"#),
-        ),
-        (
-            "aggregate paging only",
-            format!(r#"{c}.aggregate([{{"$match": {{}}}}, {{"$skip": 5}}, {{"$limit": 10}}])"#),
-        ),
-        (
-            "aggregate sort only",
-            format!(r#"{c}.aggregate([{{"$sort": {{"id": 1}}}}])"#),
-        ),
-        (
-            "aggregate sort last",
-            format!(r#"{c}.aggregate([{{"$match": {{}}}}, {{"$sort": {{"id": 1}}}}])"#),
-        ),
-        (
-            "aggregate sort then paging",
-            format!(
-                r#"{c}.aggregate([{{"$sort": {{"id": 1}}}}, {{"$skip": 5}}, {{"$limit": 10}}])"#
-            ),
-        ),
-        (
-            "aggregate sort mid-pipeline",
-            format!(r#"{c}.aggregate([{{"$sort": {{"id": 1}}}}, {{"$match": {{}}}}])"#),
-        ),
-        (
-            "aggregate other stages",
-            format!(r#"{c}.aggregate([{{"$group": {{"_id": "$a"}}}}])"#),
-        ),
-        ("not a query", format!("{c}.insertOne({{}})")),
-    ]
-}
-
 #[test]
 fn order_by_splices_per_engine() {
     let mut out = String::new();
     for engine in Engine::ALL {
         let statements = match engine {
-            Engine::MongoDb => mongo_statements(),
             Engine::Redis => {
                 let (schema, relation) = home(engine);
                 vec![(
@@ -355,14 +278,6 @@ fn order_by_corpus(engine: Engine) -> Vec<(&'static str, String)> {
         ("unpaged preview", sql::unpaged(&paged)),
         ("paged preview", paged),
     ];
-    if engine == Engine::MongoDb {
-        let c = r#"db.getCollection("accounts")"#;
-        corpus.extend(mongo_statements());
-        corpus.push((
-            "find sorted, two keys reversed",
-            format!(r#"{c}.find({{}}).sort({{"Name": -1, "id": 1}})"#),
-        ));
-    }
     if engine == Engine::Redis {
         corpus.push(("redis scan", "SCAN 0 MATCH a* COUNT 100".to_owned()));
         corpus.push(("redis sort", "SORT mylist DESC".to_owned()));

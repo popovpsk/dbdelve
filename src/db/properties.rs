@@ -166,7 +166,7 @@ mod tests {
         );
         assert!(refused(Engine::Postgres, "Application_Name", "x").contains("`Application_Name`"));
         assert!(refused(Engine::SqlServer, "connect_timeout", "5").contains("`connect_timeout`"));
-        for engine in [Engine::Redis, Engine::Sqlite, Engine::Snowflake] {
+        for engine in [Engine::Redis, Engine::Sqlite] {
             assert!(refused(engine, "application_name", "x").contains("`application_name`"));
         }
         assert!(
@@ -214,9 +214,7 @@ mod tests {
                 assert!(!DENIED.contains(&property.key()), "{engine:?} {property:?}");
             }
             let expected: &[Property] = match engine {
-                Engine::Postgres | Engine::MySql | Engine::MariaDb => {
-                    &[Property::ApplicationName, Property::ConnectTimeout]
-                }
+                Engine::Postgres => &[Property::ApplicationName, Property::ConnectTimeout],
                 Engine::SqlServer => &[Property::ApplicationName],
                 _ => &[],
             };
@@ -232,8 +230,8 @@ mod tests {
             assert!(message.contains("`connect_timeout`"), "{bad}: {message}");
         }
         for good in [("1", 1), ("600", 600)] {
-            let parsed =
-                Properties::parse(Engine::MySql, &pair("connect_timeout", good.0)).expect(good.0);
+            let parsed = Properties::parse(Engine::Postgres, &pair("connect_timeout", good.0))
+                .expect(good.0);
             assert_eq!(parsed.connect_timeout, Some(good.1));
         }
         let long = "a".repeat(64);

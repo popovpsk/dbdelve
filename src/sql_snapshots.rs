@@ -97,7 +97,6 @@ pub(crate) const PAGE_KEYS: [&[&str]; 5] = [
 
 pub(crate) fn home(engine: Engine) -> (&'static str, &'static str) {
     match engine {
-        Engine::MongoDb => ("dbdelve_dev", "accounts"),
         Engine::Redis => ("db0", redis_cmd::browse::KEYS),
         _ => ("public", "accounts"),
     }
@@ -144,24 +143,6 @@ pub(crate) fn column_types_of(engine: Engine) -> Vec<(String, String)> {
         .to_vec(),
         _ => column_types(),
     }
-}
-
-pub(crate) fn mongo_types() -> Vec<(String, String)> {
-    [
-        ("id", "int"),
-        ("Name", "string"),
-        ("flag", "bool"),
-        ("created", "date"),
-        ("big", "long"),
-        ("price", "decimal"),
-        ("ref", "objectId"),
-        ("score", "double"),
-        ("mixed", "int | string"),
-        ("maybe", "int | null"),
-        ("_id", "objectId"),
-    ]
-    .map(|(name, ty)| (name.to_owned(), ty.to_owned()))
-    .to_vec()
 }
 
 pub(crate) fn set(value: &str) -> NewValue {

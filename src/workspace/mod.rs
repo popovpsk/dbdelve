@@ -2223,13 +2223,7 @@ impl Render for Workspace {
                     query,
                     QueryState::Complete { rows, .. } if limit.is_none_or(|limit| *rows < limit)
                 );
-            session::relation_rows(
-                count,
-                filter,
-                estimate,
-                profile.config.target().exact_row_estimates(),
-                whole,
-            )
+            session::relation_rows(count, filter, estimate, false, whole)
         });
         // The way to an exact number, which is never run unasked. Its tooltip
         // is the statement it runs.

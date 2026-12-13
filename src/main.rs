@@ -16,9 +16,6 @@ mod fuzzy;
 mod grants;
 mod import;
 mod import_rows;
-// Nothing calls it until the MongoDB engine is wired in (phase 1b).
-#[cfg_attr(not(test), allow(dead_code))]
-mod mql;
 mod palette;
 mod prompt;
 mod redis_cmd;
@@ -85,8 +82,7 @@ use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
 use db::{
     CancelToken, Catalog, Connection, ConnectionConfig, Databases, DbError, Engine, ExplainMode,
-    Fields, PostgresConfig, Properties, RelationKind, ServerConfig, SnowflakeConfig, SslMode,
-    Target,
+    Fields, PostgresConfig, Properties, RelationKind, ServerConfig, SslMode, Target,
 };
 use explorer::{ExplorerTarget, ObjectKind, PREVIEW_ROW_LIMIT, tree as build_explorer_tree};
 use filter::{

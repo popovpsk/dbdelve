@@ -7,8 +7,8 @@
 //! existing strategies is one more value here and its driver.
 
 use super::{
-    Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, postgres, redis,
+    Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse, mssql,
+    postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +35,6 @@ pub struct EngineSpec {
     pub syntax: Syntax,
     pub layout: Fields,
     pub default_port: Option<u16>,
-    pub takes_options: bool,
     pub takes_service: bool,
     /// A profile may carry a startup script, which its driver replays on every
     /// session it opens for the user.
@@ -49,7 +48,6 @@ pub struct EngineSpec {
     /// the engine's own module. Never anything that carries the read-only
     /// hold, TLS or credentials: those have fields with their own gates.
     pub driver_properties: &'static [Property],
-    pub resolves_srv: bool,
     pub system_databases: &'static [&'static str],
     /// Exact type names read as bytes beyond the families every engine shares.
     pub binary_types: &'static [&'static str],
@@ -130,7 +128,7 @@ impl EngineSpec {
         let call = match self.sql.break_text {
             BreakText::Unspelled => return None,
             BreakText::PipedChar => |code: u8| format!("char({code})"),
-            BreakText::PipedChr | BreakText::PipedChrLinesOnly => |code: u8| format!("chr({code})"),
+            BreakText::PipedChrLinesOnly => |code: u8| format!("chr({code})"),
             BreakText::AddedNchar => |code: u8| format!("NCHAR({code})"),
         };
         let joiner = match self.sql.break_text {
@@ -230,7 +228,7 @@ impl EngineSpec {
     pub fn writes_back<'a>(&self, types: impl IntoIterator<Item = &'a str>) -> bool {
         types.into_iter().all(|data_type| match self.syntax {
             Syntax::Redis => crate::redis_cmd::edit::writes_back(data_type),
-            Syntax::Sql | Syntax::Mongo => !self.is_binary_type(data_type),
+            Syntax::Sql => !self.is_binary_type(data_type),
         })
     }
 
@@ -273,22 +271,17 @@ fn unwrap_type_wrapper<'a>(name: &'a str, wrapper: &str) -> Option<&'a str> {
 /// How a driver writes bytes as text, which is all the grid holds of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryText {
-    /// `0xDEADBEEF`, the T-SQL and MySQL literal.
+    /// `0xDEADBEEF`, the T-SQL literal.
     ZeroX,
     /// `\xdeadbeef`, Postgres' `bytea_output = hex`, the server's default.
     BackslashX,
     /// `x'DEADBEEF'`, SQLite's literal.
     QuotedX,
-    /// `deadbeef`, as Arrow prints a blob and Snowflake sends one.
-    Bare,
-    /// `BinData(0, '3q2+7w==')`, the shell's spelling.
-    BinData,
 }
 
 /// The digits of bytes written as text, before they are decoded.
 enum Payload<'a> {
     Hex(&'a str),
-    Base64(&'a str),
 }
 
 impl BinaryText {
@@ -300,12 +293,6 @@ impl BinaryText {
                 .strip_prefix("x'")?
                 .strip_suffix('\'')
                 .map(Payload::Hex),
-            Self::Bare => Some(Payload::Hex(value)),
-            Self::BinData => {
-                let (subtype, rest) = value.strip_prefix("BinData(")?.split_once(", '")?;
-                subtype.parse::<u8>().ok()?;
-                rest.strip_suffix("')").map(Payload::Base64)
-            }
         }
     }
 
@@ -315,12 +302,6 @@ impl BinaryText {
             Self::ZeroX => format!("0x{}", hex::encode_upper(bytes)),
             Self::BackslashX => format!("\\x{}", hex::encode(bytes)),
             Self::QuotedX => format!("x'{}'", hex::encode_upper(bytes)),
-            Self::Bare => hex::encode_upper(bytes),
-            Self::BinData => {
-                use base64::Engine as _;
-                let digits = base64::engine::general_purpose::STANDARD.encode(bytes);
-                format!("BinData(0, '{digits}')")
-            }
         }
     }
 }
@@ -357,19 +338,6 @@ impl Payload<'_> {
                 }
                 let read = digits.len().min(most.saturating_mul(2));
                 hex::decode(&digits[..read]).ok()
-            }
-            Self::Base64(digits) => {
-                use base64::Engine as _;
-                let digits = digits.as_bytes();
-                if digits.len() % 4 != 0 {
-                    return None;
-                }
-                let read = digits.len().min(most.div_ceil(3).saturating_mul(4));
-                let mut bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&digits[..read])
-                    .ok()?;
-                bytes.truncate(most);
-                Some(bytes)
             }
         }
     }
@@ -410,12 +378,10 @@ impl Hints {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakText {
     /// Nothing to spell: the text cannot hold a NUL, and the engine writes a
-    /// line break inside its literal, as MySQL's `\n` does.
+    /// line break inside its literal.
     Unspelled,
     /// `'a' || char(0) || 'b'`
     PipedChar,
-    /// `'a' || chr(0) || 'b'`
-    PipedChr,
     /// `chr` spells a line break, `'a' || chr(10) || 'b'`, but the text holds
     /// no NUL to spell.
     PipedChrLinesOnly,
@@ -447,10 +413,6 @@ pub struct SqlSpec {
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
-    /// Whether a bare name is read as upper case, as the standard has it,
-    /// rather than lower. A server that folds neither way is treated as
-    /// folding down: quoting a name it would have matched bare costs nothing.
-    pub identifier_folds_upper: bool,
     /// How a NUL or a line break in text is written, where a literal has no
     /// escape for it.
     pub break_text: BreakText,
@@ -503,8 +465,6 @@ pub struct SqlSpec {
     /// reads or writes somewhere else (a URL, a file, another server), so it
     /// needs Full. `None` where the `ENGINE` option is not read at all.
     pub local_table_engines: Option<&'static [&'static str]>,
-    /// Nothing outlives one request, so no statement leaves state behind.
-    pub stateless_requests: bool,
     /// Whether a transaction can be opened at all. Without one a generated
     /// multi-row batch is not bracketed, whatever `transaction` says.
     pub transactions: bool,
@@ -524,10 +484,6 @@ pub struct SqlSpec {
     /// holding a one-row `INSERT` or `DELETE`. Only where the grid writes one,
     /// since admitting a shape nothing writes widens the gate for nobody.
     pub drafts: bool,
-    /// Whether `"…"` is a string literal rather than a name, as under MySQL's
-    /// and MariaDB's default `sql_mode`. Not read off `identifier_quote`:
-    /// ClickHouse quotes with backticks and still reads `"x"` as a name.
-    pub double_quoted_strings: bool,
     /// What completion offers beside the catalog: the functions and value
     /// expressions the dialect has built in.
     pub builtins: &'static [Builtin],
@@ -538,7 +494,6 @@ impl SqlSpec {
         identifier_quote: IdentifierQuote::Double,
         backslash_escapes: false,
         identifier_backslash_escapes: false,
-        identifier_folds_upper: false,
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
@@ -569,13 +524,11 @@ impl SqlSpec {
         session_time_zone: SessionTimeZone::None,
         unreadable_floor: UnreadableFloor::None,
         local_table_engines: None,
-        stateless_requests: false,
         transactions: true,
         row_terms: false,
         binary_literal: None,
         null_terms: false,
         drafts: false,
-        double_quoted_strings: false,
         builtins: &[],
     };
 
@@ -662,7 +615,6 @@ pub enum Truncate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForeignTable {
     Foreign,
-    External,
     /// ClickHouse has no foreign table, so the kind drops as a table.
     Table,
 }
@@ -715,16 +667,9 @@ impl Transaction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipDuplicates {
-    /// SQL Server and Snowflake have no such clause short of `MERGE`, and
-    /// MongoDB's `insertMany` would stop at the first collision.
+    /// SQL Server has no such clause short of `MERGE`.
     None,
-    OnConflictDoNothing {
-        /// DuckDB refuses `ON CONFLICT DO NOTHING` on a table with no primary
-        /// key, unique constraint or unique index, where the others take it as
-        /// a clause with nothing to do.
-        needs_unique_key: bool,
-    },
-    OnDuplicateKey,
+    OnConflictDoNothing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,19 +698,14 @@ pub enum StatementSplit {
 pub enum ExplainPrefix {
     Explain,
     ExplainAnalyze,
-    /// `ANALYZE <statement>` runs the statement, so `sql::classify` reads it as
-    /// the statement it runs.
-    Analyze,
     ExplainQueryPlan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedExplain {
-    /// Turso and DuckDB have no Explain at all, and Snowflake's and SQL
-    /// Server's plans are shapes the parser does not read.
+    /// SQL Server and ClickHouse plans are shapes the parser does not read.
     None,
     Postgres,
-    MySql,
     Sqlite,
 }
 
@@ -773,10 +713,7 @@ pub enum TypedExplain {
 pub enum ParserDialect {
     Generic,
     PostgreSql,
-    MySql,
     Sqlite,
-    DuckDb,
-    Snowflake,
     MsSql,
     ClickHouse,
 }
@@ -791,14 +728,9 @@ pub enum FormatDialect {
 pub enum RegexMatch {
     /// The filter bar does not offer the operator. SQLite ships no `REGEXP`
     /// implementation, so the operator is a syntax error until an application
-    /// registers the function (spec §7); SQL Server has none before 2025's
-    /// `REGEXP_LIKE`.
+    /// registers the function; SQL Server has none before 2025's `REGEXP_LIKE`.
     None,
     Tilde,
-    RegexpLike,
-    RegexpInstr,
-    RegexpMatches,
-    RegexpCount,
     /// ClickHouse's `match` reads text only, so the column goes through
     /// `toString`. Unanchored, like `~`.
     Match,
@@ -809,10 +741,6 @@ pub enum SubstringMatch {
     Like,
     LikeBracketEscape,
     Instr,
-    /// DuckDB, unlike SQLite, reads no other type as text on its own: a date
-    /// or a number has no `instr`.
-    InstrCast,
-    Contains,
     /// `LIKE` over `toString(column)`: ClickHouse's `LIKE` takes only a string
     /// or a `FixedString`, and `toString` keeps `Nullable`, so a NULL stays NULL.
     LikeToString,
@@ -828,7 +756,6 @@ pub enum SubstringMatch {
 pub enum ReadOnlySession {
     None,
     DefaultTransaction,
-    SessionTransaction,
     /// Sent as settings on each request rather than on a session. The user's
     /// own statement can still try to lift it, so the server's refusal is
     /// what stops that.
@@ -841,8 +768,6 @@ pub enum SessionTimeZone {
     None,
     /// `SET TIME ZONE '…'`.
     SetTimeZone,
-    /// `SET time_zone = '…'`.
-    TimeZoneVariable,
     /// Sent as a setting on each request rather than on a session.
     RequestSetting,
 }
@@ -863,18 +788,13 @@ pub enum UnreadableFloor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DdlNames {
     Qualified,
-    Unqualified,
-    /// Qualified, but for a table of the schema named, which is bare.
-    QualifiedOutside(&'static str),
 }
 
 impl DdlNames {
     /// Whether the DDL of a table of `schema` names it with its schema.
-    pub fn qualifies(self, schema: &str) -> bool {
+    pub fn qualifies(self, _schema: &str) -> bool {
         match self {
             Self::Qualified => true,
-            Self::Unqualified => false,
-            Self::QualifiedOutside(bare) => schema != bare,
         }
     }
 }
@@ -892,13 +812,8 @@ pub struct SchemaExport {
 pub enum ForeignKeyReplay {
     /// Created without their keys, which are added after the rows.
     AddedAfterRows,
-    /// The file's session runs with checks off, by the pair of statements
-    /// [`checks_off`](super::checks_off) gives.
-    ChecksOff,
     /// Declared and never enforced, or not had at all.
     NotEnforced,
-    /// A cycle has no file that runs back, so it is refused by name.
-    RefusesCycles,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -906,7 +821,7 @@ pub struct Abilities {
     pub edits: bool,
     pub inserts: bool,
     /// A SQL view can take an insert (an updatable view, or a trigger behind
-    /// it), so the server is left to say; a MongoDB view never does.
+    /// it), so the server is left to say.
     pub inserts_into_views: bool,
     pub imports: bool,
     pub assigns_default: bool,
@@ -915,7 +830,6 @@ pub struct Abilities {
     /// where the DDL does not run back as written.
     pub exports_schema: Option<SchemaExport>,
     pub switches_database: bool,
-    pub switches_database_in_session: bool,
     /// The catalog lists every database on the server, each as a schema,
     /// rather than the one the connection is on.
     pub catalog_lists_databases: bool,
@@ -926,7 +840,6 @@ pub struct Abilities {
     /// The catalog holds sequences, listed as their own kind of object beside
     /// the routines, in the catalog's second half.
     pub lists_sequences: bool,
-    pub exact_row_estimates: bool,
     pub schema_switch_waits_for_transaction: bool,
     /// The catalog declares foreign keys that
     /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
@@ -954,12 +867,10 @@ impl Abilities {
         copies_ddl: false,
         exports_schema: None,
         switches_database: false,
-        switches_database_in_session: false,
         catalog_lists_databases: false,
         one_schema_per_database: false,
         picks_schema: false,
         lists_sequences: false,
-        exact_row_estimates: false,
         schema_switch_waits_for_transaction: false,
         draws_diagrams: false,
         manages_roles: false,
@@ -979,10 +890,6 @@ pub struct Hooks {
     /// A literal for a value bound for a column of `data_type`, or `None` to
     /// fall back to the plain literal.
     pub quote_value: Option<fn(value: &str, data_type: &str) -> Option<String>>,
-    /// A literal for a value the driver itself rendered, written back by an
-    /// `INSERT`, or `None` for what [`Self::quote_value`] and the shared shapes
-    /// make of it.
-    pub fetched_literal: Option<fn(value: &str, data_type: &str) -> Option<String>>,
     /// The whole predicate term naming a row's value in `column` (`None` for a
     /// NULL), for an engine whose rows are named by every value. `None` from the
     /// hook means the value cannot be matched, so the row is not written.
@@ -996,7 +903,6 @@ pub type MatchValue = fn(column: &str, value: Option<&str>, data_type: &str) -> 
 impl Hooks {
     pub const NONE: Self = Self {
         quote_value: None,
-        fetched_literal: None,
         match_value: None,
     };
 }
@@ -1013,12 +919,10 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
     syntax: Syntax::Sql,
     layout: Fields::Server,
     default_port: Some(postgres::DEFAULT_PORT),
-    takes_options: false,
     takes_service: true,
     takes_startup_script: true,
     keeps_alive: true,
     driver_properties: &[Property::ApplicationName, Property::ConnectTimeout],
-    resolves_srv: false,
     // `postgres` is an ordinary database people work in.
     system_databases: &[],
     binary_types: &[],
@@ -1036,9 +940,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         params: Params::Dollar,
         // One simple-query submission is already one implicit transaction.
         implicit_transaction: true,
-        skip_duplicates: SkipDuplicates::OnConflictDoNothing {
-            needs_unique_key: false,
-        },
+        skip_duplicates: SkipDuplicates::OnConflictDoNothing,
         generated_defaults: &[DefaultMarker::Prefix("GENERATED ALWAYS AS ")],
         identity_defaults: &[DefaultMarker::Exact("GENERATED ALWAYS AS IDENTITY")],
         identity_insert: IdentityInsert::Overriding,
@@ -1077,166 +979,6 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
     hooks: Hooks::NONE,
 };
 
-pub(crate) const MYSQL: EngineSpec = EngineSpec {
-    id: "mysql",
-    built_in_driver: true,
-    dbms_names: &["MySQL"],
-    label: "MySQL",
-    schemes: &["mysql"],
-    file_extensions: &[],
-    logo: "icons/engine-mysql.svg",
-    brand: 0x4479A1,
-    syntax: Syntax::Sql,
-    layout: Fields::Server,
-    default_port: Some(mysql::DEFAULT_PORT),
-    takes_options: false,
-    takes_service: false,
-    takes_startup_script: true,
-    keeps_alive: true,
-    driver_properties: &[Property::ApplicationName, Property::ConnectTimeout],
-    resolves_srv: false,
-    system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
-    binary_types: &[],
-    binary_text: Some(BinaryText::ZeroX),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints {
-        startup_script: "SET SESSION wait_timeout = 28800;",
-        ..Hints::DEFAULT
-    },
-    sql: SqlSpec {
-        null_terms: true,
-        drafts: true,
-        double_quoted_strings: true,
-        identifier_quote: IdentifierQuote::Backtick,
-        // Unless `NO_BACKSLASH_ESCAPES` is set, which is not dbdelve's to know
-        // or to set.
-        backslash_escapes: true,
-        boolean_literal: BooleanLiteral::OneZero,
-        skip_duplicates: SkipDuplicates::OnDuplicateKey,
-        generated_defaults: &[
-            DefaultMarker::Exact("AUTO_INCREMENT"),
-            DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
-        ],
-        identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
-        explain_plan: Some(ExplainPrefix::Explain),
-        // Since 8.0.18. Server versions are not detected: an older server
-        // refuses the statement and says so, which is the error the user needs
-        // and is the server's to word rather than a version check's.
-        explain_analyze: Some(ExplainPrefix::ExplainAnalyze),
-        typed_explain: TypedExplain::MySql,
-        parser_dialect: ParserDialect::MySql,
-        regex: RegexMatch::RegexpLike,
-        read_only_session: ReadOnlySession::SessionTransaction,
-        session_time_zone: SessionTimeZone::TimeZoneVariable,
-        builtins: builtins::mysql::BUILTINS,
-        binary_literal: Some(BinaryLiteral::XQuoted),
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        inserts_into_views: true,
-        imports: true,
-        assigns_default: true,
-        copies_ddl: true,
-        exports_schema: Some(SchemaExport {
-            names: DdlNames::Unqualified,
-            foreign_keys: ForeignKeyReplay::ChecksOff,
-        }),
-        switches_database: true,
-        // No `picks_schema`: the database is the schema.
-        catalog_lists_databases: true,
-        draws_diagrams: true,
-        lists_roles: true,
-        ..Abilities::NONE
-    },
-    hooks: Hooks {
-        fetched_literal: Some(mysql::fetched_literal),
-        ..Hooks::NONE
-    },
-};
-
-pub(crate) const MARIADB: EngineSpec = EngineSpec {
-    id: "mariadb",
-    built_in_driver: true,
-    dbms_names: &["MariaDB"],
-    label: "MariaDB",
-    schemes: &["mariadb"],
-    file_extensions: &[],
-    logo: "icons/engine-mariadb.svg",
-    // The sea lion's colour rather than the wordmark's near-black teal.
-    brand: 0xC0765A,
-    syntax: Syntax::Sql,
-    layout: Fields::Server,
-    default_port: Some(mysql::DEFAULT_PORT),
-    takes_options: false,
-    takes_service: false,
-    takes_startup_script: true,
-    keeps_alive: true,
-    driver_properties: &[Property::ApplicationName, Property::ConnectTimeout],
-    resolves_srv: false,
-    system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
-    binary_types: &[],
-    binary_text: Some(BinaryText::ZeroX),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints {
-        startup_script: "SET SESSION wait_timeout = 28800;",
-        ..Hints::DEFAULT
-    },
-    sql: SqlSpec {
-        null_terms: true,
-        drafts: true,
-        double_quoted_strings: true,
-        identifier_quote: IdentifierQuote::Backtick,
-        backslash_escapes: true,
-        // Refused even into a `timestamp`, which MariaDB reads in the
-        // session's zone.
-        literal_offsets: false,
-        boolean_literal: BooleanLiteral::OneZero,
-        skip_duplicates: SkipDuplicates::OnDuplicateKey,
-        generated_defaults: &[
-            DefaultMarker::Exact("AUTO_INCREMENT"),
-            DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
-        ],
-        identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
-        explain_plan: Some(ExplainPrefix::Explain),
-        // MariaDB has no `EXPLAIN ANALYZE` and spells the same thing `ANALYZE`
-        // with no `EXPLAIN`.
-        explain_analyze: Some(ExplainPrefix::Analyze),
-        parser_dialect: ParserDialect::MySql,
-        regex: RegexMatch::RegexpInstr,
-        read_only_session: ReadOnlySession::SessionTransaction,
-        session_time_zone: SessionTimeZone::TimeZoneVariable,
-        builtins: builtins::mysql::BUILTINS,
-        binary_literal: Some(BinaryLiteral::XQuoted),
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        inserts_into_views: true,
-        imports: true,
-        assigns_default: true,
-        copies_ddl: true,
-        exports_schema: Some(SchemaExport {
-            names: DdlNames::Unqualified,
-            foreign_keys: ForeignKeyReplay::ChecksOff,
-        }),
-        switches_database: true,
-        catalog_lists_databases: true,
-        draws_diagrams: true,
-        lists_sequences: true,
-        lists_roles: true,
-        ..Abilities::NONE
-    },
-    hooks: Hooks {
-        fetched_literal: Some(mysql::fetched_literal),
-        ..Hooks::NONE
-    },
-};
-
 /// What `sqlite::Schema::structure` writes into a generated column's default:
 /// the expression where the table's `CREATE` parses, the bare mode where not.
 const SQLITE_GENERATED: &[DefaultMarker] = &[
@@ -1257,12 +999,10 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
     syntax: Syntax::Sql,
     layout: Fields::File,
     default_port: None,
-    takes_options: false,
     takes_service: false,
     takes_startup_script: true,
     keeps_alive: false,
     driver_properties: &[],
-    resolves_srv: false,
     system_databases: &[],
     binary_types: &[],
     binary_text: Some(BinaryText::QuotedX),
@@ -1275,9 +1015,7 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
         truncate: Truncate::DeleteFrom,
-        skip_duplicates: SkipDuplicates::OnConflictDoNothing {
-            needs_unique_key: false,
-        },
+        skip_duplicates: SkipDuplicates::OnConflictDoNothing,
         // Its bare `EXPLAIN` lists bytecode rather than a plan, and no form
         // reports what a run actually cost, so there is no `explain_analyze`:
         // its absence keeps the menu from offering a mode that would only
@@ -1305,203 +1043,6 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
     hooks: Hooks::NONE,
 };
 
-pub(crate) const TURSO: EngineSpec = EngineSpec {
-    id: "turso",
-    built_in_driver: true,
-    dbms_names: &[],
-    label: "Turso",
-    schemes: &["turso"],
-    file_extensions: &[],
-    logo: "icons/engine-turso.svg",
-    brand: 0x4FF8D2,
-    syntax: Syntax::Sql,
-    layout: Fields::File,
-    default_port: None,
-    takes_options: false,
-    takes_service: false,
-    takes_startup_script: true,
-    keeps_alive: false,
-    driver_properties: &[],
-    resolves_srv: false,
-    system_databases: &[],
-    binary_types: &[],
-    binary_text: Some(BinaryText::QuotedX),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints::DEFAULT,
-    sql: SqlSpec {
-        break_text: BreakText::PipedChar,
-        boolean_literal: BooleanLiteral::OneZero,
-        truncate: Truncate::DeleteFrom,
-        skip_duplicates: SkipDuplicates::OnConflictDoNothing {
-            needs_unique_key: false,
-        },
-        parser_dialect: ParserDialect::Sqlite,
-        substring: SubstringMatch::Instr,
-        generated_defaults: SQLITE_GENERATED,
-        builtins: builtins::sqlite::BUILTINS,
-        binary_literal: Some(BinaryLiteral::XQuoted),
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        inserts_into_views: true,
-        imports: true,
-        copies_ddl: true,
-        draws_diagrams: true,
-        ..Abilities::NONE
-    },
-    hooks: Hooks::NONE,
-};
-
-pub(crate) const DUCKDB: EngineSpec = EngineSpec {
-    id: "duckdb",
-    built_in_driver: true,
-    dbms_names: &["DuckDB"],
-    label: "DuckDB",
-    schemes: &["duckdb"],
-    file_extensions: &["duckdb", "ddb"],
-    logo: "icons/engine-duckdb.svg",
-    brand: 0xFFF000,
-    syntax: Syntax::Sql,
-    layout: Fields::File,
-    default_port: None,
-    takes_options: false,
-    takes_service: false,
-    takes_startup_script: true,
-    keeps_alive: false,
-    driver_properties: &[],
-    resolves_srv: false,
-    system_databases: &[],
-    binary_types: &[],
-    binary_text: Some(BinaryText::Bare),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints {
-        path: "Blank for a database in memory",
-        startup_script: "SET threads = 4;",
-        ..Hints::DEFAULT
-    },
-    sql: SqlSpec {
-        null_terms: true,
-        drafts: true,
-        break_text: BreakText::PipedChr,
-        skip_duplicates: SkipDuplicates::OnConflictDoNothing {
-            needs_unique_key: true,
-        },
-        generated_defaults: &[DefaultMarker::Prefix("GENERATED ALWAYS AS (")],
-        parser_dialect: ParserDialect::DuckDb,
-        regex: RegexMatch::RegexpMatches,
-        substring: SubstringMatch::InstrCast,
-        // No Explain: a plan comes as box-drawn text in one column, a shape
-        // `explain.rs` does not read yet. No `read_only_session`: an open
-        // database has no session switch; read-only is a way to open the
-        // file, which a profile does not ask for yet.
-        builtins: builtins::duckdb::BUILTINS,
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        inserts_into_views: true,
-        imports: true,
-        assigns_default: true,
-        copies_ddl: true,
-        exports_schema: Some(SchemaExport {
-            // `duckdb_tables().sql` names the schema of a table outside
-            // `main`, and never its database.
-            names: DdlNames::QualifiedOutside("main"),
-            foreign_keys: ForeignKeyReplay::RefusesCycles,
-        }),
-        // The databases attached to the instance the profile opened.
-        switches_database: true,
-        // Reopening a file detaches everything attached to it, and an
-        // in-memory database opened again is a new, empty one.
-        switches_database_in_session: true,
-        picks_schema: true,
-        draws_diagrams: true,
-        lists_sequences: true,
-        ..Abilities::NONE
-    },
-    hooks: Hooks {
-        fetched_literal: Some(duckdb::fetched_literal),
-        ..Hooks::NONE
-    },
-};
-
-pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
-    id: "snowflake",
-    built_in_driver: true,
-    dbms_names: &["Snowflake"],
-    label: "Snowflake",
-    schemes: &["snowflake"],
-    file_extensions: &[],
-    logo: "icons/engine-snowflake.svg",
-    brand: 0x29B5E8,
-    syntax: Syntax::Sql,
-    layout: Fields::Account,
-    default_port: None,
-    takes_options: false,
-    takes_service: false,
-    takes_startup_script: false,
-    keeps_alive: false,
-    driver_properties: &[],
-    resolves_srv: false,
-    // The account usage share every account has. `SNOWFLAKE_SAMPLE_DATA` is a
-    // share too, but one people query.
-    system_databases: &["SNOWFLAKE"],
-    binary_types: &[],
-    binary_text: Some(BinaryText::Bare),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints {
-        host: "Implied by the account",
-        database: "Required",
-        ..Hints::DEFAULT
-    },
-    // The standard quote: Snowflake folds an unquoted name to upper case and
-    // reads a quoted one exactly, and the catalog reports names as stored --
-    // so quoting what the catalog said is always the name it meant.
-    sql: SqlSpec {
-        // Unconditionally.
-        backslash_escapes: true,
-        identifier_folds_upper: true,
-        foreign_table: ForeignTable::External,
-        parser_dialect: ParserDialect::Snowflake,
-        regex: RegexMatch::RegexpCount,
-        substring: SubstringMatch::Contains,
-        stateless_requests: true,
-        // Every statement autocommits unless the submission brackets it, so
-        // there is no `implicit_transaction`. No Explain: its plan is a fourth
-        // shape `explain.rs` does not read yet. No `read_only_session`: there
-        // is no session to set anything on. No `generated_defaults`: an
-        // identity takes a supplied value.
-        builtins: builtins::snowflake::BUILTINS,
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        inserts_into_views: true,
-        imports: true,
-        assigns_default: true,
-        copies_ddl: true,
-        switches_database: true,
-        picks_schema: true,
-        lists_sequences: true,
-        // An exact `ROW_COUNT` per table, where the others' numbers are as of
-        // the last time statistics were gathered, and SQLite keeps none.
-        exact_row_estimates: true,
-        chunk_refusal: Some(
-            "Snowflake runs each request on its own, so no transaction can span the chunks.",
-        ),
-        draws_diagrams: true,
-        ..Abilities::NONE
-    },
-    hooks: Hooks::NONE,
-};
-
 pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     id: "mssql",
     built_in_driver: true,
@@ -1515,12 +1056,10 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     syntax: Syntax::Sql,
     layout: Fields::Server,
     default_port: Some(mssql::DEFAULT_PORT),
-    takes_options: false,
     takes_service: false,
     takes_startup_script: true,
     keeps_alive: true,
     driver_properties: &[Property::ApplicationName],
-    resolves_srv: false,
     system_databases: &["master", "tempdb", "model", "msdb"],
     // `image` is the legacy binary type here; elsewhere it is a name anyone
     // may give a column or a domain, and a SQLite `image` column holds text.
@@ -1588,54 +1127,8 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     },
     hooks: Hooks {
         quote_value: Some(mssql::typed_literal),
-        fetched_literal: None,
         match_value: None,
     },
-};
-
-pub(crate) const MONGODB: EngineSpec = EngineSpec {
-    id: "mongodb",
-    built_in_driver: true,
-    dbms_names: &[],
-    label: "MongoDB",
-    schemes: &["mongodb", "mongodb+srv"],
-    file_extensions: &[],
-    logo: "icons/engine-mongodb.svg",
-    brand: 0x47A248,
-    syntax: Syntax::Mongo,
-    layout: Fields::Server,
-    default_port: Some(mongo::DEFAULT_PORT),
-    takes_options: true,
-    takes_service: false,
-    takes_startup_script: false,
-    keeps_alive: false,
-    driver_properties: &[],
-    resolves_srv: true,
-    system_databases: &["admin", "local", "config"],
-    binary_types: &["bindata"],
-    binary_text: Some(BinaryText::BinData),
-    numeric_types: &[],
-    type_wrappers: &[],
-    hints: Hints {
-        user: "Optional",
-        ..Hints::DEFAULT
-    },
-    sql: SqlSpec::ANSI,
-    abilities: Abilities {
-        edits: true,
-        inserts: true,
-        imports: true,
-        copies_ddl: true,
-        switches_database: true,
-        one_schema_per_database: true,
-        chunk_refusal: Some(
-            "MongoDB has no transaction on a standalone server, so each chunk is kept as it goes.",
-        ),
-        // No `assigns_default`: a document has no column defaults to fall
-        // back to.
-        ..Abilities::NONE
-    },
-    hooks: Hooks::NONE,
 };
 
 pub(crate) const REDIS: EngineSpec = EngineSpec {
@@ -1650,12 +1143,10 @@ pub(crate) const REDIS: EngineSpec = EngineSpec {
     syntax: Syntax::Redis,
     layout: Fields::Server,
     default_port: Some(redis::DEFAULT_PORT),
-    takes_options: false,
     takes_service: false,
     takes_startup_script: false,
     keeps_alive: true,
     driver_properties: &[],
-    resolves_srv: false,
     system_databases: &[],
     binary_types: &[],
     binary_text: None,
@@ -1697,12 +1188,10 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
     syntax: Syntax::Sql,
     layout: Fields::Server,
     default_port: Some(clickhouse::DEFAULT_PORT),
-    takes_options: false,
     takes_service: false,
     takes_startup_script: false,
     keeps_alive: false,
     driver_properties: &[],
-    resolves_srv: false,
     system_databases: &["system", "INFORMATION_SCHEMA", "information_schema"],
     binary_types: &[],
     binary_text: None,
@@ -1832,12 +1321,10 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     syntax: Syntax::Sql,
     layout: Fields::Server,
     default_port: None,
-    takes_options: false,
     takes_service: false,
     takes_startup_script: false,
     keeps_alive: false,
     driver_properties: &[],
-    resolves_srv: false,
     system_databases: &[],
     binary_types: &[],
     binary_text: Some(BinaryText::ZeroX),

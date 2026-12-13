@@ -3581,7 +3581,6 @@ mod tests {
     fn the_new_row_insert_and_the_delete_rows_delete_are_accepted_as_one_step() {
         for (engine, types) in [
             (Engine::Sqlite, [("id", "integer"), ("name", "text")]),
-            (Engine::DuckDb, [("id", "INTEGER"), ("name", "VARCHAR")]),
             (Engine::Postgres, [("id", "int4"), ("name", "text")]),
         ] {
             let types: Vec<(String, String)> = types

@@ -22,45 +22,6 @@ services:
       timeout: 3s
       retries: 30
 
-  mysql:
-    image: mysql:8.4
-    # Binary logging is on by default, and without this a user without SUPER
-    # can't create the triggers the live_ tests use.
-    command: --log-bin-trust-function-creators=1
-    environment:
-      MYSQL_DATABASE: dbdelve_dev
-      MYSQL_USER: dbdelve
-      MYSQL_PASSWORD: dbdelve
-      MYSQL_ROOT_PASSWORD: dbdelve
-    ports:
-      - "${DBDELVE_MYSQL_PORT:-53306}:3306"
-    volumes:
-      - dbdelve-mysql-data:/var/lib/mysql
-      - ./dev/mysql/init:/docker-entrypoint-initdb.d:ro
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pdbdelve"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
-  mariadb:
-    image: mariadb:11.4
-    environment:
-      MARIADB_DATABASE: dbdelve_dev
-      MARIADB_USER: dbdelve
-      MARIADB_PASSWORD: dbdelve
-      MARIADB_ROOT_PASSWORD: dbdelve
-    ports:
-      - "${DBDELVE_MARIADB_PORT:-53307}:3306"
-    volumes:
-      - dbdelve-mariadb-data:/var/lib/mysql
-      - ./dev/mysql/init:/docker-entrypoint-initdb.d:ro
-    healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
   mssql:
     # A cumulative update, not 2022-latest, so a new one reaches the live tests
     # through a commit rather than on whichever day the image is pulled.
@@ -78,34 +39,12 @@ services:
       - ./dev/mssql/entrypoint.sh:/entrypoint.sh:ro
     healthcheck:
       # Proves the seed applied (a row count as the app login), not just that
-      # the server answers: the same MySQL "healthy but half-seeded" trap. The
-      # marker is what says the seed finished, since `accounts` fills early.
+      # the server answers: the "healthy but half-seeded" trap. The marker is
+      # what says the seed finished, since `accounts` fills early.
       test: ["CMD-SHELL", "test -f /var/opt/mssql/data/.dbdelve-seeded && /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U dbdelve -P DBDelve_dev1 -d dbdelve_dev -b -Q 'SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.accounts;'"]
       interval: 5s
       timeout: 5s
       retries: 60
-
-  mongo:
-    # Not 8.0 or latest: on a Linux kernel 6.19+ (current Docker Desktop VMs)
-    # they refuse to start (SERVER-121912). 8.2 is the line that boots there.
-    image: mongo:8.2
-    environment:
-      MONGO_INITDB_ROOT_USERNAME: root
-      MONGO_INITDB_ROOT_PASSWORD: dbdelve
-      MONGO_INITDB_DATABASE: dbdelve_dev
-    ports:
-      - "${DBDELVE_MONGO_PORT:-57017}:27017"
-    volumes:
-      - dbdelve-mongo-data:/data/db
-      - ./dev/mongo/init:/docker-entrypoint-initdb.d:ro
-    healthcheck:
-      # The seed runs against a temporary mongod bound to 127.0.0.1 only, so
-      # asking on the container's own address is what proves the real server
-      # is up; the count is what proves the seed finished (it fills last).
-      test: ["CMD-SHELL", "mongosh --quiet --host \"$$(hostname -i)\" -u dbdelve -p dbdelve dbdelve_dev --eval 'quit(db.wide_metrics.countDocuments() === 25 ? 0 : 1)'"]
-      interval: 2s
-      timeout: 5s
-      retries: 90
 
   redis:
     # 8 rather than 7: JSON and Search ship in the image itself.
@@ -182,7 +121,7 @@ services:
 
   # Dev SSH bastions for the tunnel feature: `bastion` is reachable from the
   # host, `bastion2` only through it (no published port), so a tunnel through
-  # either can be exercised against `postgres`/`mysql`/`mssql` by name. Regular
+  # either can be exercised against `postgres`/`mssql` by name. Regular
   # services rather than a profile so local dev and CI stay identical.
   # `dev/ssh/setup.sh` writes the key and ssh_config they read; `docker compose
   # up` alone starts them fine with no key mounted, just nobody can log in yet.
@@ -231,9 +170,6 @@ services:
 volumes:
   dbdelve-postgres-data:
   dbdelve-postgres-socket:
-  dbdelve-mysql-data:
-  dbdelve-mariadb-data:
   dbdelve-mssql-data:
-  dbdelve-mongo-data:
   dbdelve-clickhouse-data:
   dbdelve-db2-data:

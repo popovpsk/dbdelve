@@ -3312,7 +3312,7 @@ mod tests {
         ];
 
         assert!(columns_with_defaults(Engine::Sqlite, &columns).is_empty());
-        for engine in [Engine::Postgres, Engine::MySql] {
+        for engine in [Engine::Postgres, Engine::SqlServer] {
             assert_eq!(columns_with_defaults(engine, &columns), ["id", "note"]);
         }
         // Nullability is the server's answer on every engine.

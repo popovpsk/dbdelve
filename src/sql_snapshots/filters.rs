@@ -79,98 +79,11 @@ fn every_offered_operator_per_engine() {
     check("filters_operators", &out);
 }
 
-const MONGO_TYPED: [(Option<&str>, &[&str]); 21] = [
-    (
-        Some("objectId"),
-        &[
-            "507f1f77bcf86cd799439011",
-            "ObjectId('507f1f77bcf86cd799439011')",
-            "ObjectId(\"507f1f77bcf86cd799439011\")",
-            "ObjectId( 507f1f77bcf86cd799439011 )",
-            "507F1F77BCF86CD799439011",
-            "507f1f77bcf86cd79943901",
-            "507f1f77bcf86cd7994390112",
-            "zzzzzzzzzzzzzzzzzzzzzzzz",
-            "ObjectId('')",
-            "",
-        ],
-    ),
-    (
-        Some("date"),
-        &[
-            "2024-01-02T03:04:05Z",
-            "2024-01-02T03:04:05+05:30",
-            "2024-01-02T03:04:05.123-08:00",
-            "2024-01-02",
-            "2024-01-02 03:04:05",
-            "yesterday",
-            "2024-13-45",
-            "",
-            "2024-01-02T25:00:00Z",
-        ],
-    ),
-    (
-        Some("bool"),
-        &["true", "false", " true ", "TRUE", "1", "yes", ""],
-    ),
-    (
-        Some("int"),
-        &[
-            "42",
-            "-7",
-            " 42 ",
-            "2147483647",
-            "2147483648",
-            "-2147483649",
-            "9223372036854775807",
-            "9223372036854775808",
-            "1.5",
-            "1e3",
-            "007",
-            "abc",
-            "NaN",
-            "inf",
-            "1e999",
-            "",
-        ],
-    ),
-    (Some("long"), &["42", "2147483648", "-9223372036854775808"]),
-    (Some("double"), &["1.5", "3", "1e400"]),
-    (
-        Some("decimal"),
-        &[
-            "1.5",
-            "0.1",
-            "-0.0",
-            "123456789012345678901234567890.123456789",
-            "12345678901234567890123456789012345678",
-            "1e3",
-            "abc",
-            "NaN",
-            "",
-        ],
-    ),
-    (Some("int|null"), &["42", "abc"]),
-    (Some("int|long"), &["42", "2147483648"]),
-    (Some("int|decimal"), &["1.5"]),
-    (Some("int|string"), &["42"]),
-    (Some("objectId|null"), &["507f1f77bcf86cd799439011"]),
-    (Some("objectId|string"), &["507f1f77bcf86cd799439011"]),
-    (Some("date|null"), &["2024-01-02T03:04:05Z"]),
-    (Some("null"), &["42", "abc"]),
-    (Some("string"), &["42", "true"]),
-    (Some(""), &["42", "true", "2024-01-02T03:04:05Z"]),
-    (None, &["42", "true", "2024-01-02T03:04:05Z"]),
-    (Some("objectId, date"), &["507f1f77bcf86cd799439011"]),
-    (Some("date|string"), &["2024-01-02T03:04:05Z"]),
-    (Some("bool|null"), &["true", "TRUE"]),
-];
-
 #[test]
 fn typed_predicates_per_engine() {
     let mut out = String::new();
     for engine in Engine::ALL {
-        if matches!(engine, Engine::MongoDb | Engine::Redis) {
+        if engine == Engine::Redis {
             continue;
         }
         for operator in [
@@ -210,37 +123,6 @@ fn typed_predicates_per_engine() {
             }
         }
     }
-    let engine = Engine::MongoDb;
-    for (data_type, texts) in MONGO_TYPED {
-        for operator in [
-            Operator::Equals,
-            Operator::NotEquals,
-            Operator::InList,
-            Operator::Between,
-        ] {
-            if !operator.offered(engine, Some("field")) {
-                continue;
-            }
-            for text in texts {
-                let text = match operator {
-                    Operator::InList => format!("{text}, {text}"),
-                    Operator::Between => format!("{text}..{text}"),
-                    _ => (*text).to_owned(),
-                };
-                let predicate = filter_predicate(engine, "field", data_type, operator, &text);
-                let record = composed(engine, predicate.as_deref());
-                statement(
-                    &mut out,
-                    engine,
-                    &format!(
-                        "mongo {} {operator:?} · {text}",
-                        data_type.map_or("(no type)".to_owned(), |ty| format!("{ty:?}"))
-                    ),
-                    record.as_deref(),
-                );
-            }
-        }
-    }
     check("filters_typed", &out);
 }
 
@@ -277,7 +159,6 @@ fn bars_fold_per_engine() {
             })
             .to_vec();
         let raw_text = match engine {
-            Engine::MongoDb => "{\"n\": {\"$gt\": 1}}",
             Engine::Redis => "a*",
             _ => "n > 1",
         };

@@ -44,7 +44,7 @@ use crate::{
         PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
     },
     channel::Channel,
-    db::{ConnectionConfig, ExplainMode, RelationKind, RoutineKind, Syntax},
+    db::{ExplainMode, RelationKind, RoutineKind, Syntax},
     diagram_view::DiagramFile,
     explorer::ROW_LIMITS,
     explorer::{ExplorerTarget, ObjectKind},
@@ -474,8 +474,6 @@ pub enum Command {
     ToggleRowEdit,
     ResetEditorZoom,
     OpenSettings,
-    /// Pick data files to open in DuckDB.
-    OpenDataFiles,
     /// Pick SQL files to open in new query tabs on the connection in front.
     OpenSqlFiles,
     /// Put the palette up over the columns of the grid in front.
@@ -2578,13 +2576,11 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
         .map(|profile| Listed {
             id: &profile.id,
             name: &profile.name,
-            host: match &profile.config {
-                ConnectionConfig::Snowflake(snowflake) => snowflake.host(),
-                config => config
-                    .server()
-                    .map(|server| server.host.clone())
-                    .unwrap_or_default(),
-            },
+            host: profile
+                .config
+                .server()
+                .map(|server| server.host.clone())
+                .unwrap_or_default(),
             endpoint: profile.config.listed_endpoint(),
             logo: profile.config.target().logo(),
             color: profile.color,
@@ -3595,12 +3591,6 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             ),
             "new_connection",
             overrides,
-        ),
-        command(
-            "Open data file (CSV, Excel, Parquet, JSON)…",
-            icon::TABLE,
-            Command::OpenDataFiles,
-            CONNECTION,
         ),
         with_chord(
             command(

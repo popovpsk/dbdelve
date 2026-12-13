@@ -7,7 +7,7 @@ use gpui::{ElementId, ScrollHandle, SharedString};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
-use super::schema::{Ordered, SchemaRequest, cycle_refusal, export_order};
+use super::schema::{Ordered, SchemaRequest, export_order};
 use super::*;
 use crate::db::{ForeignKey, ForeignKeyReplay, RelationKind};
 
@@ -93,12 +93,7 @@ impl SchemaExportDialog {
         // off or none enforced no order of the rows fails.
         let order_matters = Target::built_in(engine)
             .exports_schema()
-            .is_some_and(|export| {
-                matches!(
-                    export.foreign_keys,
-                    ForeignKeyReplay::AddedAfterRows | ForeignKeyReplay::RefusesCycles
-                )
-            });
+            .is_some_and(|export| export.foreign_keys == ForeignKeyReplay::AddedAfterRows);
         if !self.structure && order_matters && !ordered.cyclic.is_empty() {
             warnings.push(format!(
                 "These tables reference each other, so their rows may not run back in this order: {}.",
@@ -110,15 +105,8 @@ impl SchemaExportDialog {
 
     /// Why the engine would refuse the file as ticked, said before the save
     /// panel rather than after it.
-    pub(crate) fn refusal(&self, engine: Engine) -> Option<String> {
-        let refuses = Target::built_in(engine)
-            .exports_schema()
-            .is_some_and(|export| export.foreign_keys == ForeignKeyReplay::RefusesCycles);
-        if !refuses || !self.structure {
-            return None;
-        }
-        let ordered = self.ordered()?;
-        (!ordered.cyclic.is_empty()).then(|| cycle_refusal(&ordered.cyclic))
+    pub(crate) fn refusal(&self, _engine: Engine) -> Option<String> {
+        None
     }
 
     /// The ticked tables as the file would order them, once their keys are read.
@@ -599,7 +587,7 @@ mod tests {
         assert_eq!(dialog.warnings(Engine::Postgres), Vec::<String>::new());
         dialog.structure = false;
         assert_eq!(dialog.warnings(Engine::Postgres), vec![cycle.to_string()]);
-        assert_eq!(dialog.warnings(Engine::MySql), Vec::<String>::new());
+        assert_eq!(dialog.warnings(Engine::ClickHouse), Vec::<String>::new());
     }
 
     #[test]
@@ -619,20 +607,6 @@ mod tests {
             dialog.request().map(|request| request.partitioned),
             Ok(vec!["events".to_string(), "logs".to_string()])
         );
-    }
-
-    #[test]
-    fn a_cycle_an_engine_refuses_disables_export_with_the_reason() {
-        let mut dialog = dialog(&[("plain", vec![]), ("employees", vec![key("employees")])]);
-        let reason = "employees reference each other or themselves, so no order of them runs back.";
-        assert_eq!(dialog.refusal(Engine::DuckDb).as_deref(), Some(reason));
-        assert_eq!(dialog.refusal(Engine::Postgres), None);
-        tick(&mut dialog, "employees", false);
-        assert_eq!(dialog.refusal(Engine::DuckDb), None);
-        tick(&mut dialog, "employees", true);
-        // Rows alone run back in any order the engine checks as they land.
-        dialog.structure = false;
-        assert_eq!(dialog.refusal(Engine::DuckDb), None);
     }
 
     #[test]

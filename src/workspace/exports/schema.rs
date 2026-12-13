@@ -124,17 +124,8 @@ pub(super) fn export_schema(
         .map(|table| (table.name.clone(), table.structure.foreign_keys.clone()))
         .collect();
     let mut ordered = export_order(schema, keys, request.rows);
-    if export.foreign_keys == ForeignKeyReplay::RefusesCycles
-        && request.structure
-        && !ordered.cyclic.is_empty()
-    {
-        return Err(refused(cycle_refusal(&ordered.cyclic)));
-    }
-    // With the checks off or none enforced, no order of the rows fails.
-    if matches!(
-        export.foreign_keys,
-        ForeignKeyReplay::ChecksOff | ForeignKeyReplay::NotEnforced
-    ) {
+    // With none enforced, no order of the rows fails.
+    if export.foreign_keys == ForeignKeyReplay::NotEnforced {
         ordered.cyclic.clear();
     }
     let mut planned = Vec::with_capacity(ordered.order.len());
@@ -160,13 +151,6 @@ pub(super) fn export_schema(
         true => (&sequences.before_tables, &sequences.owned_by),
         false => (&[], &[]),
     };
-    let checks = match export.foreign_keys {
-        ForeignKeyReplay::ChecksOff => Some(
-            crate::db::checks_off(engine)
-                .ok_or_else(|| refused("this engine has no way to turn its checks off.".into()))?,
-        ),
-        _ => None,
-    };
     let sequenced = !before_tables.is_empty()
         || (request.structure && !sequences.identity.is_empty())
         || (request.rows && !sequences.values.is_empty());
@@ -175,9 +159,6 @@ pub(super) fn export_schema(
         let failed = could_not_write(path);
         out.write_all(header(schema, request, &ordered, sequenced).as_bytes())
             .map_err(&failed)?;
-        if let Some((off, _)) = checks {
-            write!(out, "{off}\n\n").map_err(&failed)?;
-        }
         for statement in before_tables {
             write!(out, "{statement}\n\n").map_err(&failed)?;
         }
@@ -240,23 +221,11 @@ pub(super) fn export_schema(
                 }
             }
         }
-        if let Some((_, on)) = checks {
-            writeln!(out, "{on}").map_err(&failed)?;
-        }
         match progress.cancelled.load(Ordering::Relaxed) {
             true => Err(Ended::Cancelled),
             false => Ok(written),
         }
     })
-}
-
-/// Why an engine that refuses cycles (`ForeignKeyReplay::RefusesCycles`)
-/// writes no structure for `cyclic`.
-pub(super) fn cycle_refusal(cyclic: &[String]) -> String {
-    format!(
-        "{} reference each other or themselves, so no order of them runs back.",
-        cyclic.join(", ")
-    )
 }
 
 /// Whether the sequences are read again after the rows: to set them, and,
@@ -520,15 +489,9 @@ mod tests {
 
     #[test]
     fn only_an_engine_whose_ddl_replays_as_written_exports_a_schema() {
-        // Snowflake's DDL is `create or replace`, and SQLite's carries the
-        // triggers that would fire on the rows written after them.
-        for engine in [
-            Engine::Snowflake,
-            Engine::Sqlite,
-            Engine::Turso,
-            Engine::MongoDb,
-            Engine::Redis,
-        ] {
+        // SQLite's DDL carries the triggers that would fire on the rows
+        // written after them.
+        for engine in [Engine::Sqlite, Engine::Redis] {
             assert_eq!(
                 Target::built_in(engine).exports_schema(),
                 None,
@@ -551,31 +514,6 @@ mod tests {
         assert_eq!(
             Target::built_in(Engine::ClickHouse).exports_schema(),
             export(DdlNames::Qualified, ForeignKeyReplay::NotEnforced)
-        );
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            assert_eq!(
-                Target::built_in(engine).exports_schema(),
-                export(DdlNames::Unqualified, ForeignKeyReplay::ChecksOff),
-                "{engine:?}"
-            );
-        }
-        // Every engine that turns its checks off has the statements to.
-        for engine in Engine::ALL {
-            let turns_off = Target::built_in(engine)
-                .exports_schema()
-                .is_some_and(|export| export.foreign_keys == ForeignKeyReplay::ChecksOff);
-            assert_eq!(
-                crate::db::checks_off(engine).is_some(),
-                turns_off,
-                "{engine:?}"
-            );
-        }
-        assert_eq!(
-            Target::built_in(Engine::DuckDb).exports_schema(),
-            export(
-                DdlNames::QualifiedOutside("main"),
-                ForeignKeyReplay::RefusesCycles
-            )
         );
     }
 

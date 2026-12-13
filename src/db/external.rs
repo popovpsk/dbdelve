@@ -1443,17 +1443,17 @@ mod tests {
         let reason = |connection: &crate::db::Connection| {
             read(connection, "SELECT * FROM main.accounts").read_only_reason
         };
-        let mysql = speaking(Engine::MySql);
-        assert_eq!(reason(&mysql), unwritable(Engine::MySql));
-        let refused = mysql
+        let mssql = speaking(Engine::SqlServer);
+        assert_eq!(reason(&mssql), unwritable(Engine::SqlServer));
+        let refused = mssql
             .generated(
-                &update_batch(Engine::MySql, &["1"]),
+                &update_batch(Engine::SqlServer, &["1"]),
                 &CancelToken::default(),
                 None,
                 None,
             )
             .unwrap_err();
-        assert_eq!(Some(refused.message), unwritable(Engine::MySql));
+        assert_eq!(Some(refused.message), unwritable(Engine::SqlServer));
         let plain = open_with(&[("DBDELVE_ECHO_PLAIN", "1")]).unwrap();
         let result = plain
             .query(
@@ -1707,7 +1707,6 @@ mod tests {
     fn the_read_only_hold_is_the_dialects_own_statement_as_written() {
         for (speaks, sent) in [
             (Engine::Postgres, "SET default_transaction_read_only = on"),
-            (Engine::MySql, "SET SESSION TRANSACTION READ ONLY"),
             // Holds nothing, so sends nothing; the gate asks for Read-write
             // for what it cannot read instead.
             (Engine::Generic, ""),
@@ -1742,7 +1741,7 @@ mod tests {
 
     #[test]
     fn a_dialect_no_plugin_can_hold_is_refused_before_anything_starts() {
-        for speaks in [Engine::ClickHouse, Engine::MongoDb, Engine::Redis] {
+        for speaks in [Engine::ClickHouse, Engine::Redis] {
             let error = Connection::open(&ExternalConfig { speaks, ..config() })
                 .err()
                 .unwrap();
@@ -1763,14 +1762,14 @@ mod tests {
             connection: "DSN=echo;AUTO_RECONNECT=1".into(),
             ..config()
         };
-        for speaks in [Engine::MySql, Engine::Postgres] {
-            let error = Connection::open(&reconnecting(speaks)).err().unwrap();
-            assert!(
-                error.message.starts_with("AUTO_RECONNECT"),
-                "{}",
-                error.message
-            );
-        }
+        let error = Connection::open(&reconnecting(Engine::Postgres))
+            .err()
+            .unwrap();
+        assert!(
+            error.message.starts_with("AUTO_RECONNECT"),
+            "{}",
+            error.message
+        );
         Connection::open(&reconnecting(Engine::Generic)).unwrap();
     }
 

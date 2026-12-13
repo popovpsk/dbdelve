@@ -871,11 +871,9 @@ impl Workspace {
         let Some(form) = &self.form else {
             return;
         };
-        if engine.fields() != Fields::Account {
-            let url = form.url.clone();
-            url.update(cx, |input, cx| input.set_value(text, window, cx));
-            self.fill_from_url(window, cx);
-        }
+        let url = form.url.clone();
+        url.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.fill_from_url(window, cx);
         self.welcome_url
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -991,8 +989,6 @@ mod tests {
             ("sqlite", Engine::Sqlite),
             ("sqlite3", Engine::Sqlite),
             ("db3", Engine::Sqlite),
-            ("duckdb", Engine::DuckDb),
-            ("ddb", Engine::DuckDb),
         ];
         for (extension, engine) in cases {
             for extension in [extension.to_owned(), extension.to_ascii_uppercase()] {
@@ -1008,17 +1004,12 @@ mod tests {
         let cases = [
             ("postgresql://ana@db.internal:5432/app", Engine::Postgres),
             ("postgres://db/app", Engine::Postgres),
-            ("  MySQL://root@localhost/shop  ", Engine::MySql),
-            ("mariadb://db/app", Engine::MariaDb),
             ("sqlite:///tmp/app.db", Engine::Sqlite),
             ("sqlite:app.db", Engine::Sqlite),
             ("file:app.db", Engine::Sqlite),
-            ("turso://db.example", Engine::Turso),
             ("mssql://sa@db/master", Engine::SqlServer),
             ("sqlserver://sa@db/master", Engine::SqlServer),
-            ("mongodb+srv://cluster0.example.net/app", Engine::MongoDb),
             ("rediss://cache:6380", Engine::Redis),
-            ("snowflake://account", Engine::Snowflake),
             (
                 "clickhouse://default@ch.internal:8123/logs",
                 Engine::ClickHouse,
@@ -1050,10 +1041,6 @@ mod tests {
         ] {
             assert_eq!(recognise(text), Recognised::File(Engine::Sqlite), "{text}");
         }
-        assert_eq!(
-            recognise("~/data/app.duckdb"),
-            Recognised::File(Engine::DuckDb)
-        );
         for text in [partial, "~/data/app.csv", "~"] {
             assert_eq!(recognise(text), Recognised::Typing, "{text}");
         }
@@ -1065,7 +1052,7 @@ mod tests {
     fn the_start_of_a_scheme_says_nothing_until_it_cannot_be_one() {
         assert_eq!(recognise(""), Recognised::Empty);
         assert_eq!(recognise("   "), Recognised::Empty);
-        for text in ["p", "post", "POSTGRESQL", "mongodb+", "redi"] {
+        for text in ["p", "post", "POSTGRESQL", "redi"] {
             assert_eq!(recognise(text), Recognised::Typing, "{text}");
         }
         for text in [

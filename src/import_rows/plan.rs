@@ -98,12 +98,7 @@ impl Plan {
             engine,
             schema,
             table,
-            chunks: chunks(
-                &checked.rows,
-                CHUNK_ROWS,
-                CHUNK_BYTES,
-                !engine.takes_new_fields(),
-            ),
+            chunks: chunks(&checked.rows, CHUNK_ROWS, CHUNK_BYTES, true),
             skip: options.on_duplicate == OnDuplicate::Skip && skips,
             begin,
             checked,
@@ -112,10 +107,9 @@ impl Plan {
 
     pub(crate) fn statement(&self, chunk: usize) -> Result<String, String> {
         let rows = &self.checked.rows[self.chunks[chunk].clone()];
-        // A document engine leaves a `None` out of its document, so every column goes
-        // to it; a SQL insert names only the columns the chunk's rows all hold.
+        // A SQL insert names only the columns the chunk's rows all hold.
         let used: Vec<usize> = (0..self.checked.columns.len())
-            .filter(|&k| self.engine.takes_new_fields() || rows[0].values[k].is_some())
+            .filter(|&k| rows[0].values[k].is_some())
             .collect();
         let columns: Vec<(&str, &str)> = used
             .iter()
@@ -257,19 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sql_chunk_names_its_present_columns_and_mongo_names_them_all() {
-        let rows = || vec![row(&[true, false], 1), row(&[true, false], 1)];
-        let sql = one_chunk(Engine::Postgres, rows()).statement(0).unwrap();
+    fn a_sql_chunk_names_its_present_columns() {
+        let rows = vec![row(&[true, false], 1), row(&[true, false], 1)];
+        let sql = one_chunk(Engine::Postgres, rows).statement(0).unwrap();
         assert!(
             sql.contains("(\"c0\") VALUES") && !sql.contains("c1"),
             "{sql}"
-        );
-
-        let mixed = vec![row(&[true, false], 1), row(&[false, true], 1)];
-        let mongo = one_chunk(Engine::MongoDb, mixed).statement(0).unwrap();
-        assert_eq!(
-            mongo,
-            "db.getCollection(\"t\").insertMany([{\"c0\": \"x\"},\n{\"c1\": \"x\"}])"
         );
     }
 }

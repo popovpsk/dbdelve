@@ -21,13 +21,12 @@ use serde::Deserialize;
 // and the two parsers are never interchangeable -- see `classify`'s doc.
 use sqlparser::ast::{
     AlterTableOperation, ConditionalStatementBlock, CopySource, CopyTarget, CreateTableOptions,
-    Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Select, Set, SetExpr,
-    SqlOption, Statement, TableFactor, TableObject, TransactionAccessMode, TransactionMode, Update,
+    Delete, Expr, Insert, ObjectName, ObjectNamePart, Query, Select, Set, SetExpr, SqlOption,
+    Statement, TableFactor, TableObject, TransactionAccessMode, TransactionMode, Update,
     UtilityOption, Visit, Visitor, visit_statements,
 };
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, PostgreSqlDialect, SQLiteDialect,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
@@ -35,7 +34,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace, Word};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::db::{
-    BinaryLiteral, ColumnDefinition, Engine, EngineSpec, ExplainMode, ExplainPrefix, FormatDialect,
+    BinaryLiteral, ColumnDefinition, Engine, EngineSpec, ExplainMode, FormatDialect,
     IdentifierQuote, Paging, Params, ParserDialect, SkipDuplicates, SqlSpec, StatementSplit,
     Syntax, TypedExplain, UnreadableFloor, UpdateSpelling,
 };
@@ -72,7 +71,6 @@ impl Buffer {
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
-            Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
         };
 
@@ -258,7 +256,6 @@ impl SortKey {
 /// well enough to say without guessing.
 pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
     match engine.syntax() {
-        Syntax::Mongo => return crate::mql::browse::order_by(statement),
         // A reply's order is the command's own; nothing sorts it.
         Syntax::Redis => return None,
         Syntax::Sql => {}
@@ -311,7 +308,6 @@ pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
 /// user did not write and cannot read.
 pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Option<String> {
     match engine.syntax() {
-        Syntax::Mongo => return crate::mql::browse::with_order_by(statement, keys),
         Syntax::Redis => return None,
         Syntax::Sql => {}
     }
@@ -346,12 +342,11 @@ pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Optio
     Some(splice(sql, &tree, insert_at..insert_at, &clause))
 }
 
-/// [`sql_paged`] for `engine`. A MongoDB or Redis preview comes back as it
-/// is.
+/// [`sql_paged`] for `engine`. A Redis preview comes back as it is.
 pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> {
     match engine.syntax() {
         Syntax::Sql => sql_paged(engine.spec(), statement, key),
-        Syntax::Mongo | Syntax::Redis => Some(statement.to_string()),
+        Syntax::Redis => Some(statement.to_string()),
     }
 }
 
@@ -512,7 +507,6 @@ pub fn insert_row(
 ) -> Result<String, String> {
     match engine.syntax() {
         Syntax::Sql => sql_insert_row(engine.spec(), schema, table, columns, types),
-        Syntax::Mongo => crate::mql::insert_row(table, columns, types),
         Syntax::Redis => crate::redis_cmd::edit::insert_row(schema, table, columns),
     }
 }
@@ -570,10 +564,6 @@ pub(crate) fn insert_rows(
 ) -> Result<String, String> {
     match engine.syntax() {
         Syntax::Sql => sql_insert_rows(engine.spec(), schema, table, columns, rows, skip),
-        Syntax::Mongo => {
-            let names: Vec<&str> = columns.iter().map(|&(name, _)| name).collect();
-            crate::mql::insert_many(table, &names, rows)
-        }
         Syntax::Redis => Err("Redis takes no imported rows.".into()),
     }
 }
@@ -586,9 +576,9 @@ pub(crate) fn sql_insert_rows(
     rows: &[Vec<Option<&Value>>],
     skip: bool,
 ) -> Result<String, String> {
-    let Some(&(first, _)) = columns.first() else {
+    if columns.is_empty() {
         return Err("There is nothing in this row to insert.".into());
-    };
+    }
     if rows.is_empty() {
         return Err("There are no rows to insert.".into());
     }
@@ -613,14 +603,10 @@ pub(crate) fn sql_insert_rows(
         }
         tuples.push(format!("({})", values.join(", ")));
     }
-    // ponytail: Stop and Skip only. Update-existing-row is deferred: Postgres cannot spell ON CONFLICT (pk) DO UPDATE under the pinned grammar, MySQL's matches any unique key, SQL Server and Snowflake would need MERGE.
+    // ponytail: Stop and Skip only. Update-existing-row is deferred: Postgres cannot spell ON CONFLICT (pk) DO UPDATE under the pinned grammar, and SQL Server would need MERGE.
     let tail = match (skip, spec.sql.skip_duplicates) {
         (false, _) => String::new(),
-        (true, SkipDuplicates::OnConflictDoNothing { .. }) => " ON CONFLICT DO NOTHING".into(),
-        (true, SkipDuplicates::OnDuplicateKey) => {
-            let first = spec.quote_identifier(first);
-            format!(" ON DUPLICATE KEY UPDATE {first} = {first}")
-        }
+        (true, SkipDuplicates::OnConflictDoNothing) => " ON CONFLICT DO NOTHING".into(),
         (true, SkipDuplicates::None) => {
             return Err("This engine cannot skip rows that already exist.".into());
         }
@@ -645,7 +631,7 @@ pub fn insert_template(
 ) -> Option<String> {
     match engine.syntax() {
         Syntax::Sql => sql_insert_template(engine.spec(), schema, table, columns),
-        Syntax::Mongo | Syntax::Redis => None,
+        Syntax::Redis => None,
     }
 }
 
@@ -722,7 +708,6 @@ pub fn delete_row_matching(
             },
             types,
         ),
-        Syntax::Mongo => crate::mql::delete_row(table, keys, types).ok(),
         Syntax::Redis => crate::redis_cmd::edit::delete_row(schema, table, keys, types).ok(),
     }
 }
@@ -1213,7 +1198,6 @@ fn delete_key_matches(spec: &SqlSpec, sql: &str, keys: &[&str]) -> bool {
 /// bracket and with `insertMany` for the multi-row insert.
 pub fn is_generated_write_on(engine: Engine, statement: &str) -> bool {
     match engine.syntax() {
-        Syntax::Mongo => crate::mql::is_generated_write(statement),
         Syntax::Redis => crate::redis_cmd::edit::is_generated_write(statement),
         Syntax::Sql => generated_write(&engine.spec().sql, statement),
     }
@@ -1472,7 +1456,6 @@ pub(crate) fn plugin_generated_writes(engine: Engine, sql: &str) -> Option<Vec<S
 fn generated_writes_for(engine: Engine, plugin: bool, sql: &str) -> Option<Vec<String>> {
     match engine.syntax() {
         Syntax::Sql => {}
-        Syntax::Mongo => return mongo_writes(sql),
         Syntax::Redis => return None,
     }
     if is_transaction_bracket(sql) {
@@ -1504,27 +1487,9 @@ fn generated_writes_for(engine: Engine, plugin: bool, sql: &str) -> Option<Vec<S
         .then_some(statements)
 }
 
-/// [`generated_writes`] for MongoDB: refused where the gate refuses, and
-/// otherwise each statement's own text from the parse, without its `;`.
-fn mongo_writes(text: &str) -> Option<Vec<String>> {
-    if !crate::mql::is_generated_write(text) {
-        return None;
-    }
-    let statements: Vec<String> = crate::mql::parse(text)
-        .ok()?
-        .iter()
-        .map(|statement| text.get(statement.span.clone()).map(str::to_owned))
-        .collect::<Option<_>>()?;
-    statements
-        .iter()
-        .all(|statement| crate::mql::is_generated_write(statement))
-        .then_some(statements)
-}
-
 /// [`delete_matches_key`] for the engine the statement is bound for.
 pub fn delete_matches_key_on(engine: Engine, statement: &str, keys: &[&str]) -> bool {
     match engine.syntax() {
-        Syntax::Mongo => crate::mql::delete_matches_key(statement, keys),
         Syntax::Redis => crate::redis_cmd::edit::delete_matches_key(statement, keys),
         Syntax::Sql => delete_key_matches(&engine.spec().sql, statement, keys),
     }
@@ -1562,7 +1527,6 @@ pub fn draft_deletes_match(
 ) -> Option<usize> {
     match engine.syntax() {
         Syntax::Sql => {}
-        Syntax::Mongo => return crate::mql::draft_deletes_match(batch, keys, table),
         Syntax::Redis => return None,
     }
     let spec = engine.spec();
@@ -1659,9 +1623,6 @@ pub fn row_guard(engine: Engine, statement: &str) -> Option<String> {
 pub(crate) fn row_read(engine: Engine, statement: &str) -> Option<String> {
     match engine.syntax() {
         Syntax::Sql => {}
-        // An `updateOne` never changes `_id`, so the read by the `_id` the write
-        // names finds the document it wrote.
-        Syntax::Mongo => return crate::mql::browse::row_reread(statement),
         Syntax::Redis => return None,
     }
     let spec = &engine.spec().sql;
@@ -1806,7 +1767,6 @@ pub(crate) fn written_table(engine: Engine, statement: &str) -> Option<Vec<Strin
 pub(crate) fn row_reread(engine: Engine, statement: &str) -> Option<String> {
     match engine.syntax() {
         Syntax::Sql => {}
-        Syntax::Mongo => return crate::mql::browse::row_reread(statement),
         Syntax::Redis => return None,
     }
     let spec = &engine.spec().sql;
@@ -1855,7 +1815,6 @@ pub(crate) fn row_reread(engine: Engine, statement: &str) -> Option<String> {
 /// brackets here would only widen what is accepted.
 pub fn is_generated_select(engine: Engine, sql: &str) -> bool {
     match engine.syntax() {
-        Syntax::Mongo => return crate::mql::browse::is_generated_read(sql),
         Syntax::Redis => return crate::redis_cmd::browse::is_generated_read(sql),
         Syntax::Sql => {}
     }
@@ -2417,13 +2376,11 @@ fn escaped_quote(text: &str, quotes: &[u8]) -> bool {
 /// this grammar reads as a `literal`, except on a spec where `"…"` is a string
 /// ([`SqlSpec::double_quoted_strings`]), whose `WHERE "id" = 'id'` holds on
 /// every row.
-fn column_name(spec: &SqlSpec, node: tree_sitter::Node, sql: &str) -> Option<String> {
+fn column_name(_spec: &SqlSpec, node: tree_sitter::Node, sql: &str) -> Option<String> {
     let text = sql.get(node.byte_range())?;
     match node.kind() {
         "field" => field_name(node, sql),
-        "literal" if text.starts_with('"') && !spec.double_quoted_strings => {
-            Some(unquote(text, '"'))
-        }
+        "literal" if text.starts_with('"') => Some(unquote(text, '"')),
         _ => None,
     }
 }
@@ -3038,7 +2995,6 @@ fn repeats(count: u64) -> Result<(), String> {
 pub(crate) fn update_batch(engine: Engine, rows: &[PendingRow]) -> Result<String, String> {
     match engine.syntax() {
         Syntax::Sql => sql_update_batch(engine.spec(), rows),
-        Syntax::Mongo => crate::mql::update_batch(rows),
         Syntax::Redis => crate::redis_cmd::edit::update_batch(rows),
     }
 }
@@ -3174,7 +3130,6 @@ pub(crate) fn draft_batch(
 ) -> Result<String, String> {
     match engine.syntax() {
         Syntax::Sql => sql_draft_batch(engine.spec(), deletes, updates, inserts),
-        Syntax::Mongo => crate::mql::draft_batch(deletes, updates, inserts),
         Syntax::Redis => {
             Err("A draft that adds or deletes rows is not written for this engine.".into())
         }
@@ -3494,12 +3449,9 @@ impl Verdict {
 }
 
 /// Whether `sql` can be put in an Explain mode, and why not when it cannot.
-pub(crate) fn explainable(engine: Engine, sql: &str) -> Result<(), String> {
-    match engine.syntax() {
-        Syntax::Mongo => crate::mql::explainable(sql),
-        // The server refuses what it cannot explain, and says so.
-        Syntax::Sql | Syntax::Redis => Ok(()),
-    }
+pub(crate) fn explainable(_engine: Engine, _sql: &str) -> Result<(), String> {
+    // The server refuses what it cannot explain, and says so.
+    Ok(())
 }
 
 /// The Explain mode of a statement the user typed as an `EXPLAIN` themselves,
@@ -3507,16 +3459,10 @@ pub(crate) fn explainable(engine: Engine, sql: &str) -> Result<(), String> {
 /// front of the statement explained, never off the statement itself.
 ///
 /// `None` wherever the answer is a shape `explain::parse` does not read:
-/// MySQL's traditional `EXPLAIN` and both of MariaDB's are tables, SQLite's
-/// bare `EXPLAIN` is bytecode, and a `FORMAT` other than text or tree is JSON,
+/// SQLite's bare `EXPLAIN` is bytecode, and a `FORMAT` other than text is JSON,
 /// XML or YAML. Those stay in the grid, where they are at least legible.
 pub(crate) fn typed_explain(engine: Engine, sql: &str) -> Option<ExplainMode> {
-    if engine.syntax() == Syntax::Redis {
-        return None;
-    }
-    let Some(dialect) = dialect(engine) else {
-        return crate::mql::typed_explain(sql);
-    };
+    let dialect = dialect(engine)?;
     let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize().ok()?;
     let mut tokens = tokens
         .iter()
@@ -3561,19 +3507,6 @@ pub(crate) fn typed_explain(engine: Engine, sql: &str) -> Option<ExplainMode> {
                 false => ExplainMode::Plan,
             },
         ),
-        TypedExplain::MySql => {
-            let analyze = tokens
-                .next_if(|token| word(Some(token), "ANALYZE"))
-                .is_some();
-            let tree = match tokens.next_if(|token| word(Some(token), "FORMAT")) {
-                Some(_) => tokens.next()? == &Token::Eq && word(tokens.next().as_ref(), "TREE"),
-                None => analyze,
-            };
-            tree.then_some(match analyze {
-                true => ExplainMode::Analyze,
-                false => ExplainMode::Plan,
-            })
-        }
         TypedExplain::Sqlite => (word(tokens.next().as_ref(), "QUERY")
             && word(tokens.next().as_ref(), "PLAN"))
         .then_some(ExplainMode::Plan),
@@ -3593,14 +3526,8 @@ pub(crate) fn classify(engine: Engine, sql: &str) -> Verdict {
         return crate::redis_cmd::classify(sql);
     }
     let Some(dialect) = dialect(engine) else {
-        return crate::mql::classify(sql);
+        return Verdict::READ;
     };
-
-    if engine.spec().sql.explain_analyze == Some(ExplainPrefix::Analyze)
-        && let Some(explain) = mariadb_analyze_as_explain(dialect.as_ref(), sql)
-    {
-        return classify(engine, &explain);
-    }
 
     if let Some(american) = analyse_as_analyze(dialect.as_ref(), sql) {
         return classify(engine, &american);
@@ -3630,7 +3557,6 @@ pub(crate) fn classify(engine: Engine, sql: &str) -> Verdict {
     };
     let parser_dialect = spec.sql.parser_dialect;
     if parser_dialect == ParserDialect::Generic && lexes_apart(dialect.as_ref(), sql)
-        || parser_dialect == ParserDialect::MySql && runs_mariadb_comment(dialect.as_ref(), sql)
         || !ends_line_comments_as_sqlparser_does(parser_dialect)
             && line_comment_past_carriage_return(dialect.as_ref(), sql)
     {
@@ -4039,7 +3965,7 @@ fn calls_verdict(dialect: &dyn Dialect, parser_dialect: ParserDialect, sql: &str
 /// `sql_mode=ORACLE`, a session setting this cannot see, so there it is read
 /// as the column it is by default.
 fn advances_by_name(dialect: ParserDialect) -> bool {
-    matches!(dialect, ParserDialect::Generic | ParserDialect::Snowflake)
+    matches!(dialect, ParserDialect::Generic)
 }
 
 /// Calls that act outside the transaction they run in, so no read-only hold
@@ -4152,29 +4078,12 @@ fn lexes_apart(dialect: &dyn Dialect, sql: &str) -> bool {
     }) || whole && end != sql.len()
 }
 
-/// Whether `sql` holds MariaDB's `/*M! … */`, which MariaDB runs and
-/// sqlparser's MySQL tokenizer keeps as a comment, unlike the `/*! … */` it
-/// reads the inside of. Nothing in the dialect tells MariaDB from MySQL, which
-/// ignores it, so it is unreadable to both.
-fn runs_mariadb_comment(dialect: &dyn Dialect, sql: &str) -> bool {
-    located_prefix(dialect, sql).0.iter().any(|(token, _)| {
-        matches!(
-            token,
-            Token::Whitespace(Whitespace::MultiLineComment(comment)) if comment.starts_with("M!")
-        )
-    })
-}
-
 /// Whether the servers read in `dialect` end a `--` comment where sqlparser's
 /// tokenizer does: Postgres's dialect stops at a carriage return as Postgres
-/// does, and MySQL, MariaDB, SQLite and Turso, like the tokenizer elsewhere,
-/// run on to a newline. DuckDB's own tokenizer stops at a carriage return, and
-/// Snowflake's and SQL Server's are not known to agree.
+/// does, and SQLite, like the tokenizer elsewhere, runs on to a newline.
+/// SQL Server's is not known to agree.
 fn ends_line_comments_as_sqlparser_does(dialect: ParserDialect) -> bool {
-    matches!(
-        dialect,
-        ParserDialect::PostgreSql | ParserDialect::MySql | ParserDialect::Sqlite
-    )
+    matches!(dialect, ParserDialect::PostgreSql | ParserDialect::Sqlite)
 }
 
 /// Whether any `--` comment in `sql` runs on past a carriage return.
@@ -4567,54 +4476,10 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
     match dialect {
         ParserDialect::Generic => Box::new(GenericDialect {}),
         ParserDialect::PostgreSql => Box::new(PostgreSqlDialect {}),
-        ParserDialect::MySql => Box::new(MySqlDialect {}),
         ParserDialect::Sqlite => Box::new(SQLiteDialect {}),
-        ParserDialect::DuckDb => Box::new(DuckDbDialect {}),
-        ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
     }
-}
-
-/// MariaDB's `ANALYZE <statement>` respelled as the `EXPLAIN ANALYZE` sqlparser
-/// reads, so it is classified by the statement it runs, as MySQL's is.
-///
-/// Only a statement that opens with a DML keyword qualifies. `ANALYZE TABLE t`
-/// is a write sqlparser already reads, and would turn into an `EXPLAIN` of the
-/// query `TABLE t`; anything else this does not recognise stays unreadable.
-fn mariadb_analyze_as_explain(dialect: &dyn Dialect, sql: &str) -> Option<String> {
-    let tokens = Tokenizer::new(dialect, sql).tokenize().ok()?;
-    let mut tokens = tokens
-        .iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .peekable();
-    let keyword = |token: Option<&Token>| match token {
-        Some(Token::Word(word)) => Some(word.keyword),
-        _ => None,
-    };
-    if keyword(tokens.next()) != Some(Keyword::ANALYZE) {
-        return None;
-    }
-    if keyword(tokens.peek().copied()) == Some(Keyword::FORMAT) {
-        tokens.next();
-        if tokens.next() != Some(&Token::Eq) || keyword(tokens.next()) != Some(Keyword::JSON) {
-            return None;
-        }
-    }
-    let statement = tokens.next()?;
-    let dml = *statement == Token::LParen
-        || matches!(
-            keyword(Some(statement)),
-            Some(
-                Keyword::SELECT
-                    | Keyword::WITH
-                    | Keyword::INSERT
-                    | Keyword::REPLACE
-                    | Keyword::UPDATE
-                    | Keyword::DELETE
-            )
-        );
-    dml.then(|| format!("EXPLAIN {sql}"))
 }
 
 /// Postgres's `EXPLAIN ANALYSE <statement>`, which runs the statement as
@@ -4645,105 +4510,6 @@ fn analyse_as_analyze(dialect: &dyn Dialect, sql: &str) -> Option<String> {
 pub(crate) fn rerunnable(engine: Engine, sql: &str) -> bool {
     let verdict = classify(engine, sql);
     verdict.mode == Mode::ReadOnly && verdict.destructive.is_empty()
-}
-
-/// Whether the last statement of `sql` answers with rows: a query, or a
-/// write with a `RETURNING`. DuckDB answers a command with a result set too,
-/// a single `Count` or `Success` column, which only the statement tells apart
-/// from a query's own column of that name.
-///
-/// duckdb-rs keeps the type DuckDB gives a prepared statement to itself, so
-/// it is read off the text: the last statement alone, so an earlier one the
-/// grammar cannot read does not hide it, and by its first word where the
-/// grammar cannot read it either -- DuckDB has queries of its own, `TABLE t`
-/// or `PIVOT`, as well as commands. A word not known as a command reads as a
-/// query, since showing a command's count as a row costs less than dropping
-/// a query's rows.
-pub(crate) fn answers_with_rows(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine) else {
-        return false;
-    };
-    let Some(tokens) = located_tokens(dialect.as_ref(), sql) else {
-        return true;
-    };
-    let Some(last) = between_semicolons(&tokens).pop() else {
-        return false;
-    };
-    match SqlParser::parse_sql(dialect.as_ref(), &sql[last.clone()]) {
-        Ok(statements) => statements.last().is_some_and(statement_answers_with_rows),
-        Err(_) => !tokens
-            .iter()
-            .filter(|(_, range)| last.contains(&range.start))
-            .find_map(|(token, _)| match token {
-                Token::Word(word) => Some(word),
-                _ => None,
-            })
-            .is_some_and(|word| {
-                COMMAND_WORDS
-                    .iter()
-                    .any(|command| word.value.eq_ignore_ascii_case(command))
-            }),
-    }
-}
-
-/// The first words of the statements DuckDB answers with a `Count` or a
-/// `Success` of its own.
-const COMMAND_WORDS: &[&str] = &[
-    "ABORT",
-    "ALTER",
-    "ANALYZE",
-    "ATTACH",
-    "BEGIN",
-    "CHECKPOINT",
-    "COMMENT",
-    "COMMIT",
-    "COPY",
-    "CREATE",
-    "DEALLOCATE",
-    "DELETE",
-    "DETACH",
-    "DROP",
-    "END",
-    "EXPORT",
-    "FORCE",
-    "IMPORT",
-    "INSERT",
-    "INSTALL",
-    "LOAD",
-    "MERGE",
-    "PREPARE",
-    "RESET",
-    "ROLLBACK",
-    "SET",
-    "START",
-    "TRUNCATE",
-    "UPDATE",
-    "USE",
-    "VACUUM",
-];
-
-fn statement_answers_with_rows(statement: &Statement) -> bool {
-    match statement {
-        Statement::Query(query) => query_answers_with_rows(query),
-        Statement::Insert(Insert { returning, .. })
-        | Statement::Update(Update { returning, .. })
-        | Statement::Delete(Delete { returning, .. }) => returning.is_some(),
-        Statement::Merge(Merge { output, .. }) => output.is_some(),
-        _ => false,
-    }
-}
-
-/// A query answers with rows unless its body is a write a `WITH` leads:
-/// `WITH s AS (…) INSERT INTO t SELECT * FROM s` parses as a query.
-fn query_answers_with_rows(query: &Query) -> bool {
-    match query.body.as_ref() {
-        SetExpr::Insert(statement)
-        | SetExpr::Update(statement)
-        | SetExpr::Delete(statement)
-        | SetExpr::Merge(statement) => statement_answers_with_rows(statement),
-        SetExpr::Query(query) => query_answers_with_rows(query),
-        _ => true,
-    }
 }
 
 /// Whether a submission may be stopped part way once its rows pass the limit:
@@ -5157,7 +4923,6 @@ pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
                 && rerunnable(engine, sql)
                 && !touches_session(engine, sql)
         }
-        Syntax::Mongo => crate::mql::snapshot_read(sql),
         Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
     }
 }
@@ -5295,7 +5060,7 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
         return crate::redis_cmd::leaves(sql);
     }
     let mut leaves = Leaves::default();
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return leaves;
     };
     match SqlParser::parse_sql(dialect.as_ref(), sql) {
@@ -5348,51 +5113,10 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
                 Some(Keyword::PRAGMA) => tokens.contains(&Token::Eq),
                 _ => false,
             };
-            if defines_stored_program(engine, &tokens) {
-                leaves.transaction = Some(false);
-            }
         }
     }
     leaves.settings |= touches_session(engine, sql);
     leaves
-}
-
-/// MySQL's `autocommit` as the last assignment of it in `sql` leaves it:
-/// `Some(true)` on, `Some(false)` off, `None` where no statement assigns it.
-pub(crate) fn autocommit_assigned(engine: Engine, sql: &str) -> Option<bool> {
-    if !implicitly_commits(engine) {
-        return None;
-    }
-    let dialect = dialect(engine)?;
-    let statements = SqlParser::parse_sql(dialect.as_ref(), sql).ok()?;
-    (statements.iter().rev()).find_map(|statement| match statement {
-        Statement::Set(set) => transaction_by_setting(&set.to_string()).map(|open| !open),
-        _ => None,
-    })
-}
-
-/// Whether the end [`leaves`] reads in `sql` rests on `autocommit` turned on
-/// alone: the last statement of it that opens or ends a transaction is that
-/// assignment, which commits only where `autocommit` was off.
-pub(crate) fn ends_by_autocommit_alone(engine: Engine, sql: &str) -> bool {
-    if !implicitly_commits(engine) {
-        return false;
-    }
-    let Some(dialect) = dialect(engine) else {
-        return false;
-    };
-    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
-        return false;
-    };
-    let last = (statements.iter().rev()).find_map(|statement| {
-        let mut one = Leaves::default();
-        one.add(engine, statement);
-        one.transaction.map(|open| (open, statement))
-    });
-    matches!(
-        last,
-        Some((false, Statement::Set(set))) if transaction_by_setting(&set.to_string()) == Some(false)
-    )
 }
 
 /// Whether `sql` may leave a transaction open where [`leaves`] cannot say:
@@ -5402,7 +5126,7 @@ pub(crate) fn ends_by_autocommit_alone(engine: Engine, sql: &str) -> bool {
 /// transaction control among other statements, which an error part way
 /// through stops short of a `COMMIT` that would end it.
 pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     if let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) {
@@ -5424,9 +5148,6 @@ pub(crate) fn transaction_uncertain(engine: Engine, sql: &str) -> bool {
     let tokens = Tokenizer::new(dialect.as_ref(), sql)
         .tokenize()
         .unwrap_or_default();
-    if defines_stored_program(engine, &tokens) {
-        return false;
-    }
     if engine.opens_transactions_mid_batch() {
         return !defines_module(&tokens) && opens_transaction_anywhere(&tokens);
     }
@@ -5504,32 +5225,11 @@ fn statement_heads(tokens: &[Token]) -> impl Iterator<Item = Vec<Keyword>> + '_ 
         })
 }
 
-/// Whether unreadable `tokens` define a stored program on MySQL or MariaDB:
-/// a `CREATE` naming a `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` before
-/// its body. The `BEGIN … END` that body holds runs only when the program
-/// does, and the `CREATE` commits the open transaction as any DDL there does.
-fn defines_stored_program(engine: Engine, tokens: &[Token]) -> bool {
-    let mut keywords = tokens.iter().filter_map(|token| match token {
-        Token::Word(word) => Some(word.keyword),
-        _ => None,
-    });
-    implicitly_commits(engine)
-        && keywords.next() == Some(Keyword::CREATE)
-        && keywords
-            .take_while(|keyword| !matches!(keyword, Keyword::BEGIN | Keyword::DO))
-            .any(|keyword| {
-                matches!(
-                    keyword,
-                    Keyword::PROCEDURE | Keyword::FUNCTION | Keyword::TRIGGER | Keyword::EVENT
-                )
-            })
-}
-
 /// Whether `sql` ends a transaction somewhere in it. A submission can end the
 /// open transaction and open the next in one go (`COMMIT;` then `BEGIN;`), and
 /// [`Leaves`] only says where it lands.
 pub(crate) fn ends_transaction(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
@@ -5550,7 +5250,7 @@ pub(crate) fn ends_transaction(engine: Engine, sql: &str) -> bool {
 /// also inside a T-SQL `BEGIN … END` block or an `IF` branch, which
 /// [`leaves`] reads as ending the transaction just the same.
 pub(crate) fn ends_transaction_at_any_depth(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
@@ -5640,7 +5340,7 @@ pub(crate) fn trancount_after(
 /// that never says a transaction was rolled back when it may have
 /// committed.
 pub(crate) fn may_commit(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     match SqlParser::parse_sql(dialect.as_ref(), sql) {
@@ -5660,7 +5360,7 @@ pub(crate) fn may_commit(engine: Engine, sql: &str) -> bool {
 /// Whether the last statement of `sql` that ends a transaction commits it,
 /// rather than rolling it back.
 pub(crate) fn last_end_commits(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
@@ -5684,7 +5384,7 @@ pub(crate) fn last_end_commits(engine: Engine, sql: &str) -> bool {
 /// Whether `sql` rolls back to a savepoint, which takes a failed Postgres
 /// transaction back to before its failure.
 pub(crate) fn rolls_back_to_savepoint(engine: Engine, sql: &str) -> bool {
-    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+    let Some(dialect) = dialect(engine) else {
         return false;
     };
     SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
@@ -5723,7 +5423,7 @@ pub(crate) fn after_last_end(engine: Engine, sql: &str) -> &str {
 
 /// Whether a `SAVEPOINT` outside a transaction opens one, as SQLite's does.
 fn savepoint_opens_transaction(engine: Engine) -> bool {
-    matches!(engine, Engine::Sqlite | Engine::Turso)
+    matches!(engine, Engine::Sqlite)
 }
 
 impl Leaves {
@@ -5754,68 +5454,20 @@ impl Leaves {
                 chain,
                 savepoint: None,
             } => self.transaction = Some(*chain),
-            // Turning MySQL's `autocommit` off, or SQL Server's implicit
-            // transactions on, leaves every later statement inside one.
+            // Turning SQL Server's implicit transactions on leaves every later
+            // statement inside one.
             Statement::Set(set) => {
                 self.settings = true;
                 if let Some(open) = transaction_by_setting(&set.to_string()) {
                     self.transaction = Some(open);
                 }
             }
-            // MySQL and MariaDB commit the open transaction before these
-            // run, and `LOCK TABLES` does as well.
-            Statement::LockTables { .. } if implicitly_commits(engine) => {
-                self.settings = true;
-                self.transaction = Some(false);
-            }
-            // `UNLOCK TABLES` commits only where `LOCK TABLES` took a lock,
-            // which nothing here can see: read as ending nothing, so a
-            // transaction it may have ended is still read as open, the side
-            // an idle close cannot lose work on.
             Statement::Use(_)
             | Statement::LockTables { .. }
             | Statement::UnlockTables
             | Statement::Pragma { is_eq: true, .. } => self.settings = true,
             Statement::CreateTable(table) => {
                 self.settings |= table.temporary || table.name.to_string().starts_with('#');
-                if !table.temporary && implicitly_commits(engine) {
-                    self.transaction = Some(false);
-                }
-            }
-            Statement::Drop { temporary, .. } if !temporary && implicitly_commits(engine) => {
-                self.transaction = Some(false)
-            }
-            Statement::CreateView(_)
-            | Statement::CreateIndex(_)
-            | Statement::CreateRole(_)
-            | Statement::CreateSchema { .. }
-            | Statement::CreateDatabase { .. }
-            | Statement::CreateFunction(_)
-            | Statement::CreateProcedure { .. }
-            | Statement::CreateTrigger(_)
-            | Statement::CreateServer(_)
-            | Statement::CreateUser(_)
-            | Statement::CreateSequence { .. }
-            | Statement::AlterTable(_)
-            | Statement::AlterSchema(_)
-            | Statement::AlterIndex { .. }
-            | Statement::AlterView { .. }
-            | Statement::AlterFunction(_)
-            | Statement::AlterRole { .. }
-            | Statement::AlterUser(_)
-            | Statement::DropFunction(_)
-            | Statement::DropProcedure { .. }
-            | Statement::DropTrigger(_)
-            | Statement::RenameTable(_)
-            | Statement::Truncate(_)
-            | Statement::Grant(_)
-            | Statement::Revoke(_)
-            | Statement::Analyze(_)
-            | Statement::OptimizeTable { .. }
-            | Statement::Flush { .. }
-                if implicitly_commits(engine) =>
-            {
-                self.transaction = Some(false)
             }
             Statement::Query(query) => {
                 if let SetExpr::Select(select) = query.body.as_ref()
@@ -5833,18 +5485,9 @@ impl Leaves {
     }
 }
 
-/// Whether `engine` commits the open transaction at a data definition
-/// statement, a table lock or an account statement: MySQL and MariaDB do,
-/// so the transaction a Manual switch is holding ends with one.
-pub(crate) fn implicitly_commits(engine: Engine) -> bool {
-    matches!(engine, Engine::MySql | Engine::MariaDb)
-}
-
 /// What a `SET` does to the session's transaction, read off its text:
-/// `Some(true)` for MySQL's `autocommit` turned off or SQL Server's
-/// `IMPLICIT_TRANSACTIONS` turned on, which leave the next statement inside a
-/// transaction, and `Some(false)` for `autocommit` turned on, which commits
-/// the one open. `None` for any other `SET`, or one assigning more than this.
+/// `Some(true)` for SQL Server's `IMPLICIT_TRANSACTIONS` turned on, which
+/// leaves the next statement inside a transaction. `None` for any other `SET`.
 fn transaction_by_setting(set: &str) -> Option<bool> {
     let spelled: String = set
         .chars()
@@ -5859,8 +5502,6 @@ fn transaction_by_setting(set: &str) -> Option<bool> {
         .or_else(|| setting.strip_prefix("LOCAL"))
         .unwrap_or(setting);
     match setting {
-        "AUTOCOMMIT=0" | "AUTOCOMMIT=OFF" | "AUTOCOMMIT=FALSE" => Some(true),
-        "AUTOCOMMIT=1" | "AUTOCOMMIT=ON" | "AUTOCOMMIT=TRUE" => Some(false),
         "IMPLICIT_TRANSACTIONSON" => Some(true),
         _ => None,
     }
@@ -6359,7 +6000,6 @@ pub(crate) fn startup_statements(
 pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> {
     match engine.syntax() {
         Syntax::Sql => {}
-        Syntax::Mongo => return crate::mql::format(sql),
         Syntax::Redis => return Err("Not formatting: a Redis command is one line, as typed."),
     }
     let reader = parser(engine.spec().sql.parser_dialect);
@@ -6447,9 +6087,7 @@ pub(crate) fn format_selection(
                     .any(|(token, range)| !is_layout(token) && range.start < at && at < range.end)
             })
         }
-        None => [selection.start, selection.end]
-            .iter()
-            .any(|&at| crate::mql::splits_a_token(sql, at)),
+        None => false,
     };
     if splits {
         return Err(
@@ -6659,7 +6297,7 @@ mod tests {
             assert!(!is_generated_role_change(pg, sql), "{sql}");
         }
         assert!(!is_generated_role_change(
-            Engine::MySql,
+            Engine::Sqlite,
             "CREATE ROLE app_rw NOLOGIN;"
         ));
     }
@@ -6772,7 +6410,7 @@ mod tests {
             assert!(!is_generated_grant_change(pg, sql), "{sql}");
         }
         assert!(!is_generated_grant_change(
-            Engine::MySql,
+            Engine::Sqlite,
             "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\";"
         ));
     }
@@ -6848,72 +6486,24 @@ mod tests {
     }
 
     #[test]
-    fn mysql_reads_a_statement_that_commits_implicitly_as_ending_the_transaction() {
+    fn a_savepoint_opens_a_transaction_on_sqlite_only() {
         use crate::db::Engine;
 
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            for sql in [
-                "CREATE TABLE u (id INT)",
-                "ALTER TABLE t ADD COLUMN b INT",
-                "DROP TABLE t",
-                "TRUNCATE TABLE t",
-                "CREATE INDEX i ON t (a)",
-                "RENAME TABLE t TO u",
-                "LOCK TABLES t WRITE",
-                "LOCK TABLES t WRITE; UNLOCK TABLES",
-                "GRANT SELECT ON d.* TO 'ana'@'%'",
-                "INSERT INTO t VALUES (1); CREATE TABLE u (id INT)",
-            ] {
-                assert_eq!(
-                    leaves(engine, sql).transaction,
-                    Some(false),
-                    "{engine:?}: {sql}"
-                );
-            }
-            for sql in [
-                // It commits only where `LOCK TABLES` took a lock, which an
-                // open transaction may never have.
-                "UNLOCK TABLES",
-                "CREATE TEMPORARY TABLE u (id INT)",
-                "DROP TEMPORARY TABLE u",
-                "INSERT INTO t VALUES (1)",
-                "SELECT 1",
-            ] {
-                assert_eq!(leaves(engine, sql).transaction, None, "{engine:?}: {sql}");
-            }
-            // One that opens the next transaction after it leaves one open.
-            assert_eq!(
-                leaves(engine, "CREATE TABLE u (id INT); BEGIN").transaction,
-                Some(true)
-            );
-        }
-        // Postgres runs DDL inside the transaction.
+        let engine = Engine::Sqlite;
         assert_eq!(
-            leaves(Engine::Postgres, "CREATE TABLE u (id INT)").transaction,
-            None
+            leaves(engine, "SAVEPOINT s").transaction,
+            Some(true),
+            "{engine:?}"
         );
-    }
-
-    #[test]
-    fn a_savepoint_opens_a_transaction_on_sqlite_and_turso_only() {
-        use crate::db::Engine;
-
-        for engine in [Engine::Sqlite, Engine::Turso] {
-            assert_eq!(
-                leaves(engine, "SAVEPOINT s").transaction,
-                Some(true),
-                "{engine:?}"
-            );
-            assert_eq!(
-                leaves(engine, "SAVEPOINT s; UPDATE t SET a = 1").transaction,
-                Some(true),
-                "{engine:?}"
-            );
-            // A startup script would start every session inside it.
-            let refused = startup_statements(engine, Mode::Full, &[], "SAVEPOINT s")
-                .expect_err("a savepoint leaves a transaction open");
-            assert!(refused.contains("transaction"), "{refused}");
-        }
+        assert_eq!(
+            leaves(engine, "SAVEPOINT s; UPDATE t SET a = 1").transaction,
+            Some(true),
+            "{engine:?}"
+        );
+        // A startup script would start every session inside it.
+        let refused = startup_statements(engine, Mode::Full, &[], "SAVEPOINT s")
+            .expect_err("a savepoint leaves a transaction open");
+        assert!(refused.contains("transaction"), "{refused}");
         // Postgres refuses one outside a transaction; inside one it ends
         // nothing.
         assert_eq!(leaves(Engine::Postgres, "SAVEPOINT s").transaction, None);
@@ -6923,38 +6513,22 @@ mod tests {
     fn a_savepoint_released_where_it_was_opened_leaves_the_transaction_as_it_was() {
         use crate::db::Engine;
 
-        for engine in [Engine::Sqlite, Engine::Turso] {
-            let left = |sql| leaves(engine, sql).transaction;
-            // Outside a transaction it opened one, and the release ended it;
-            // inside one it left the enclosing one open. Either way, as the
-            // submission found it.
-            assert_eq!(left("SAVEPOINT s; UPDATE t SET a = 1; RELEASE s"), None);
-            assert_eq!(left("SAVEPOINT s; RELEASE SAVEPOINT S"), None);
-            assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE a"), None);
-            // A release of an inner one keeps the outer one open.
-            assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE b"), Some(true));
-            // One the submission's own `BEGIN` encloses.
-            assert_eq!(left("BEGIN; SAVEPOINT s; RELEASE s"), Some(true));
-            assert_eq!(left("COMMIT; SAVEPOINT s; RELEASE s"), Some(false));
-            // Opened by an earlier submission: whether its release ends the
-            // transaction cannot be told, so it is still read as open.
-            assert_eq!(left("RELEASE s"), None);
-            assert_eq!(left("SAVEPOINT a; RELEASE s"), Some(true));
-        }
-    }
-
-    #[test]
-    fn an_engine_whose_requests_keep_no_session_offers_no_manual() {
-        use crate::db::Engine;
-
-        // A `BEGIN` there ends with its request, so a switch reading Manual
-        // would sit over writes that each commit on their own.
-        for engine in Engine::ALL {
-            if engine.spec().sql.stateless_requests {
-                assert_eq!(engine.begins_transaction(), None, "{engine:?}");
-            }
-        }
-        assert_eq!(Engine::Snowflake.begins_transaction(), None);
+        let left = |sql| leaves(Engine::Sqlite, sql).transaction;
+        // Outside a transaction it opened one, and the release ended it;
+        // inside one it left the enclosing one open. Either way, as the
+        // submission found it.
+        assert_eq!(left("SAVEPOINT s; UPDATE t SET a = 1; RELEASE s"), None);
+        assert_eq!(left("SAVEPOINT s; RELEASE SAVEPOINT S"), None);
+        assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE a"), None);
+        // A release of an inner one keeps the outer one open.
+        assert_eq!(left("SAVEPOINT a; SAVEPOINT b; RELEASE b"), Some(true));
+        // One the submission's own `BEGIN` encloses.
+        assert_eq!(left("BEGIN; SAVEPOINT s; RELEASE s"), Some(true));
+        assert_eq!(left("COMMIT; SAVEPOINT s; RELEASE s"), Some(false));
+        // Opened by an earlier submission: whether its release ends the
+        // transaction cannot be told, so it is still read as open.
+        assert_eq!(left("RELEASE s"), None);
+        assert_eq!(left("SAVEPOINT a; RELEASE s"), Some(true));
     }
 
     #[test]
@@ -6968,7 +6542,7 @@ mod tests {
         assert_eq!(Engine::Postgres.begins_transaction(), Some("BEGIN"));
 
         // Where neither has a transaction to offer, both say so.
-        for engine in [Engine::MongoDb, Engine::Redis] {
+        for engine in [Engine::ClickHouse, Engine::Redis] {
             assert_eq!(engine.transaction_start(), None, "{engine:?}");
             assert_eq!(engine.begins_transaction(), None, "{engine:?}");
         }
@@ -6981,7 +6555,7 @@ mod tests {
         // What Commit sends while auto-commit is off. `leaves` reading the
         // pair as closed would leave the switch saying "off" over a session
         // that is autocommitting again.
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::Sqlite] {
             let begin = engine.begins_transaction().expect("opens one");
             let sent = format!("COMMIT;\n\n{begin};");
             assert_eq!(leaves(engine, &sent).transaction, Some(true), "{engine:?}");
@@ -7352,44 +6926,6 @@ mod tests {
         assert_eq!(queued_texts(sql, &ranges), vec!["SELECT 2", "SELECT 3"]);
     }
 
-    /// Issue #298: a selection of the INSERT ran every statement after it.
-    #[test]
-    fn a_mysql_selection_stops_at_its_last_statement_past_a_backslash_escape() {
-        let sql = "SELECT 1;\nINSERT INTO t (a) VALUES ('O\\'Brien');\nSELECT 2;\nSELECT 3;";
-        let insert = sql.find("INSERT").unwrap();
-        let selection = insert - 3..sql.find("SELECT 2").unwrap();
-        let ranges = queued_statements(Engine::MySql, sql, Some(selection));
-        assert_eq!(
-            queued_texts(sql, &ranges),
-            vec!["SELECT 1", "INSERT INTO t (a) VALUES ('O\\'Brien')"]
-        );
-    }
-
-    #[test]
-    fn a_mysql_hash_comment_holds_no_quote_and_no_statement() {
-        let sql = "SELECT 1;\n# it's a comment; still one\nSELECT 2;\nSELECT 3;";
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            let ranges = queued_statements(engine, sql, None);
-            assert_eq!(
-                queued_texts(sql, &ranges),
-                vec!["SELECT 1", "SELECT 2", "SELECT 3"],
-                "{engine:?}"
-            );
-        }
-    }
-
-    /// Blanking is for finding boundaries only: what runs is the buffer's own
-    /// text, comment and escape included.
-    #[test]
-    fn a_mysql_statement_runs_with_its_comment_and_escapes_as_typed() {
-        let sql = "SELECT 'a\\\\', \"b\\\"c\", # it's\n  2;\nSELECT 3;";
-        let ranges = queued_statements(Engine::MySql, sql, None);
-        assert_eq!(
-            queued_texts(sql, &ranges),
-            vec!["SELECT 'a\\\\', \"b\\\"c\", # it's\n  2", "SELECT 3"]
-        );
-    }
-
     #[test]
     fn a_backslash_in_a_dollar_quoted_body_leaves_its_delimiters_alone() {
         let sql = "SELECT 0;\nSELECT $$'C:\\tmp'$$;\nDELETE FROM t;";
@@ -7398,25 +6934,6 @@ mod tests {
             queued_texts(sql, &ranges),
             vec!["SELECT 0", "SELECT $$'C:\\tmp'$$", "DELETE FROM t"]
         );
-    }
-
-    /// sqlparser places what it expands from a `/*! … */` at the comment's
-    /// own start, so blanking by those spans would open the comment up.
-    #[test]
-    fn a_mysql_executable_comment_stays_closed() {
-        let sql = "SELECT 0;\nSELECT /*! # don't\n1 */;\nSELECT 2;";
-        let ranges = queued_statements(Engine::MySql, sql, None);
-        assert_eq!(
-            queued_texts(sql, &ranges),
-            vec!["SELECT 0", "SELECT /*! # don't\n1 */", "SELECT 2"]
-        );
-    }
-
-    #[test]
-    fn a_snowflake_slash_comment_holds_no_quote() {
-        let sql = "SELECT 1;\n// don't\nSELECT 2;";
-        let ranges = queued_statements(Engine::Snowflake, sql, None);
-        assert_eq!(queued_texts(sql, &ranges), vec!["SELECT 1", "SELECT 2"]);
     }
 
     /// Postgres reads neither: a backslash is a plain character in a standard
@@ -7704,7 +7221,7 @@ mod tests {
         ] {
             for engine in Engine::ALL
                 .into_iter()
-                .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
+                .filter(|e| !matches!(e, Engine::SqlServer | Engine::Redis))
             {
                 assert_eq!(
                     Buffer::for_engine(engine, sql).statements(),
@@ -7712,44 +7229,6 @@ mod tests {
                     "{engine:?}: {sql}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn a_mongodb_buffer_runs_by_mongosh_statements_and_read_only_fails_closed() {
-        let buffer =
-            "db.accounts.find({ plan: 'free' })\n  .sort({ name: 1 })\ndb.accounts.deleteMany({})";
-        let statements = queued_statements(Engine::MongoDb, buffer, None);
-        assert_eq!(
-            statements
-                .iter()
-                .map(|range| &buffer[range.clone()])
-                .collect::<Vec<_>>(),
-            [
-                "db.accounts.find({ plan: 'free' })\n  .sort({ name: 1 })",
-                "db.accounts.deleteMany({})"
-            ]
-        );
-
-        let stopped =
-            |statement: &str| gate(&classify(Engine::MongoDb, statement), Mode::ReadOnly, &[]);
-        assert_eq!(stopped("db.accounts.find({ plan: 'free' })"), None);
-        assert_eq!(
-            stopped("db.accounts.insertOne({})"),
-            Some(Stop::Upgrade(Mode::ReadWrite))
-        );
-        // Nothing on the server holds a Mongo session to reads, so what the
-        // classifier cannot read is never run once in Read-only.
-        for unreadable in [
-            "db.accounts.find(",
-            "db.runCommand({ eval: 'x' })",
-            "SELECT 1",
-        ] {
-            assert_eq!(
-                stopped(unreadable),
-                Some(Stop::Upgrade(Mode::ReadWrite)),
-                "{unreadable}"
-            );
         }
     }
 
@@ -8009,12 +7488,12 @@ mod tests {
         // a value must not disturb the separator between them.
         assert_eq!(
             update_row(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "dbdelve_dev",
                 "measurements",
                 &[("note", NewValue::Null), ("depth", set("12"))],
                 &[("id", "7")],
-                &[]
+                &[("id".into(), "UInt32".into())]
             )
             .unwrap(),
             "UPDATE `dbdelve_dev`.`measurements` SET `note` = NULL, `depth` = '12' WHERE `id` = '7'"
@@ -8119,7 +7598,7 @@ mod tests {
         // apostrophe after it does.
         assert_eq!(
             insert_row(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "dbdelve_dev",
                 "me`as",
                 &[("no`te", Some(r"a\'b"))],
@@ -8141,7 +7620,7 @@ mod tests {
             r#"INSERT INTO "public"."users" ("id", "email") VALUES ($1, $2);"#
         );
         assert_eq!(
-            insert_template(Engine::MySql, "app", "users", &columns).unwrap(),
+            insert_template(Engine::ClickHouse, "app", "users", &columns).unwrap(),
             "INSERT INTO `app`.`users` (`id`, `email`) VALUES (?, ?);"
         );
         assert_eq!(
@@ -8149,7 +7628,7 @@ mod tests {
             r#"INSERT INTO "dbo"."users" ("id", "email") VALUES (@p1, @p2);"#
         );
         assert_eq!(
-            insert_template(Engine::MongoDb, "db", "users", &columns),
+            insert_template(Engine::Redis, "db", "users", &columns),
             None
         );
     }
@@ -8318,15 +7797,11 @@ mod tests {
         }
     }
 
-    const SQL_ENGINES: [Engine; 8] = [
+    const SQL_ENGINES: [Engine; 4] = [
         Engine::Postgres,
-        Engine::MySql,
-        Engine::MariaDb,
         Engine::Sqlite,
-        Engine::Turso,
-        Engine::DuckDb,
-        Engine::Snowflake,
         Engine::SqlServer,
+        Engine::ClickHouse,
     ];
 
     #[test]
@@ -8357,32 +7832,6 @@ mod tests {
                     !is_generated_write_on(engine, sql),
                     "{engine:?}: {sql} passed the gate"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn a_duplicate_key_skip_names_its_column_as_mysql_reads_a_name() {
-        // `"a"` is a string under MySQL's default sql_mode, so `a = "a"`
-        // assigns one.
-        for sql in [
-            "INSERT INTO t (a) VALUES ('1') ON DUPLICATE KEY UPDATE \"a\" = \"a\"",
-            "INSERT INTO t (a) VALUES ('1') ON DUPLICATE KEY UPDATE a = \"a\"",
-            "INSERT INTO t (a) VALUES ('1') ON DUPLICATE KEY UPDATE `a` = \"a\"",
-        ] {
-            for engine in SQL_ENGINES {
-                assert!(
-                    !is_generated_write_on(engine, sql),
-                    "{engine:?}: {sql} passed the gate"
-                );
-            }
-        }
-        for sql in [
-            "INSERT INTO t (a) VALUES ('1') ON DUPLICATE KEY UPDATE `a` = `a`",
-            "INSERT INTO t (a) VALUES ('1') ON DUPLICATE KEY UPDATE a = a",
-        ] {
-            for engine in [Engine::MySql, Engine::MariaDb] {
-                assert!(is_generated_write_on(engine, sql), "{engine:?}: {sql}");
             }
         }
     }
@@ -8502,7 +7951,7 @@ mod tests {
         for sql in probes {
             assert!(!is_generated_write(sql), "{sql} passed the gate");
         }
-        for engine in [Engine::MySql, Engine::MariaDb, Engine::Snowflake] {
+        for engine in [Engine::ClickHouse] {
             for sql in probes {
                 assert!(
                     !is_generated_write_on(engine, sql),
@@ -8695,7 +8144,10 @@ mod tests {
             );
         }
         let sql = "SELECT * FROM `dbdelve_dev`.`accounts` WHERE `state` = 'ok' LIMIT 100";
-        assert!(is_generated_select(Engine::MySql, sql), "{sql} was refused");
+        assert!(
+            is_generated_select(Engine::ClickHouse, sql),
+            "{sql} was refused"
+        );
     }
 
     #[test]
@@ -8722,13 +8174,13 @@ mod tests {
         let smuggled = r#"SELECT * FROM "t" WHERE `x; DELETE FROM t; --` LIMIT 10"#;
         assert!(!is_generated_select(Engine::Postgres, smuggled));
         assert!(!is_generated_select(Engine::Sqlite, smuggled));
-        // One name to MySQL, `x` aliased `y` to the grammar.
+        // One name to ClickHouse, `x` aliased `y` to the grammar.
         assert!(!is_generated_select(
-            Engine::MySql,
+            Engine::ClickHouse,
             "SELECT * FROM `x``y` LIMIT 10"
         ));
         assert!(!is_generated_write_on(
-            Engine::MySql,
+            Engine::ClickHouse,
             "UPDATE `a`.`x``y` SET `c` = '1' WHERE `id` = '2'"
         ));
         // ClickHouse escapes the second backtick, so its name ends at the
@@ -8820,11 +8272,11 @@ mod tests {
         );
         assert_eq!(
             delete_row(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "dbdelve_demo",
                 "measurements",
                 &[("id", "7")],
-                &[]
+                &[("id".into(), "UInt32".into())]
             )
             .unwrap(),
             "DELETE FROM `dbdelve_demo`.`measurements` WHERE `id` = '7'"
@@ -8839,7 +8291,7 @@ mod tests {
 
     #[test]
     fn the_gate_admits_the_delete_dbdelve_writes_and_reads_its_key_back() {
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::Sqlite] {
             let statement = delete_row(engine, "s", "t", &[("id", "7")], &[]).unwrap();
             assert!(is_generated_write(&statement), "{statement} was refused");
             assert!(delete_matches_key(&statement, &["id"]), "{statement}");
@@ -8933,33 +8385,23 @@ mod tests {
 
     #[test]
     fn a_backticked_name_is_a_column_or_table_and_never_a_value_set() {
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            let bytes = "UPDATE `client-test`.`alerts` SET `payload` = X'00FF' WHERE `id` = '7'";
-            assert!(is_generated_write_on(engine, bytes), "{engine:?}");
-            for value in [
-                "`payload`",
-                "`client-test`.`alerts`.`id`",
-                "`0x00`",
-                "`X'00'`",
-            ] {
-                let sql = format!(
-                    "UPDATE `client-test`.`alerts` SET `payload` = {value} WHERE `id` = '7'"
-                );
-                assert!(!is_generated_write_on(engine, &sql), "{engine:?} {sql}");
-            }
+        let engine = Engine::ClickHouse;
+        for value in [
+            "`payload`",
+            "`client-test`.`alerts`.`id`",
+            "`0x00`",
+            "`X'00'`",
+        ] {
+            let sql =
+                format!("UPDATE `client-test`.`alerts` SET `payload` = {value} WHERE `id` = '7'");
+            assert!(!is_generated_write_on(engine, &sql), "{engine:?} {sql}");
         }
     }
 
     #[test]
     fn a_comment_anywhere_in_an_update_refuses_it() {
-        // MySQL and MariaDB run a `/*! … */` body; Oracle and others read
-        // `/*+ … */` as hints. Nothing dbdelve generates carries a comment.
-        for engine in [
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Postgres,
-            Engine::SqlServer,
-        ] {
+        // Nothing dbdelve generates carries a comment.
+        for engine in [Engine::Postgres, Engine::SqlServer, Engine::ClickHouse] {
             let plain = r#"UPDATE "s"."t" SET "a" = '0' WHERE "id" = '7'"#;
             assert!(is_generated_write_on(engine, plain), "{engine:?}");
             for sql in [
@@ -8984,10 +8426,7 @@ mod tests {
         let update = |value: &str| format!(r#"UPDATE "s"."t" SET "b" = {value} WHERE "id" = '7'"#);
         let bytes = [
             (Engine::Postgres, r"E'\\x6869'", r"E'\\x'"),
-            (Engine::MySql, "X'6869'", "X''"),
-            (Engine::MariaDb, "X'6869'", "X''"),
             (Engine::Sqlite, "X'6869'", "X''"),
-            (Engine::Turso, "X'6869'", "X''"),
             (Engine::SqlServer, "0x6869", "0x00"),
         ];
         for (engine, hi, short) in bytes {
@@ -9041,17 +8480,15 @@ mod tests {
             (Engine::Postgres, r"E'\\x68\\'"),
             (Engine::Postgres, r"E'\\x68' || '\\'"),
             (Engine::Postgres, r"E'\\x6869''; DROP TABLE t; --'"),
-            (Engine::MySql, r"E'\\x6869'"),
-            (Engine::MySql, "x'6869'"),
-            (Engine::MySql, "X'686'"),
-            (Engine::MySql, "X'68 69'"),
-            (Engine::MySql, "X'6G'"),
+            (Engine::Sqlite, r"E'\\x6869'"),
+            (Engine::Sqlite, "x'6869'"),
+            (Engine::Sqlite, "X'686'"),
+            (Engine::Sqlite, "X'68 69'"),
+            (Engine::Sqlite, "X'6G'"),
             (Engine::Sqlite, "X'6869' 'aa'"),
             (Engine::SqlServer, "X'6869'"),
             (Engine::SqlServer, "0x"),
-            (Engine::DuckDb, "X'6869'"),
-            (Engine::DuckDb, r"E'\\x6869'"),
-            (Engine::Snowflake, "X'6869'"),
+            (Engine::ClickHouse, "X'6869'"),
             (Engine::Generic, r"E'\\x6869'"),
         ] {
             assert!(
@@ -9134,18 +8571,11 @@ mod tests {
             "DELETE FROM t WHERE toString(c) = '1.5'",
             "ALTER TABLE t UPDATE a = '1' WHERE b = '2' SETTINGS mutations_sync = 2",
         ];
-        let six = [
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::DuckDb,
-            Engine::SqlServer,
-        ];
+        let verified = [Engine::Postgres, Engine::Sqlite, Engine::SqlServer];
         for engine in Engine::ALL {
             assert_eq!(
                 is_generated_write_on(engine, null_term),
-                engine == Engine::ClickHouse || six.contains(&engine),
+                engine == Engine::ClickHouse || verified.contains(&engine),
                 "{engine:?} {null_term}"
             );
             for sql in clickhouse_only {
@@ -9200,7 +8630,7 @@ mod tests {
         ] {
             assert_eq!(row_guard(Engine::Postgres, refused), None, "{refused}");
         }
-        assert_eq!(row_guard(Engine::MongoDb, "db.t.deleteOne({_id: 1})"), None);
+        assert_eq!(row_guard(Engine::Redis, "DEL k"), None);
     }
 
     #[test]
@@ -9211,7 +8641,7 @@ mod tests {
             .into_iter()
             .filter(|engine| Target::built_in(*engine).row_edits() && engine.spec().sql.null_terms)
             .collect();
-        assert_eq!(engines.len(), 6, "{engines:?}");
+        assert_eq!(engines.len(), 3, "{engines:?}");
         for engine in engines {
             let q = engine.spec().qualified("public", "accounts");
             let (id, bird, place) = (
@@ -9334,46 +8764,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mongo_row_send_is_read_back_by_its_id() {
-        let oid = "ObjectId('65a4f1c0ffffffffffffff03')";
-        let row = PendingRow {
-            table: "accounts".into(),
-            sets: vec![("name".into(), set("Ada"))],
-            keys: vec![("_id".into(), oid.into())],
-            types: vec![
-                ("_id".into(), "objectId".into()),
-                ("name".into(), "string".into()),
-            ],
-            ..Default::default()
-        };
-        let update = update_batch(Engine::MongoDb, std::slice::from_ref(&row)).unwrap();
-        let read = row_read(Engine::MongoDb, &update).expect("a read");
-        assert_eq!(Some(read.clone()), crate::mql::browse::row_reread(&update));
-        assert!(is_generated_select(Engine::MongoDb, &read), "{read}");
-        assert!(read.contains("65a4f1c0ffffffffffffff03"), "{read}");
-
-        let insert = insert_row(
-            Engine::MongoDb,
-            "dbdelve_dev",
-            "accounts",
-            &[("name", Some("Cy"))],
-            &[("name".to_string(), "string".to_string())],
-        )
-        .unwrap();
-        assert_eq!(row_read(Engine::MongoDb, &insert), None, "{insert}");
-        // A batch of two documents is read one statement at a time.
-        let other = PendingRow {
-            table: "accounts".into(),
-            sets: vec![("name".into(), set("Bo"))],
-            keys: vec![("_id".into(), "ObjectId('65a4f1c0ffffffffffffff04')".into())],
-            types: vec![("_id".into(), "objectId".into())],
-            ..PendingRow::default()
-        };
-        let two = update_batch(Engine::MongoDb, &[row, other]).unwrap();
-        assert_eq!(row_read(Engine::MongoDb, &two), None, "{two}");
-    }
-
-    #[test]
     fn a_row_reread_is_cut_from_the_gated_update_or_delete_and_refuses_anything_else() {
         use crate::db::Target;
 
@@ -9442,136 +8832,6 @@ mod tests {
         .unwrap();
         assert_eq!(row_reread(Engine::Sqlite, &bracketed), None, "{bracketed}");
         assert_eq!(row_reread(Engine::Redis, "DEL k"), None);
-    }
-
-    #[test]
-    fn a_mongo_draft_is_written_key_checked_and_reread_through_the_sql_entry_points() {
-        let oid = |n: u8| format!("ObjectId('65a4f1c0ffffffffffffff{n:02x}')");
-        let delete = |n: u8| DraftDelete {
-            schema: "dbdelve_dev".into(),
-            table: "accounts".into(),
-            keys: vec![("_id".into(), oid(n))],
-            null_keys: Vec::new(),
-            types: vec![("_id".into(), "objectId".into())],
-        };
-        let deletes = [delete(1), delete(2)];
-        let updates = [PendingRow {
-            table: "accounts".into(),
-            sets: vec![("name".into(), set("Ada"))],
-            keys: vec![("_id".into(), oid(3))],
-            types: vec![
-                ("_id".into(), "objectId".into()),
-                ("name".into(), "string".into()),
-            ],
-            ..Default::default()
-        }];
-        let inserts = [DraftInsert {
-            schema: "dbdelve_dev".into(),
-            table: "accounts".into(),
-            columns: vec![("name".into(), Some("Cy".into()))],
-            types: vec![("name".into(), "string".into())],
-        }];
-
-        assert_eq!(
-            draft_batch(Engine::MongoDb, &deletes, &updates, &inserts),
-            crate::mql::draft_batch(&deletes, &updates, &inserts),
-        );
-        let batch = draft_batch(Engine::MongoDb, &deletes, &updates, &inserts)
-            .expect("a mongo draft is written");
-        assert!(is_generated_write_on(Engine::MongoDb, &batch), "{batch}");
-        assert_eq!(
-            draft_deletes_match(Engine::MongoDb, &batch, &["_id"], "dbdelve_dev", "accounts"),
-            Some(2)
-        );
-        assert_eq!(
-            draft_deletes_match(Engine::MongoDb, &batch, &["_id"], "dbdelve_dev", "other"),
-            None,
-            "a delete of another collection is not the marked documents'"
-        );
-
-        let statements = generated_writes(Engine::MongoDb, &batch).expect("a draft splits");
-        assert_eq!(statements.len(), 4, "{statements:?}");
-        for (statement, method) in
-            statements
-                .iter()
-                .zip(["deleteOne", "deleteOne", "updateOne", "insertOne"])
-        {
-            assert!(statement.contains(method), "{statement}");
-            assert!(!statement.ends_with(';'), "{statement}");
-            assert!(
-                is_generated_write_on(Engine::MongoDb, statement),
-                "{statement}"
-            );
-        }
-        for (statement, wanted) in statements.iter().zip([true, true, true, false]) {
-            assert_eq!(
-                row_reread(Engine::MongoDb, statement),
-                crate::mql::browse::row_reread(statement)
-            );
-            assert_eq!(
-                row_reread(Engine::MongoDb, statement).is_some(),
-                wanted,
-                "{statement}"
-            );
-        }
-        for refused in [
-            "db.getCollection(\"accounts\").deleteMany({})",
-            "db.getCollection(\"accounts\").find({})",
-            "db.getCollection(\"accounts\").deleteOne({_id: 1});\ndb.dropDatabase();",
-            "SELECT 1",
-            "",
-        ] {
-            assert_eq!(
-                generated_writes(Engine::MongoDb, refused),
-                None,
-                "{refused}"
-            );
-        }
-
-        // Redis writes no draft of this shape.
-        assert!(draft_batch(Engine::Redis, &deletes, &updates, &inserts).is_err());
-        assert_eq!(
-            draft_deletes_match(Engine::Redis, &batch, &["_id"], "d", "accounts"),
-            None
-        );
-        assert_eq!(row_reread(Engine::Redis, &statements[0]), None);
-        assert_eq!(generated_writes(Engine::Redis, &statements[0]), None);
-    }
-
-    /// `"id"` is a string on MySQL and MariaDB, so `WHERE "id" = 'id'` holds on
-    /// every row there; ClickHouse quotes with backticks too but reads it as a
-    /// name, as Postgres does.
-    #[test]
-    fn a_double_quoted_name_is_a_string_on_mysql_and_mariadb_only() {
-        for (engine, name) in [
-            (Engine::MySql, false),
-            (Engine::MariaDb, false),
-            (Engine::Postgres, true),
-            (Engine::ClickHouse, true),
-        ] {
-            let q = engine.qualified("s", "t");
-            let delete = format!("DELETE FROM {q} WHERE \"id\" = 'id'");
-            assert_eq!(
-                is_generated_write_on(engine, &delete),
-                name,
-                "{engine:?}: {delete}"
-            );
-            assert_eq!(
-                delete_matches_key_on(engine, &delete, &["id"]),
-                name,
-                "{engine:?}: {delete}"
-            );
-            if engine != Engine::ClickHouse {
-                let id = engine.quote_identifier("id");
-                let insert = format!("INSERT INTO {q} ({id}) VALUES ('9')");
-                let draft = format!("{delete};\n{insert};");
-                assert_eq!(
-                    draft_deletes_match(engine, &draft, &["id"], "s", "t").is_some(),
-                    name,
-                    "{engine:?}: {draft}"
-                );
-            }
-        }
     }
 
     fn set(value: &str) -> NewValue {
@@ -9995,8 +9255,6 @@ mod tests {
             pending_row(&[("name", set("b"))], &[("id", "2")]),
         ];
         for (engine, brackets) in [
-            (Engine::MySql, true),
-            (Engine::MariaDb, true),
             (Engine::Sqlite, true),
             (Engine::SqlServer, true),
             (Engine::Postgres, false),
@@ -10037,18 +9295,16 @@ mod tests {
             pending_row(&[("name", set("Bo"))], &[("id", "2")]),
         ];
 
-        for engine in [Engine::MySql, Engine::Sqlite] {
-            let batch = update_batch(engine, &rows).unwrap();
-            assert!(batch.starts_with("BEGIN;\n"), "{engine:?} {batch}");
-            assert!(batch.ends_with("\nCOMMIT;"), "{engine:?} {batch}");
-            assert!(is_generated_write(&batch), "{engine:?} {batch}");
+        let batch = update_batch(Engine::Sqlite, &rows).unwrap();
+        assert!(batch.starts_with("BEGIN;\n"), "{batch}");
+        assert!(batch.ends_with("\nCOMMIT;"), "{batch}");
+        assert!(is_generated_write(&batch), "{batch}");
 
-            // One statement is already atomic, so brackets round it would be
-            // ceremony the user has to read past.
-            let single = update_batch(engine, &rows[..1]).unwrap();
-            assert!(!single.contains("BEGIN"), "{engine:?} {single}");
-            assert!(is_generated_write(&single), "{engine:?} {single}");
-        }
+        // One statement is already atomic, so brackets round it would be
+        // ceremony the user has to read past.
+        let single = update_batch(Engine::Sqlite, &rows[..1]).unwrap();
+        assert!(!single.contains("BEGIN"), "{single}");
+        assert!(is_generated_write(&single), "{single}");
 
         let postgres = update_batch(Engine::Postgres, &rows).unwrap();
         assert!(!postgres.contains("BEGIN"), "{postgres}");
@@ -10062,13 +9318,7 @@ mod tests {
             pending_row(&[("name", set("Ada"))], &[("id", "1")]),
             pending_row(&[("name", set("Bo"))], &[("id", "2")]),
         ];
-        for engine in [
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::SqlServer,
-            Engine::Postgres,
-        ] {
+        for engine in [Engine::Sqlite, Engine::SqlServer, Engine::Postgres] {
             let batch = update_batch_joining(engine, &rows).unwrap();
             assert_eq!(batch.matches("UPDATE").count(), 2, "{engine:?} {batch}");
             assert!(!ends_transaction(engine, &batch), "{engine:?} {batch}");
@@ -10332,20 +9582,8 @@ mod tests {
             ),
             (Engine::SqlServer, "IF @x IS NULL SELECT 1", Verdict::READ),
             (Engine::SqlServer, "IF dbo.f() = 1 SELECT 1", Verdict::FULL),
-            // Before `IF` had an arm it needed Full everywhere; a condition that
-            // calls something still does, on every engine that parses one.
             (
-                Engine::Snowflake,
-                "BEGIN IF (side_effect() = 1) THEN SELECT 1; END IF; END",
-                Verdict::FULL,
-            ),
-            (
-                Engine::Snowflake,
-                "BEGIN IF (1 = 1) THEN SELECT 1; END IF; END",
-                Verdict::READ,
-            ),
-            (
-                Engine::MySql,
+                Engine::Postgres,
                 "IF 1 = 1 THEN SELECT 1; ELSEIF f() THEN SELECT 2; END IF",
                 Verdict::FULL,
             ),
@@ -10646,14 +9884,7 @@ mod tests {
 
     #[test]
     fn only_a_lone_read_is_stopped_at_the_limit() {
-        for engine in [
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::Snowflake,
-            Engine::SqlServer,
-        ] {
+        for engine in [Engine::Postgres, Engine::Sqlite, Engine::SqlServer] {
             assert!(stoppable(engine, "SELECT * FROM t"), "{engine:?}");
             assert!(stoppable(engine, "SELECT * FROM t;"), "{engine:?}");
             assert!(
@@ -10701,46 +9932,8 @@ mod tests {
                 "SELECT set_config('search_path', 'other', false), * FROM t",
             ),
             (Engine::Postgres, "SELECT pg_advisory_lock(1), * FROM t"),
-            (Engine::MySql, "SELECT GET_LOCK('held', 0), t.* FROM t"),
-            (Engine::MySql, "SELECT @n := @n + 1, t.* FROM t"),
         ] {
             assert!(!stoppable(engine, sql), "{engine:?}: {sql}");
-        }
-        assert!(stoppable(Engine::MongoDb, "db.accounts.find({})"));
-        assert!(stoppable(
-            Engine::MongoDb,
-            "db.accounts\n  .find({})\n  .sort({a: 1})"
-        ));
-        assert!(!stoppable(
-            Engine::MongoDb,
-            "db.accounts.find({})\ndb.other.find({})"
-        ));
-        assert!(!stoppable(
-            Engine::MongoDb,
-            "db.accounts.aggregate([{$out: 'copy'}])"
-        ));
-    }
-
-    /// Every MongoDB write returns a reply grid, so a restored one is offered
-    /// Refresh only when this holds.
-    #[test]
-    fn a_mongo_write_is_never_rerun_to_reload_its_reply() {
-        for sql in [
-            "db.accounts.find({})",
-            "db.accounts.aggregate([{$match: {}}])",
-        ] {
-            assert!(rerunnable(Engine::MongoDb, sql), "{sql}");
-        }
-        for sql in [
-            "db.accounts.insertOne({a: 1})",
-            "db.accounts.updateOne({_id: 1}, {$set: {a: 2}})",
-            "db.accounts.deleteOne({_id: 1})",
-            "db.accounts.findOneAndUpdate({_id: 1}, {$set: {a: 2}})",
-            "db.accounts.aggregate([{$out: 'copy'}])",
-            "db.accounts.aggregate([{$merge: 'copy'}])",
-            "db.accounts.find({}",
-        ] {
-            assert!(!rerunnable(Engine::MongoDb, sql), "{sql}");
         }
     }
 
@@ -10807,60 +10000,6 @@ mod tests {
         }
     }
 
-    /// MariaDB's Explain Analyze is `ANALYZE <statement>`, which runs the
-    /// statement just as MySQL's `EXPLAIN ANALYZE` does.
-    #[test]
-    fn classify_reads_mariadb_analyze_by_the_statement_it_runs() {
-        for sql in [
-            "ANALYZE SELECT * FROM t",
-            "  /* why */ analyze\nselect id from accounts where x = 1",
-            "ANALYZE FORMAT=JSON SELECT * FROM t",
-            "ANALYZE WITH x AS (SELECT 1) SELECT * FROM x",
-        ] {
-            assert_eq!(classify(Engine::MariaDb, sql), Verdict::READ, "{sql}");
-            assert!(rerunnable(Engine::MariaDb, sql), "{sql}");
-        }
-
-        assert_eq!(
-            classify(Engine::MariaDb, "ANALYZE DELETE FROM t"),
-            classify(Engine::MySql, "EXPLAIN ANALYZE DELETE FROM t"),
-        );
-        assert_eq!(
-            classify(Engine::MariaDb, "ANALYZE DELETE FROM t"),
-            Verdict::destroys(Destructive::UnfilteredDelete),
-        );
-        for sql in [
-            "ANALYZE UPDATE t SET a = 1 WHERE id = 2",
-            "ANALYZE FORMAT=JSON DELETE FROM t WHERE id = 2",
-            "ANALYZE INSERT INTO t (a) VALUES (1)",
-            "ANALYZE SELECT 1; UPDATE t SET a = 1 WHERE id = 2",
-        ] {
-            assert_eq!(classify(Engine::MariaDb, sql), Verdict::WRITE, "{sql}");
-        }
-
-        // The table-statistics statement, which only an allowlist keeps from
-        // reading as an EXPLAIN of the query `TABLE t`.
-        for sql in [
-            "ANALYZE TABLE t",
-            "ANALYZE NO_WRITE_TO_BINLOG TABLE t",
-            "ANALYZE LOCAL TABLE t",
-            "ANALYZE t",
-            "ANALYZE FORMAT=JSON TABLE t",
-        ] {
-            assert_eq!(
-                classify(Engine::MariaDb, sql),
-                classify(Engine::MySql, sql),
-                "{sql}"
-            );
-            assert!(!rerunnable(Engine::MariaDb, sql), "{sql}");
-        }
-
-        assert_eq!(
-            classify(Engine::MySql, "ANALYZE SELECT * FROM t").destructive,
-            vec![Destructive::Unreadable],
-        );
-    }
-
     #[test]
     fn a_typed_explain_is_read_from_its_leading_words() {
         use ExplainMode::{Analyze, Plan};
@@ -10923,32 +10062,6 @@ mod tests {
             (Engine::Postgres, "SELECT 'EXPLAIN ANALYZE'", None),
             (Engine::Postgres, "ANALYZE t", None),
             (Engine::Postgres, "-- EXPLAIN\nSELECT 1", None),
-            (Engine::MySql, "EXPLAIN ANALYZE SELECT 1", Some(Analyze)),
-            (
-                Engine::MySql,
-                "/* why */ explain analyze select 1",
-                Some(Analyze),
-            ),
-            (
-                Engine::MySql,
-                "EXPLAIN ANALYZE FORMAT=TREE SELECT 1",
-                Some(Analyze),
-            ),
-            (Engine::MySql, "EXPLAIN FORMAT=TREE SELECT 1", Some(Plan)),
-            (Engine::MySql, "explain format = tree select 1", Some(Plan)),
-            (Engine::MySql, "EXPLAIN ANALYZE FORMAT=JSON SELECT 1", None),
-            (Engine::MySql, "EXPLAIN FORMAT=JSON SELECT 1", None),
-            // Tabular, a shape the plan pane does not read.
-            (Engine::MySql, "EXPLAIN SELECT 1", None),
-            (Engine::MySql, "EXPLAIN FORMAT=TRADITIONAL SELECT 1", None),
-            (Engine::MySql, "EXPLAIN t", None),
-            (Engine::MySql, "DESCRIBE SELECT 1", None),
-            (Engine::MySql, "DESC t", None),
-            // Both of MariaDB's are tabular.
-            (Engine::MariaDb, "EXPLAIN SELECT 1", None),
-            (Engine::MariaDb, "ANALYZE SELECT 1", None),
-            (Engine::MariaDb, "ANALYZE FORMAT=JSON SELECT 1", None),
-            (Engine::MariaDb, "ANALYZE TABLE t", None),
             (Engine::Sqlite, "EXPLAIN QUERY PLAN SELECT 1", Some(Plan)),
             (
                 Engine::Sqlite,
@@ -10957,33 +10070,7 @@ mod tests {
             ),
             // Bytecode, not a plan.
             (Engine::Sqlite, "EXPLAIN SELECT 1", None),
-            (Engine::Snowflake, "EXPLAIN SELECT 1", None),
             (Engine::SqlServer, "EXPLAIN SELECT 1", None),
-            (Engine::MongoDb, "db.c.find({a: 1}).explain()", Some(Plan)),
-            (
-                Engine::MongoDb,
-                "db.c.find().explain('queryPlanner')",
-                Some(Plan),
-            ),
-            (Engine::MongoDb, "db.c.find().explain(false)", Some(Plan)),
-            (
-                Engine::MongoDb,
-                "db.c.find().sort({a: 1}).explain('executionStats')",
-                Some(Analyze),
-            ),
-            (
-                Engine::MongoDb,
-                "db.c.aggregate([]).explain(\"allPlansExecution\")",
-                Some(Analyze),
-            ),
-            (
-                Engine::MongoDb,
-                "db.c.countDocuments({}).explain(true)",
-                Some(Analyze),
-            ),
-            (Engine::MongoDb, "// why\ndb.c.find().explain()", Some(Plan)),
-            (Engine::MongoDb, "db.c.find()", None),
-            (Engine::MongoDb, "db.c.find().explain(); db.c.find()", None),
         ];
         for (engine, sql, mode) in cases {
             assert_eq!(typed_explain(engine, sql), mode, "{engine:?} {sql}");
@@ -11057,41 +10144,17 @@ mod tests {
     /// apart, and destroys what the object held before.
     #[test]
     fn classify_calls_replacing_a_data_holding_object_destructive() {
-        let cases: &[(Engine, &str, Destructive)] = &[
+        let cases: &[(&str, Destructive)] = &[
+            ("CREATE OR REPLACE TABLE t (a int)", Destructive::Drop),
             (
-                Engine::Snowflake,
-                "CREATE OR REPLACE TABLE t (a int)",
-                Destructive::Drop,
-            ),
-            (
-                Engine::Snowflake,
                 "CREATE OR REPLACE TABLE t AS SELECT 1 AS a",
                 Destructive::Drop,
             ),
-            (
-                Engine::Snowflake,
-                "CREATE OR REPLACE SCHEMA s",
-                Destructive::Drop,
-            ),
-            (
-                Engine::Snowflake,
-                "CREATE OR REPLACE DATABASE d",
-                Destructive::Drop,
-            ),
-            (
-                Engine::Snowflake,
-                "CREATE OR REPLACE STAGE st",
-                Destructive::Drop,
-            ),
-            (
-                Engine::Snowflake,
-                "INSERT OVERWRITE INTO t SELECT * FROM u",
-                Destructive::Truncate,
-            ),
+            ("CREATE OR REPLACE SCHEMA s", Destructive::Drop),
         ];
-        for (engine, sql, kind) in cases {
+        for (sql, kind) in cases {
             assert_eq!(
-                classify(*engine, sql),
+                classify(Engine::Generic, sql),
                 Verdict {
                     mode: Mode::Full,
                     destructive: vec![*kind],
@@ -11106,20 +10169,16 @@ mod tests {
             "CREATE SCHEMA s",
             "INSERT INTO t SELECT * FROM u",
         ] {
-            assert_eq!(classify(Engine::Snowflake, sql), Verdict::WRITE, "{sql}");
+            assert_eq!(classify(Engine::Generic, sql), Verdict::WRITE, "{sql}");
         }
-        for engine in [Engine::Postgres, Engine::MySql] {
-            assert_eq!(
-                classify(engine, "CREATE OR REPLACE VIEW v AS SELECT 1"),
-                Verdict::WRITE,
-                "{engine:?}"
-            );
-            assert_eq!(
-                classify(engine, "CREATE TABLE t (a int)"),
-                Verdict::WRITE,
-                "{engine:?}"
-            );
-        }
+        assert_eq!(
+            classify(Engine::Postgres, "CREATE OR REPLACE VIEW v AS SELECT 1"),
+            Verdict::WRITE,
+        );
+        assert_eq!(
+            classify(Engine::Postgres, "CREATE TABLE t (a int)"),
+            Verdict::WRITE,
+        );
     }
 
     fn unreadable_at(mode: Mode) -> Verdict {
@@ -11221,24 +10280,6 @@ mod tests {
     }
 
     #[test]
-    fn mysql_dialect_reads_as_unreadable_a_comment_mariadb_runs() {
-        for engine in [Engine::MariaDb, Engine::MySql] {
-            for sql in [
-                "SELECT 1 /*M! ; DELETE FROM t */",
-                "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */",
-                "DELETE FROM t /*M! WHERE 1 = 0 */",
-            ] {
-                assert_eq!(
-                    classify(engine, sql),
-                    unreadable_at(Mode::ReadOnly),
-                    "{engine:?} {sql:?}"
-                );
-            }
-            assert_eq!(classify(engine, "SELECT 1 /* M! */"), Verdict::READ);
-        }
-    }
-
-    #[test]
     fn generic_reads_as_unreadable_a_line_comment_a_lone_carriage_return_may_end() {
         for sql in [
             "SELECT 1 -- x\r; DELETE FROM t WHERE id=1; --",
@@ -11286,12 +10327,7 @@ mod tests {
             "-- one\n-- two\rTRUNCATE t",
         ];
         let agreed = ["-- c\r\nSELECT 1", "SELECT 1 -- c\r", "SELECT 1\rFROM t"];
-        for engine in [
-            Engine::DuckDb,
-            Engine::Snowflake,
-            Engine::SqlServer,
-            Engine::Generic,
-        ] {
+        for engine in [Engine::SqlServer, Engine::Generic] {
             for sql in parted {
                 let verdict = classify(engine, sql);
                 assert!(
@@ -11315,21 +10351,14 @@ mod tests {
             classify(Engine::Postgres, "-- one\n-- two\rTRUNCATE t"),
             Verdict::destroys(Destructive::Truncate)
         );
-        for engine in [
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::Turso,
-        ] {
-            for sql in parted[1..].iter().chain(&agreed) {
-                assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql:?}");
-            }
+        for sql in parted[1..].iter().chain(&agreed) {
+            assert_eq!(classify(Engine::Sqlite, sql), Verdict::READ, "{sql:?}");
         }
     }
 
-    /// Postgres holds Read-only with `default_transaction_read_only`, MySQL and
-    /// MariaDB with the session's transaction access mode. A statement that
-    /// lifts either lifts the hold, after which the server runs any write.
+    /// Postgres holds Read-only with `default_transaction_read_only`. A
+    /// statement that lifts it lifts the hold, after which the server runs any
+    /// write.
     #[test]
     fn a_statement_that_lifts_the_read_only_hold_is_a_write() {
         let postgres = [
@@ -11355,7 +10384,7 @@ mod tests {
             "SELECT set_config(name, 'off', false) FROM t",
             "SELECT set_config('default_transaction_' || 'read_only', 'off', false)",
         ];
-        let mysql = [
+        let generic_tx = [
             "SET transaction_read_only = 0",
             "SET transaction_read_only = OFF",
             "SET @@transaction_read_only = 0",
@@ -11381,22 +10410,16 @@ mod tests {
             }
         };
         lifts(&[Engine::Postgres, Engine::Generic], &postgres);
-        lifts(&[Engine::MySql, Engine::MariaDb, Engine::Generic], &mysql);
+        lifts(&[Engine::Generic], &generic_tx);
 
-        for engine in [Engine::Postgres, Engine::MySql, Engine::MariaDb] {
-            for sql in [
-                "SET search_path = x",
-                "SET default_transaction_read_only = on",
-                "SET transaction_read_only = 1",
-                "BEGIN",
-                "START TRANSACTION READ ONLY",
-                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-                "SET SESSION TRANSACTION READ ONLY",
-            ] {
-                assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
-            }
-        }
         for sql in [
+            "SET search_path = x",
+            "SET default_transaction_read_only = on",
+            "SET transaction_read_only = 1",
+            "BEGIN",
+            "START TRANSACTION READ ONLY",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION TRANSACTION READ ONLY",
             "BEGIN READ ONLY",
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
             "SELECT set_config('search_path', 'x', false)",
@@ -11431,31 +10454,26 @@ mod tests {
             }
         }
         // `s.NEXTVAL` only where the server spells an advance that way: Db2
-        // and Oracle behind Generic, and Snowflake. Anywhere else, and quoted
-        // anywhere, it is a column.
-        for engine in [Engine::Generic, Engine::Snowflake] {
-            for sql in [
-                "SELECT s.NEXTVAL FROM SYSIBM.SYSDUMMY1",
-                "SELECT DELVETEST.SEQ.NEXTVAL FROM SYSIBM.SYSDUMMY1",
-                "SELECT a FROM t WHERE id = s.nextval",
-                "VALUES (DELVETEST.SEQ.NEXTVAL)",
-                "SET DELVETEST.VV = DELVETEST.SEQ.NEXTVAL",
-            ] {
-                assert!(
-                    classify(engine, sql).mode >= Mode::ReadWrite,
-                    "{engine:?} {sql}: {:?}",
-                    classify(engine, sql)
-                );
-            }
+        // and Oracle behind Generic. Anywhere else, and quoted anywhere, it is
+        // a column.
+        for sql in [
+            "SELECT s.NEXTVAL FROM SYSIBM.SYSDUMMY1",
+            "SELECT DELVETEST.SEQ.NEXTVAL FROM SYSIBM.SYSDUMMY1",
+            "SELECT a FROM t WHERE id = s.nextval",
+            "VALUES (DELVETEST.SEQ.NEXTVAL)",
+            "SET DELVETEST.VV = DELVETEST.SEQ.NEXTVAL",
+        ] {
+            assert!(
+                classify(Engine::Generic, sql).mode >= Mode::ReadWrite,
+                "{sql}: {:?}",
+                classify(Engine::Generic, sql)
+            );
         }
         for (engine, sql) in [
             (Engine::Postgres, "SELECT t.nextval FROM t"),
             (Engine::Postgres, "SELECT t.\"nextval\" FROM t"),
-            (Engine::MySql, "SELECT t.nextval FROM t"),
             (Engine::SqlServer, "SELECT t.nextval FROM t"),
-            (Engine::DuckDb, "SELECT t.nextval FROM t"),
             (Engine::Generic, "SELECT t.\"NEXTVAL\" FROM t"),
-            (Engine::Snowflake, "SELECT t.\"NEXTVAL\" FROM t"),
         ] {
             assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
         }
@@ -11958,12 +10976,6 @@ mod tests {
         ] {
             assert_eq!(classify(ch, sql), Verdict::WRITE, "{sql}");
         }
-        // The engine list is ClickHouse's alone: MySQL's `ENGINE =` is read as
-        // it always was.
-        assert_eq!(
-            classify(Engine::MySql, "CREATE TABLE t2 (a int) ENGINE = CSV"),
-            Verdict::WRITE
-        );
     }
 
     #[test]
@@ -12051,7 +11063,7 @@ mod tests {
             classify(Engine::ClickHouse, "SELECT 1; ALTER TABLE t DELETE WHERE 1"),
             Verdict::WRITE
         );
-        for engine in [Engine::MySql, Engine::Postgres, Engine::DuckDb] {
+        for engine in [Engine::Postgres, Engine::Sqlite, Engine::SqlServer] {
             assert_eq!(
                 mutation_as_dml(engine.spec(), "ALTER TABLE t DELETE WHERE a = 1"),
                 None
@@ -12176,7 +11188,7 @@ mod tests {
     /// differing rather than skipped.
     #[test]
     fn classify_agrees_across_engines() {
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::Sqlite] {
             assert_eq!(
                 classify(engine, "SELECT 1").mode,
                 Mode::ReadOnly,
@@ -12206,21 +11218,18 @@ mod tests {
             }
         );
         assert_eq!(
-            classify(Engine::MySql, create_function).destructive,
+            classify(Engine::Sqlite, create_function).destructive,
             vec![Destructive::Unreadable]
         );
 
         // COMMENT ON is the other measured divergence: a write on Postgres, and
-        // syntax the crate does not accept under the other two dialects.
+        // syntax the crate does not accept under SQLite.
         let comment = "COMMENT ON TABLE t IS 'hello'";
         assert_eq!(classify(Engine::Postgres, comment).mode, Mode::ReadWrite);
-        for engine in [Engine::MySql, Engine::Sqlite] {
-            assert_eq!(
-                classify(engine, comment).destructive,
-                vec![Destructive::Unreadable],
-                "{engine:?}"
-            );
-        }
+        assert_eq!(
+            classify(Engine::Sqlite, comment).destructive,
+            vec![Destructive::Unreadable],
+        );
     }
 
     /// What `restore_profile` reads off disk. A slug this build does not have
@@ -12317,15 +11326,13 @@ mod tests {
     fn an_unreadable_statement_never_offers_a_mode_and_never_goes_quiet() {
         // Not Upgrade, in any mode: a typo must never ask to raise a connection to
         // Full in order to receive a syntax error.
-        for engine in [Engine::Postgres, Engine::MySql] {
-            let unreadable = classify(engine, "UNDROP TABLE t");
-            for mode in Mode::ALL {
-                assert_eq!(
-                    gate(&unreadable, mode, &[]),
-                    Some(Stop::RunOnce),
-                    "{engine:?} {mode:?}"
-                );
-            }
+        let unreadable = classify(Engine::Postgres, "UNDROP TABLE t");
+        for mode in Mode::ALL {
+            assert_eq!(
+                gate(&unreadable, mode, &[]),
+                Some(Stop::RunOnce),
+                "{mode:?}"
+            );
         }
         let unreadable = classify(Engine::Postgres, "SELCT 1");
 
@@ -12368,9 +11375,8 @@ mod tests {
     #[test]
     fn read_only_refuses_what_it_cannot_read_where_the_server_would_not() {
         let cases: &[(Engine, &str)] = &[
-            (Engine::Snowflake, "UNDROP TABLE t"),
-            (Engine::Snowflake, "PUT file:///tmp/a.csv @st"),
             (Engine::Sqlite, "PRAGMA table_info(t)"),
+            (Engine::SqlServer, "UNDROP TABLE t"),
         ];
         for (engine, sql) in cases {
             let verdict = classify(*engine, sql);
@@ -12386,33 +11392,6 @@ mod tests {
             assert!(!rerunnable(*engine, sql), "{sql}");
         }
         assert!(!rerunnable(Engine::Postgres, "SELCT 1"));
-
-        // A scripting block parses, and is as dangerous as what it holds.
-        assert_eq!(
-            classify(Engine::Snowflake, "BEGIN DELETE FROM t; END").destructive,
-            vec![Destructive::UnfilteredDelete]
-        );
-        assert_eq!(
-            classify(Engine::Snowflake, "BEGIN SELECT 1; END"),
-            Verdict::READ
-        );
-        assert_eq!(classify(Engine::Snowflake, "BEGIN"), Verdict::READ);
-        assert_eq!(
-            classify(
-                Engine::Snowflake,
-                "BEGIN SELECT 1; EXCEPTION WHEN OTHER THEN DELETE FROM t; END"
-            ),
-            Verdict::FULL
-        );
-
-        // This one parses, and its opaque body makes it Full like `CALL`.
-        assert_eq!(
-            classify(
-                Engine::Snowflake,
-                "EXECUTE IMMEDIATE $$ BEGIN DELETE FROM t; END $$"
-            ),
-            Verdict::FULL
-        );
     }
 
     #[test]
@@ -12483,18 +11462,6 @@ mod tests {
         );
     }
 
-    // `Buffer`'s split does not read `\'`, and would cut this literal at its
-    // `;`, or run the rest of the buffer into one statement after it.
-    #[test]
-    fn a_backslash_escaped_literal_keeps_its_text_and_the_lines_after_it_on_mysql() {
-        let sql =
-            "select 1;\n\ninsert into t values ('Don\\'t; be    late');\n\n\n-- keep\nselect   3;";
-        assert_eq!(
-            format(Engine::MySql, sql).unwrap(),
-            "select\n  1;\n\ninsert into\n  t\nvalues\n  ('Don\\'t; be    late');\n\n\n-- keep\nselect\n  3;"
-        );
-    }
-
     #[test]
     fn an_indented_statement_comes_back_flush() {
         assert_eq!(
@@ -12506,7 +11473,6 @@ mod tests {
     #[test]
     fn a_respaced_token_is_refused_rather_than_formatted() {
         assert!(format(Engine::Sqlite, "select [my col] from t").is_err());
-        assert!(format(Engine::MySql, "select 0x0A").is_err());
     }
 
     #[test]
@@ -12527,11 +11493,9 @@ mod tests {
 
     #[test]
     fn a_selection_inside_a_dollar_quoted_body_is_refused() {
-        for engine in [Engine::Postgres, Engine::Snowflake] {
-            let sql = "select $$hello   world$$";
-            let start = sql.find("hello").unwrap();
-            assert!(format_selection(engine, sql, start..start + 13).is_err());
-        }
+        let sql = "select $$hello   world$$";
+        let start = sql.find("hello").unwrap();
+        assert!(format_selection(Engine::Postgres, sql, start..start + 13).is_err());
     }
 
     #[test]
@@ -12554,15 +11518,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mongodb_selection_cutting_through_a_comment_is_refused() {
-        let sql = "// old: db.t.find({a:   1})\ndb.t.find({b:   2})";
-        let inside = sql.find("db.t").unwrap();
-        let next = sql.rfind("db.t").unwrap();
-        assert!(format_selection(Engine::MongoDb, sql, inside..sql.len()).is_err());
-        assert!(format_selection(Engine::MongoDb, sql, next..sql.len()).is_ok());
-    }
-
-    #[test]
     fn only_the_text_up_to_a_selection_must_tokenize() {
         let sql = "select 1 from t;\nselect 'unfinished";
         assert!(format_selection(Engine::Postgres, sql, 0..16).is_ok());
@@ -12582,8 +11537,6 @@ mod tests {
             (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
             (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
             (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
-            (Engine::MongoDb, "db.books.find();"),
-            (Engine::MongoDb, "db.books.countDocuments()"),
             (Engine::Redis, "HGETALL bird"),
             (Engine::Redis, "XREAD COUNT 2 STREAMS block 0"),
         ] {
@@ -12612,9 +11565,6 @@ mod tests {
             (Engine::Postgres, "DELETE FROM t RETURNING *"),
             (Engine::Postgres, "EXPLAIN SELECT * FROM t"),
             (Engine::SqlServer, "SELECT 1; SELECT 2"),
-            (Engine::MongoDb, "db.books.find().explain()"),
-            (Engine::MongoDb, "db.books.aggregate([{ $out: 'copy' }])"),
-            (Engine::MongoDb, "db.books.find(); db.books.findOne()"),
             (Engine::Redis, "GET bird\nEXEC"),
             (Engine::Redis, "XREAD COUNT 2 BLOCK 0 STREAMS bird 0"),
             (Engine::Redis, "FT.CURSOR READ index 42"),
@@ -12640,18 +11590,12 @@ mod tests {
             ),
             (Engine::Postgres, "SELECT pg_advisory_lock(1)"),
             (Engine::Postgres, "SELECT pg_try_advisory_xact_lock(1)"),
-            (Engine::MySql, "SELECT @x := 1"),
-            (Engine::MariaDb, "SELECT @n := @n + 1 FROM t"),
-            (Engine::MySql, "SELECT LAST_INSERT_ID()"),
-            (Engine::MySql, "SELECT GET_LOCK('a', 10)"),
-            (Engine::MySql, "SELECT RELEASE_LOCK('a')"),
             (Engine::SqlServer, "SELECT SCOPE_IDENTITY()"),
             (Engine::SqlServer, "SELECT @@IDENTITY"),
         ] {
             assert!(!plain_read(engine, statement), "{statement}");
         }
         assert!(plain_read(Engine::Postgres, "SELECT nextval FROM t"));
-        assert!(plain_read(Engine::MySql, "SELECT @x, 1"));
         assert!(plain_read(Engine::SqlServer, "SELECT @@VERSION"));
     }
 
@@ -12694,38 +11638,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_program_body_unread_on_mysql_ends_the_transaction() {
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            for statement in [
-                "CREATE PROCEDURE p() BEGIN SELECT 1; END",
-                "CREATE DEFINER = CURRENT_USER PROCEDURE p()\nBEGIN\n  DECLARE x INT;\n  \
-                 BEGIN\n    SET x = 1;\n  END;\n  SELECT x;\nEND",
-                "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.b = 1; END",
-                "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM a; END",
-            ] {
-                assert!(
-                    !transaction_uncertain(engine, statement),
-                    "{engine:?} {statement}"
-                );
-                assert_eq!(
-                    leaves(engine, statement).transaction,
-                    Some(false),
-                    "{engine:?} {statement}"
-                );
-            }
-        }
-        // A `BEGIN` that starts a statement the grammar cannot read still
-        // counts, at the head of the text or after a `;`.
-        for statement in ["BEGIN WORK\nselec 1", "selec 1;\nBEGIN"] {
-            assert!(
-                transaction_uncertain(Engine::MySql, statement),
-                "{statement}"
-            );
-        }
-        assert!(!transaction_uncertain(Engine::MySql, "selec begin"));
-    }
-
-    #[test]
     fn a_begin_tran_mid_batch_unread_on_sql_server_may_open_a_transaction() {
         for batch in [
             "SET XACT_ABORT ON BEGIN TRY BEGIN TRAN UPDATE t SET a = 1 END TRY \
@@ -12765,7 +11677,7 @@ mod tests {
             (Engine::Postgres, "ROLLBACK"),
             (Engine::Postgres, "COMMIT;\n\nBEGIN;"),
             (Engine::Postgres, "ROLLBACK;\n\nBEGIN;"),
-            (Engine::MySql, "COMMIT;\n\nBEGIN;"),
+            (Engine::Sqlite, "COMMIT;\n\nBEGIN;"),
             (Engine::SqlServer, "COMMIT TRANSACTION"),
         ] {
             assert!(ends_transaction(engine, statement), "{statement}");
@@ -12776,12 +11688,8 @@ mod tests {
             (Engine::Postgres, "SELECT 1"),
             (Engine::Postgres, "COMMIT\nselec 1"),
             (Engine::Redis, "EXEC"),
-            (Engine::Snowflake, "COMMIT"),
         ] {
-            let ended = ends_transaction(engine, statement);
-            // Snowflake's requests are stateless: no session holds a
-            // transaction there for a submission to end.
-            assert!(!ended, "{statement}");
+            assert!(!ends_transaction(engine, statement), "{statement}");
         }
     }
 
@@ -12808,10 +11716,7 @@ mod tests {
         for (engine, sql, rest) in [
             (Engine::Postgres, "COMMIT;\n\nBEGIN;", "BEGIN;"),
             (Engine::Postgres, "ROLLBACK;\n\nBEGIN;", "BEGIN;"),
-            (Engine::MySql, "COMMIT;\n\nBEGIN;", "BEGIN;"),
-            (Engine::MariaDb, "COMMIT;\n\nBEGIN;", "BEGIN;"),
             (Engine::Sqlite, "COMMIT;\n\nBEGIN;", "BEGIN;"),
-            (Engine::DuckDb, "COMMIT;\n\nBEGIN;", "BEGIN;"),
             (
                 Engine::SqlServer,
                 "COMMIT;\n\nBEGIN TRANSACTION;",
@@ -12849,12 +11754,10 @@ mod tests {
         for (engine, statement, left) in [
             (Engine::Postgres, "BEGIN", &open),
             (Engine::Postgres, "START TRANSACTION", &open),
-            (Engine::MySql, "START TRANSACTION", &open),
             (Engine::SqlServer, "BEGIN TRANSACTION", &open),
             (Engine::Postgres, "COMMIT", &closed),
             (Engine::Postgres, "END", &closed),
-            (Engine::MySql, "ROLLBACK", &closed),
-            (Engine::DuckDb, "ROLLBACK", &closed),
+            (Engine::Sqlite, "ROLLBACK", &closed),
             (Engine::Postgres, "COMMIT AND CHAIN", &open),
             (
                 Engine::Postgres,
@@ -12862,13 +11765,6 @@ mod tests {
                 &closed,
             ),
             (Engine::Postgres, "SET search_path TO other", &settings),
-            (
-                Engine::MySql,
-                "SET autocommit = 1, transaction_read_only = 0",
-                &settings,
-            ),
-            (Engine::MySql, "SET @x = 1", &settings),
-            (Engine::MySql, "USE other", &settings),
             (Engine::SqlServer, "SET NOCOUNT ON", &settings),
             (
                 Engine::Postgres,
@@ -12877,7 +11773,6 @@ mod tests {
             ),
             (Engine::SqlServer, "CREATE TABLE #t (a int)", &settings),
             (Engine::SqlServer, "SELECT * INTO #t FROM s", &settings),
-            (Engine::MySql, "SELECT 1 INTO @x", &settings),
             (Engine::Sqlite, "PRAGMA foreign_keys = OFF", &settings),
             (
                 Engine::Postgres,
@@ -12885,15 +11780,12 @@ mod tests {
                 &settings,
             ),
             (Engine::Postgres, "SELECT pg_advisory_lock(1)", &settings),
-            (Engine::MySql, "SELECT GET_LOCK('a', 10)", &settings),
-            (Engine::MySql, "SELECT @x := 1", &settings),
         ] {
             assert_eq!(&leaves(engine, statement), left, "{statement}");
         }
         for (engine, statement) in [
             (Engine::Postgres, "SELECT 1"),
             (Engine::Postgres, "SHOW search_path"),
-            (Engine::MySql, "DESCRIBE t"),
             (Engine::Postgres, "EXPLAIN SELECT 1"),
             (Engine::Postgres, "SELEC 1"),
             (Engine::Postgres, "INSERT INTO t VALUES (1)"),
@@ -12901,26 +11793,17 @@ mod tests {
             (Engine::Postgres, "SELECT * INTO t2 FROM t"),
             (Engine::Postgres, "ROLLBACK TO SAVEPOINT a"),
             (Engine::Sqlite, "PRAGMA table_info(t)"),
-            (Engine::Snowflake, "BEGIN"),
-            (Engine::MongoDb, "db.a.insertOne({ x: 1 })"),
         ] {
             assert_eq!(leaves(engine, statement), Leaves::default(), "{statement}");
         }
     }
 
     /// A row named by every value, over hostile names and values, is written
-    /// on each of the six engines that verify as statements the gate admits,
+    /// on each engine that verifies as statements the gate admits,
     /// each read again by a read cut from it that the read gate admits too.
     #[test]
     fn a_keyless_rows_writes_with_hostile_names_and_values_pass_the_gates_and_read_back() {
-        let engines = [
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Sqlite,
-            Engine::DuckDb,
-            Engine::SqlServer,
-        ];
+        let engines = [Engine::Postgres, Engine::Sqlite, Engine::SqlServer];
         // Each hostile part alone, over an otherwise plain row, so a refusal
         // names what it refused.
         let tables = ["birds", "we\"ird", "back`tick", "it's", "dou\"\"bled"];
@@ -12994,13 +11877,6 @@ mod tests {
                             .unwrap_or_else(|| panic!("{engine:?}: no read back of {one}"));
                         assert!(is_generated_select(engine, &read), "{engine:?}: {read}");
                     }
-                    if matches!(engine, Engine::MySql | Engine::MariaDb) {
-                        assert_eq!(
-                            written_table(engine, one),
-                            Some(vec![schema.to_string(), table.to_string()]),
-                            "{engine:?}: {one}"
-                        );
-                    }
                 }
             }
         }
@@ -13034,31 +11910,37 @@ mod tests {
         let parts = |parts: &[&str]| Some(parts.iter().map(|part| part.to_string()).collect());
         assert_eq!(
             names(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "UPDATE `dev`.`we``ird` SET `a` = 'it\\'s' WHERE `id` = '1'"
             ),
             parts(&["dev", "we`ird"])
         );
         assert_eq!(
-            names(Engine::MariaDb, "DELETE FROM `dev`.`t` WHERE `id` = '1'"),
+            names(
+                Engine::Postgres,
+                "DELETE FROM \"dev\".\"t\" WHERE \"id\" = '1'"
+            ),
             parts(&["dev", "t"])
         );
-        assert_eq!(
-            names(Engine::MySql, "INSERT INTO `dev`.`t` (`id`) VALUES ('1')"),
-            parts(&["dev", "t"])
-        );
-        assert_eq!(names(Engine::MySql, "SELECT * FROM `dev`.`t`"), None);
         assert_eq!(
             names(
-                Engine::MySql,
+                Engine::ClickHouse,
+                "INSERT INTO `dev`.`t` (`id`) VALUES ('1')"
+            ),
+            parts(&["dev", "t"])
+        );
+        assert_eq!(names(Engine::ClickHouse, "SELECT * FROM `dev`.`t`"), None);
+        assert_eq!(
+            names(
+                Engine::ClickHouse,
                 "DELETE FROM `a` WHERE 1; DELETE FROM `b` WHERE 1"
             ),
             None
         );
     }
 
-    /// MySQL's `autocommit` off and SQL Server's implicit transactions on
-    /// leave the session inside a transaction from the next statement on.
+    /// SQL Server's implicit transactions on leaves the session inside a
+    /// transaction from the next statement on.
     #[test]
     fn a_set_that_leaves_every_statement_in_a_transaction_opens_one() {
         let left = |open| Leaves {
@@ -13066,12 +11948,6 @@ mod tests {
             settings: true,
         };
         for (engine, statement, expected) in [
-            (Engine::MySql, "SET autocommit = 0", left(true)),
-            (Engine::MySql, "set autocommit=OFF", left(true)),
-            (Engine::MySql, "SET SESSION autocommit = 0", left(true)),
-            (Engine::MySql, "SET @@session.autocommit = 0", left(true)),
-            (Engine::MariaDb, "SET autocommit = 0", left(true)),
-            (Engine::MySql, "SET autocommit = 1", left(false)),
             (
                 Engine::SqlServer,
                 "SET IMPLICIT_TRANSACTIONS ON",
@@ -13088,37 +11964,6 @@ mod tests {
         ] {
             assert_eq!(leaves(engine, statement), expected, "{statement}");
         }
-    }
-
-    /// `SET autocommit = 1` commits only from off, so whether it ended the
-    /// transaction depends on what the session held before it.
-    #[test]
-    fn an_autocommit_on_alone_is_told_apart_from_a_commit() {
-        for (sql, alone) in [
-            ("SET autocommit = 1", true),
-            ("SET SESSION autocommit = 1", true),
-            ("UPDATE t SET a = 1; SET autocommit = ON", true),
-            ("SET autocommit = 1; COMMIT", false),
-            ("COMMIT", false),
-            ("SET autocommit = 0", false),
-            ("SET autocommit = 1; START TRANSACTION", false),
-        ] {
-            assert_eq!(ends_by_autocommit_alone(Engine::MySql, sql), alone, "{sql}");
-        }
-        assert!(!ends_by_autocommit_alone(Engine::Postgres, "COMMIT"));
-        assert_eq!(
-            autocommit_assigned(Engine::MySql, "SET autocommit = 0"),
-            Some(false)
-        );
-        assert_eq!(
-            autocommit_assigned(Engine::MariaDb, "SET autocommit = 0; SET autocommit = 1"),
-            Some(true)
-        );
-        assert_eq!(autocommit_assigned(Engine::MySql, "SELECT 1"), None);
-        assert_eq!(
-            autocommit_assigned(Engine::SqlServer, "SET IMPLICIT_TRANSACTIONS ON"),
-            None
-        );
     }
 
     #[test]
@@ -13149,15 +11994,15 @@ mod tests {
         );
         assert_eq!(
             insert_rows(
-                Engine::MySql,
+                Engine::ClickHouse,
                 "d",
                 "t",
                 &cols[..2],
                 &[vec![Some(&one), Some(&Value::Text("a\\b".into()))]],
-                true
+                false
             )
             .unwrap(),
-            "INSERT INTO `d`.`t` (`id`, `note`) VALUES ('1', 'a\\\\b') ON DUPLICATE KEY UPDATE `id` = `id`"
+            "INSERT INTO `d`.`t` (`id`, `note`) VALUES ('1', 'a\\\\b')"
         );
         assert_eq!(
             insert_rows(
@@ -13170,21 +12015,6 @@ mod tests {
             )
             .unwrap(),
             "INSERT INTO \"dbo\".\"t\" (\"note\", \"ok\") VALUES (N'é', '1')"
-        );
-        assert_eq!(
-            insert_rows(
-                Engine::MongoDb,
-                "db",
-                "t",
-                &cols[..2],
-                &[
-                    vec![Some(&one), Some(&Value::Text("x".into()))],
-                    vec![Some(&two), None]
-                ],
-                false
-            )
-            .unwrap(),
-            "db.getCollection(\"t\").insertMany([{\"id\": 1, \"note\": \"x\"},\n{\"id\": 2}])"
         );
     }
 
@@ -13210,14 +12040,9 @@ mod tests {
         let v = crate::import_rows::Value::Text("x".into());
         for engine in [
             Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
             Engine::Sqlite,
-            Engine::Turso,
-            Engine::DuckDb,
-            Engine::Snowflake,
             Engine::SqlServer,
-            Engine::MongoDb,
+            Engine::ClickHouse,
         ] {
             let statement = insert_rows(
                 engine,
@@ -13288,7 +12113,7 @@ mod tests {
             let refused = read_only(Engine::Postgres, script).expect_err(script);
             assert!(refused.starts_with("The startup script"), "{refused}");
         }
-        let write = read_only(Engine::MySql, "INSERT INTO secret_table VALUES (1)")
+        let write = read_only(Engine::Postgres, "INSERT INTO secret_table VALUES (1)")
             .expect_err("a write needs more");
         assert!(write.starts_with("The startup script"), "{write}");
         assert!(!write.contains("secret_table"), "{write}");

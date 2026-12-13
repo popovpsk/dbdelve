@@ -109,12 +109,6 @@ pub(crate) struct Profile {
     /// queue's reads would not see. Read off what was sent, not asked of the
     /// server; cleared by a `COMMIT` or `ROLLBACK`, and on connect.
     pub(crate) in_transaction: bool,
-    /// Whether the user's own statements turned MySQL's `autocommit` off on
-    /// this session, read off what was sent like `in_transaction`. Turning
-    /// it on commits the open transaction only from off: from on it is a
-    /// no-op that leaves a `START TRANSACTION`'s writes pending. Cleared on
-    /// connect, which opens autocommitting.
-    pub(crate) autocommit_off: bool,
     /// Whether a statement failed inside that transaction on an engine that
     /// then refuses everything but its end (Postgres), whose `COMMIT` rolls
     /// it back. Read only through [`Self::transaction_failed`], and cleared
@@ -510,7 +504,7 @@ impl Profile {
                         true => Vec::new(),
                         false => vec![rest.to_string()],
                     };
-                } else if !self.in_transaction || engine.begin_ends_open_transaction() {
+                } else if !self.in_transaction {
                     self.transaction_statements = vec![sql.to_string()];
                 } else {
                     self.transaction_statements.push(sql.to_string());
@@ -1050,14 +1044,6 @@ impl Profile {
         // decide the meaning of.
         let server = self.config.server();
         let password_command = server.and_then(|server| server.password_command.as_ref());
-        let snowflake = match &self.config {
-            ConnectionConfig::Snowflake(account) => Some(account),
-            _ => None,
-        };
-        let mongo = match &self.config {
-            ConnectionConfig::MongoDb(mongo) => Some(mongo),
-            _ => None,
-        };
         let external = match &self.config {
             ConnectionConfig::External(external) => Some(external),
             _ => None,
@@ -1065,15 +1051,11 @@ impl Profile {
         store::StoredProfile {
             id: self.id.clone(),
             name: self.name.clone(),
-            host: server
-                .map(|server| server.host.clone())
-                .or_else(|| snowflake.and_then(|account| account.host.clone()))
-                .unwrap_or_default(),
+            host: server.map(|server| server.host.clone()).unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
             user: server
                 .map(|server| server.user.clone())
-                .or_else(|| snowflake.map(|account| account.user.clone()))
                 .or_else(|| external.map(|external| external.user.clone()))
                 .unwrap_or_default(),
             sslmode: server.map(|server| server.sslmode.as_str().to_string()),
@@ -1090,18 +1072,9 @@ impl Profile {
             speaks: external.map(|external| external.speaks.as_str().to_string()),
             connection: external.map(|external| external.connection.clone()),
             path: match &self.config {
-                ConnectionConfig::Sqlite { path, .. }
-                | ConnectionConfig::Turso { path, .. }
-                | ConnectionConfig::DuckDb { path, .. } => Some(path.clone()),
+                ConnectionConfig::Sqlite { path, .. } => Some(path.clone()),
                 _ => None,
             },
-            account: snowflake.map(|account| account.account.clone()),
-            private_key: snowflake.map(|account| account.private_key.clone()),
-            warehouse: snowflake.and_then(|account| account.warehouse.clone()),
-            role: snowflake.and_then(|account| account.role.clone()),
-            srv: mongo.map(|mongo| mongo.srv),
-            options: mongo.map(|mongo| mongo.options.clone()),
-            login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
             schema: self.config.schema().map(str::to_string),
             // App-wide now, in `[settings]`. Kept on the stored shape and left
             // unwritten so the value an older build put here is still there for
@@ -5572,16 +5545,22 @@ mod tests {
         assert!(!left_open(Engine::Postgres, "COMMIT"));
         assert!(!left_open(Engine::Postgres, "COMMIT; UPDATE t SET a = 1/0"));
         // Elsewhere the end is not known to be skipped.
-        assert!(!left_open(Engine::MySql, "UPDATE t SET a = 1/0; COMMIT"));
+        assert!(!left_open(
+            Engine::SqlServer,
+            "UPDATE t SET a = 1/0; COMMIT"
+        ));
     }
 
     #[test]
     fn a_metadata_read_waits_out_a_begin_being_sent_and_then_stays_off_its_transaction() {
-        let connection = Connection::open(crate::db::ConnectionConfig::duckdb(
-            crate::db::DUCKDB_IN_MEMORY.to_string(),
-            0,
-        ))
-        .expect("an in-memory database opens");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("meta.db").to_string_lossy().into_owned();
+        std::fs::write(&path, b"").expect("touch");
+        let connection = Connection::open(crate::db::ConnectionConfig::Sqlite {
+            path,
+            statement_timeout: 0,
+        })
+        .expect("a sqlite database opens");
         let run = |connection: &Connection, sql: &str| {
             connection.query(
                 sql,
@@ -5589,6 +5568,7 @@ mod tests {
                 crate::db::Fetch::default(),
             )
         };
+        run(&connection, "PRAGMA journal_mode = WAL").expect("wal");
         let bound = Bound::new(connection);
         let read = Arc::new(AtomicBool::new(false));
         // A tab's BEGIN holds the turn while it is sent (`Bound::leave`).
@@ -5600,7 +5580,7 @@ mod tests {
                     read.store(true, Ordering::SeqCst);
                     run(
                         connection,
-                        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'uncommitted'",
+                        "SELECT count(*) FROM sqlite_master WHERE name = 'uncommitted'",
                     )
                 })
             })
@@ -5719,9 +5699,9 @@ mod tests {
     fn a_schema_row_binds_by_the_levels_of_its_connection() {
         let target = Target::built_in;
         assert_eq!(
-            Binding::for_schema_row(target(Engine::MySql), None, "shop"),
+            Binding::for_schema_row(target(Engine::ClickHouse), None, "shop"),
             Some(binding("shop", None)),
-            "MySQL lists a database as a schema"
+            "ClickHouse lists a database as a schema"
         );
         assert_eq!(
             Binding::for_schema_row(target(Engine::Redis), None, "db3"),
@@ -5741,7 +5721,7 @@ mod tests {
             None
         );
         assert_eq!(
-            Binding::for_schema_row(target(Engine::MySql), None, ""),
+            Binding::for_schema_row(target(Engine::ClickHouse), None, ""),
             None,
             "a blank row is never a database"
         );
@@ -5855,8 +5835,6 @@ mod tests {
         // Nor after a procedure or block whose statements the queue does not
         // show, which may have turned autocommit off or opened a transaction.
         for (engine, call) in [
-            (Engine::MySql, "CALL p()"),
-            (Engine::MariaDb, "BEGIN NOT ATOMIC SET autocommit = 0; END"),
             (Engine::SqlServer, "EXEC p"),
             (Engine::SqlServer, "BEGIN EXEC p END"),
             (Engine::Postgres, "CALL p()"),
@@ -5874,13 +5852,10 @@ mod tests {
     #[test]
     fn the_schema_a_session_is_in_is_its_database_or_its_default_where_none_is_picked() {
         let database = || Some("shop".to_string());
-        for engine in [Engine::MySql, Engine::MariaDb, Engine::ClickHouse] {
-            assert_eq!(
-                schema_in(Target::built_in(engine), None, database(), None).as_deref(),
-                Some("shop"),
-                "{engine:?}"
-            );
-        }
+        assert_eq!(
+            schema_in(Target::built_in(Engine::ClickHouse), None, database(), None).as_deref(),
+            Some("shop"),
+        );
         assert_eq!(
             schema_in(
                 Target::built_in(Engine::SqlServer),
@@ -5929,7 +5904,7 @@ mod tests {
         // whatever the profile was opened or picked on.
         assert_eq!(
             shortcut_database(
-                Target::built_in(Engine::DuckDb),
+                Target::built_in(Engine::Postgres),
                 Some(&read_from(Some("other"))),
                 opened_on
             ),
@@ -5937,19 +5912,19 @@ mod tests {
         );
         assert_eq!(
             shortcut_database(
-                Target::built_in(Engine::DuckDb),
+                Target::built_in(Engine::Postgres),
                 Some(&read_from(None)),
                 opened_on
             ),
             ShortcutDatabase::On("memory".into())
         );
         assert_eq!(
-            shortcut_database(Target::built_in(Engine::DuckDb), None, || None),
+            shortcut_database(Target::built_in(Engine::Postgres), None, || None),
             ShortcutDatabase::Unknown
         );
         assert_eq!(
             shortcut_database(
-                Target::built_in(Engine::MySql),
+                Target::built_in(Engine::ClickHouse),
                 Some(&read_from(Some("other"))),
                 opened_on
             ),
@@ -5964,12 +5939,10 @@ mod tests {
             explorer_opens_on(Target::built_in(Engine::Postgres), Some("public"), database),
             Some("public".into())
         );
-        for listing_databases in [Engine::MySql, Engine::MariaDb, Engine::ClickHouse] {
-            assert_eq!(
-                explorer_opens_on(Target::built_in(listing_databases), None, database),
-                Some("dbdelve_dev".into())
-            );
-        }
+        assert_eq!(
+            explorer_opens_on(Target::built_in(Engine::ClickHouse), None, database),
+            Some("dbdelve_dev".into())
+        );
         // Its schemas are `dbo` and the like, never the database it is on.
         assert_eq!(
             explorer_opens_on(Target::built_in(Engine::SqlServer), None, database),
@@ -6244,17 +6217,8 @@ mod tests {
     }
 
     #[test]
-    fn row_mode_is_offered_on_mongodb_through_the_target_predicate() {
-        assert_eq!(
-            EditMode::Row.on(Target::built_in(Engine::MongoDb)),
-            EditMode::Row
-        );
-        for engine in [
-            Engine::Redis,
-            Engine::ClickHouse,
-            Engine::Snowflake,
-            Engine::Turso,
-        ] {
+    fn row_mode_follows_the_target_predicate() {
+        for engine in [Engine::Redis, Engine::ClickHouse] {
             assert_eq!(
                 EditMode::Row.on(Target::built_in(engine)),
                 EditMode::Draft,
@@ -6413,15 +6377,10 @@ mod tests {
                 "WITH a AS (SELECT 1) SELECT * FROM a"
             ]
         ));
-        assert!(at_once(Engine::MySql, &["SELECT SLEEP(1)", "(SELECT 1)"]));
         // A batch of reads is one unit, however many sets it answers with.
         assert!(at_once(
             Engine::SqlServer,
             &["SELECT 1; SELECT 2", "SELECT 3"]
-        ));
-        assert!(at_once(
-            Engine::MongoDb,
-            &["db.a.find({})", "db.b.aggregate([{ $match: {} }])"]
         ));
 
         for unsafe_one in [
@@ -6439,21 +6398,11 @@ mod tests {
                 "{unsafe_one}"
             );
         }
-        assert!(!at_once(Engine::MySql, &["USE other", "SELECT 1"]));
+        assert!(!at_once(Engine::SqlServer, &["USE other", "SELECT 1"]));
         assert!(!at_once(
             Engine::SqlServer,
             &["DECLARE @a int = 1; SELECT @a", "SELECT 1"]
         ));
-        for unsafe_one in [
-            "db.a.aggregate([{ $out: 'b' }])",
-            "db.a.aggregate([{ $merge: 'b' }])",
-            "db.a.insertOne({ x: 1 })",
-        ] {
-            assert!(
-                !at_once(Engine::MongoDb, &["db.a.find({})", unsafe_one]),
-                "{unsafe_one}"
-            );
-        }
     }
 
     #[test]

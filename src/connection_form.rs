@@ -16,9 +16,9 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, MongoConfig, PasswordCommand,
-        Plugin, PostgresConfig, Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode,
-        SsmTunnel, Target, check_time_zone, odbc_string,
+        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, PasswordCommand, Plugin,
+        PostgresConfig, Properties, ServerConfig, SshTunnel, SslMode, SsmTunnel, Target,
+        check_time_zone, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -95,24 +95,8 @@ pub(crate) struct ConnectionForm {
     /// Kept in the Keychain and never read back onto an edited profile's
     /// screen, as the key passphrase is.
     pub(crate) proxy_password: Entity<InputState>,
-    /// What an account has that a server does not. `host`, `database` and
-    /// `user` are shared with the server fields: they mean the same thing, and
-    /// sharing them is what keeps a value typed under one engine there under the
-    /// next.
-    pub(crate) account: Entity<InputState>,
-    pub(crate) private_key: Entity<InputState>,
-    pub(crate) warehouse: Entity<InputState>,
-    pub(crate) role: Entity<InputState>,
-    /// Driver options passed through as typed, where `Engine::takes_options`.
-    pub(crate) options: Entity<InputState>,
     /// A section of a connection service file, where `Target::takes_service`.
     pub(crate) service: Entity<InputState>,
-    /// The host is a DNS name listing the servers, where
-    /// `Engine::resolves_srv`.
-    pub(crate) srv: bool,
-    /// The profile's login database, which the form does not show and keeps
-    /// as it was.
-    pub(crate) login_database: Option<String>,
     /// The session time zone, where `Target::takes_time_zone`. Blank is none.
     /// Kept, not read, under any other target, as another engine's fields are.
     pub(crate) time_zone: Entity<InputState>,
@@ -162,9 +146,9 @@ pub(crate) struct ConnectionForm {
     /// the same ones, are there from the start rather than fading in again.
     pub(crate) backdrop_shown: bool,
     /// The target the target-dependent placeholders were last written for,
-    /// whether a service was typed then, the root certificate's, the
-    /// password's, and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str, bool)>,
+    /// whether a service was typed then, the root certificate's, and the
+    /// password's.
+    pub(crate) placeholders_for: Option<(Target, bool, &'static str, &'static str)>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -240,7 +224,6 @@ impl ConnectionForm {
         match self.target().fields() {
             Fields::Server => self.url.clone(),
             Fields::File => self.path.clone(),
-            Fields::Account => self.account.clone(),
             Fields::ConnectionString => self.connection.clone(),
         }
     }
@@ -251,15 +234,14 @@ impl ConnectionForm {
         if target.driver != Driver::BuiltIn && target.driver == self.driver {
             return;
         }
-        // Only when the field set actually changes: Postgres and MySQL show
-        // the same fields, so a switch between them leaves focus where the
+        // Only when the field set actually changes: server engines show the
+        // same fields, so a switch between them leaves focus where the
         // palette hands it back (the lead field). Only a change of field set
         // moves it, to the new set's first field.
         if self.target().fields() != target.fields() {
             self.needs_focus = Some(match target.fields() {
                 Fields::Server => self.host.clone(),
                 Fields::File => self.path.clone(),
-                Fields::Account => self.account.clone(),
                 Fields::ConnectionString => self.connection.clone(),
             });
         }
@@ -302,20 +284,8 @@ impl ConnectionForm {
     ) -> Self {
         let value = |value: Option<&str>| value.unwrap_or_default().to_string();
         let server = config.and_then(ConnectionConfig::server);
-        let account = match config {
-            Some(ConnectionConfig::Snowflake(account)) => Some(account),
-            _ => None,
-        };
         let file = match config {
-            Some(
-                ConnectionConfig::Sqlite { path, .. }
-                | ConnectionConfig::Turso { path, .. }
-                | ConnectionConfig::DuckDb { path, .. },
-            ) => Some(path.as_str()),
-            _ => None,
-        };
-        let mongo = match config {
-            Some(ConnectionConfig::MongoDb(mongo)) => Some(mongo),
+            Some(ConnectionConfig::Sqlite { path, .. }) => Some(path.as_str()),
             _ => None,
         };
         let external = match config {
@@ -330,7 +300,6 @@ impl ConnectionForm {
             InputState::new(window, cx).default_value(value(
                 server
                     .map(|server| server.database.as_str())
-                    .or_else(|| account.map(|account| account.database.as_str()))
                     .or_else(|| file.map(file_stem)),
             ))
         });
@@ -347,16 +316,10 @@ impl ConnectionForm {
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
         let auto_host = config
             .is_none()
-            .then(|| prefilled_host(Target::built_in(engine), false, false));
+            .then(|| prefilled_host(Target::built_in(engine), false));
         let host = cx.new(|cx| {
             InputState::new(window, cx).default_value(auto_host.map_or_else(
-                || {
-                    value(
-                        server
-                            .map(|server| server.host.as_str())
-                            .or_else(|| account.and_then(|account| account.host.as_deref())),
-                    )
-                },
+                || value(server.map(|server| server.host.as_str())),
                 str::to_string,
             ))
         });
@@ -369,17 +332,13 @@ impl ConnectionForm {
             )
         });
         let database = cx.new(|cx| {
-            InputState::new(window, cx).default_value(value(
-                server
-                    .map(|server| server.database.as_str())
-                    .or_else(|| account.map(|account| account.database.as_str())),
-            ))
+            InputState::new(window, cx)
+                .default_value(value(server.map(|server| server.database.as_str())))
         });
         let user = cx.new(|cx| {
             InputState::new(window, cx).default_value(value(
                 server
                     .map(|server| server.user.as_str())
-                    .or_else(|| account.map(|account| account.user.as_str()))
                     .or_else(|| external.map(|external| external.user.as_str())),
             ))
         });
@@ -482,33 +441,6 @@ impl ConnectionForm {
                 .default_value(value(proxy.and_then(|proxy| proxy.password.as_deref())))
                 .masked(true)
         });
-        let account_name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Account identifier")
-                .default_value(value(account.map(|account| account.account.as_str())))
-        });
-        let private_key = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("/absolute/path/to/key.p8")
-                .default_value(value(account.map(|account| account.private_key.as_str())))
-        });
-        let warehouse = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional")
-                .default_value(value(
-                    account.and_then(|account| account.warehouse.as_deref()),
-                ))
-        });
-        let role = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional")
-                .default_value(value(account.and_then(|account| account.role.as_deref())))
-        });
-        let options = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("authSource=admin&replicaSet=rs0")
-                .default_value(value(mongo.map(|mongo| mongo.options.as_str())))
-        });
         let service = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
@@ -596,11 +528,6 @@ impl ConnectionForm {
             &proxy_port,
             &proxy_user,
             &proxy_password,
-            &account_name,
-            &private_key,
-            &warehouse,
-            &role,
-            &options,
             &service,
             &statement_timeout,
             &time_zone,
@@ -675,14 +602,7 @@ impl ConnectionForm {
             proxy_port,
             proxy_user,
             proxy_password,
-            account: account_name,
-            private_key,
-            warehouse,
-            role,
-            options,
             service,
-            srv: mongo.is_some_and(|mongo| mongo.srv),
-            login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
             time_zone,
             properties,
             statement_timeout,
@@ -845,15 +765,7 @@ impl ConnectionForm {
                 false => String::new(),
             },
             keep_alive: typed_keep_alive(self.target(), &self.keep_alive.read(cx).value())?,
-            // Not read for a DuckDB in memory, whose tables close with it:
-            // text left in the row from a file is neither kept nor refused.
-            idle_timeout: match self.driver == Driver::BuiltIn
-                && self.engine == Engine::DuckDb
-                && crate::db::duckdb_in_memory(&self.path.read(cx).value())
-            {
-                true => None,
-                false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
-            },
+            idle_timeout: typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
         })
     }
 
@@ -872,42 +784,13 @@ impl ConnectionForm {
                 path: file()?,
                 statement_timeout,
             },
-            Engine::Turso => ConnectionConfig::Turso {
-                path: file()?,
-                statement_timeout,
-            },
-            // No file is a database in memory, which is what a profile for
-            // reading CSV and Parquet files wants.
-            Engine::DuckDb => ConnectionConfig::duckdb(
-                match read(&self.path) {
-                    path if path.is_empty() => crate::db::DUCKDB_IN_MEMORY.to_string(),
-                    path => path,
-                },
-                statement_timeout,
-            ),
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
                 server: self.server(cx)?,
                 service: self.typed_service(cx),
             }),
-            Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
-            Engine::MariaDb => ConnectionConfig::MariaDb(self.server(cx)?),
             Engine::SqlServer => ConnectionConfig::SqlServer(self.server(cx)?),
             // A blank username sends none, and the server signs in `default`.
             Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
-            Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
-            Engine::MongoDb => {
-                let mut server = self.server_requiring(&[], cx)?;
-                // Hidden while SRV is on, so whatever it held is not asked for.
-                if self.srv {
-                    server.port = None;
-                }
-                ConnectionConfig::MongoDb(MongoConfig {
-                    server,
-                    srv: self.srv,
-                    login_database: self.login_database.clone(),
-                    options: read(&self.options),
-                })
-            }
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
             Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
@@ -1032,19 +915,12 @@ impl ConnectionForm {
             self.typed_password_command(cx).is_some(),
             self.editing.is_some(),
         );
-        let srv_name = self.host_is_srv_name();
-        let written = (
-            self.target(),
-            beside_a_service,
-            root_certificate,
-            password,
-            srv_name,
-        );
+        let written = (self.target(), beside_a_service, root_certificate, password);
         if self.placeholders_for == Some(written) {
             return;
         }
         self.placeholders_for = Some(written);
-        let host = prefilled_host(self.target(), beside_a_service, srv_name);
+        let host = prefilled_host(self.target(), beside_a_service);
         if let Some(written_host) = self.auto_host
             && written_host != host
             && self.host.read(cx).value().trim() == written_host
@@ -1130,7 +1006,6 @@ impl ConnectionForm {
         let service = self.typed_service(cx);
         summary(
             self.target(),
-            self.srv,
             &Typed {
                 connection: &read(&self.connection),
                 host: &read(&self.host),
@@ -1138,7 +1013,6 @@ impl ConnectionForm {
                 database: &read(&self.database),
                 user: &read(&self.user),
                 path: &read(&self.path),
-                account: &read(&self.account),
                 service: service.as_deref(),
                 tunnel: tunnel.as_deref(),
             },
@@ -1155,53 +1029,6 @@ impl ConnectionForm {
         value
             .parse()
             .map_err(|_| "Statement timeout must be a whole number of seconds.".to_string())
-    }
-
-    pub(crate) fn account(&self, cx: &App) -> Result<SnowflakeConfig, String> {
-        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let optional =
-            |input: &Entity<InputState>| Some(read(input)).filter(|value| !value.is_empty());
-        let account = crate::db::account_identifier(&read(&self.account));
-        let user = read(&self.user);
-        let private_key = read(&self.private_key);
-        let database = read(&self.database);
-
-        for (label, value) in [
-            ("Account", &account),
-            ("Username", &user),
-            ("Private key", &private_key),
-            ("Database", &database),
-        ] {
-            if value.is_empty() {
-                return Err(format!("{label} is required."));
-            }
-        }
-        // Absolute, because a relative one resolves against wherever the app
-        // was launched from -- `/` for one opened from Finder -- and `~` is the
-        // shell's to expand, not the file system's.
-        if !private_key.starts_with('/') {
-            return Err("Private key must be an absolute path to the key file.".into());
-        }
-
-        Ok(SnowflakeConfig {
-            account,
-            // Blank is the host the account implies, which is nearly always
-            // the right one.
-            host: optional(&self.host).map(|host| crate::db::normalize_host(&host)),
-            user,
-            private_key,
-            database,
-            warehouse: optional(&self.warehouse),
-            role: optional(&self.role),
-            statement_timeout: self.statement_timeout(cx)?,
-            schema: None,
-        })
-    }
-
-    /// Whether the host is an SRV name, which is looked up rather than
-    /// connected to, so `localhost` can never stand for it.
-    fn host_is_srv_name(&self) -> bool {
-        self.srv && self.engine.resolves_srv()
     }
 
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
@@ -1307,18 +1134,6 @@ impl ConnectionForm {
 /// DuckDB's database is picked in the titlebar too, among those attached to
 /// the file, and the form has no field for it: it stays while the file does.
 pub(crate) fn keep_schema(config: &mut ConnectionConfig, current: &ConnectionConfig) {
-    if let (
-        ConnectionConfig::DuckDb { path, database, .. },
-        ConnectionConfig::DuckDb {
-            path: was,
-            database: picked,
-            ..
-        },
-    ) = (&mut *config, current)
-        && path == was
-    {
-        *database = picked.clone();
-    }
     if let Some(schema) = current.schema()
         && config.engine() == current.engine()
         && config.database_name() == current.database_name()
@@ -1457,7 +1272,6 @@ pub(crate) struct Typed<'a> {
     pub(crate) database: &'a str,
     pub(crate) user: &'a str,
     pub(crate) path: &'a str,
-    pub(crate) account: &'a str,
     /// The service, where the engine has one.
     pub(crate) service: Option<&'a str>,
     /// The SSH or proxy host, while that one is picked.
@@ -1465,12 +1279,11 @@ pub(crate) struct Typed<'a> {
 }
 
 /// Where a form points, in one line: `user@host:port/database` and the SSH
-/// or proxy host it goes through, the file for a file, the account for an account, and
+/// or proxy host it goes through, the file for a file, and
 /// for a connection string its DSN or the host and port a tunnel would find
 /// in it, never the string, which can carry a password until it is saved.
 /// `None` until there is somewhere: a user on its own points nowhere.
-pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String> {
-    let engine = target.engine;
+pub(crate) fn summary(target: Target, typed: &Typed) -> Option<String> {
     let tunnelled = |line: String| match typed.tunnel {
         Some(tunnel) if !tunnel.is_empty() => format!("{line} via {tunnel}"),
         _ => line,
@@ -1496,20 +1309,13 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
             Some(tunnelled(signed_in(place)))
         }
         Fields::File => Some(typed.path.to_string()).filter(|path| !path.is_empty()),
-        Fields::Account => {
-            (!typed.account.is_empty()).then(|| signed_in(database(typed.account.to_string())))
-        }
         Fields::Server => {
             if typed.host.is_empty() && typed.service.is_none() {
                 return None;
             }
-            // An SRV name takes no port, so whatever the hidden field holds
-            // is not where it points.
             let place = match (typed.host, typed.port, typed.service) {
                 ("", _, Some(service)) => format!("service {service}"),
-                (host, port, _) if !(port.is_empty() || srv && engine.resolves_srv()) => {
-                    format!("{host}:{port}")
-                }
+                (host, port, _) if !port.is_empty() => format!("{host}:{port}"),
                 (host, ..) => host.to_string(),
             };
             Some(tunnelled(signed_in(database(place))))
@@ -1790,10 +1596,9 @@ impl Reported {
 
 /// What a new form's Host holds until the user types one: the engine's own
 /// hint, as an editable value, so a blank Host can stay an error. Blank where
-/// something else names the host: a service, an SRV name, Snowflake's account
-/// (whose host shares the field), or a target with no host at all.
-fn prefilled_host(target: Target, beside_a_service: bool, srv_name: bool) -> &'static str {
-    if target.fields() == Fields::Server && !beside_a_service && !srv_name {
+/// something else names the host: a service, or a target with no host at all.
+fn prefilled_host(target: Target, beside_a_service: bool) -> &'static str {
+    if target.fields() == Fields::Server && !beside_a_service {
         target.engine.spec().hints.host
     } else {
         ""
@@ -1813,23 +1618,14 @@ pub(crate) fn name_is_automatic(current: &str, auto_name: &str) -> bool {
 pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
     match config {
         ConnectionConfig::Postgres(PostgresConfig { server, .. })
-        | ConnectionConfig::MySql(server)
-        | ConnectionConfig::MariaDb(server)
         | ConnectionConfig::SqlServer(server)
-        | ConnectionConfig::ClickHouse(server)
-        | ConnectionConfig::MongoDb(MongoConfig { server, .. }) => if server.database.is_empty() {
+        | ConnectionConfig::ClickHouse(server) => if server.database.is_empty() {
             config.service().unwrap_or(&server.host)
         } else {
             server.database.as_str()
         }
         .to_string(),
-        ConnectionConfig::DuckDb { path, .. } if path == crate::db::DUCKDB_IN_MEMORY => {
-            "DuckDB".to_string()
-        }
-        ConnectionConfig::Sqlite { path, .. }
-        | ConnectionConfig::Turso { path, .. }
-        | ConnectionConfig::DuckDb { path, .. } => file_stem(path).to_string(),
-        ConnectionConfig::Snowflake(account) => account.database.clone(),
+        ConnectionConfig::Sqlite { path, .. } => file_stem(path).to_string(),
         // A database there is a number, which names nothing.
         ConnectionConfig::Redis(server) => server.host.clone(),
         ConnectionConfig::External(external) => external_name(external.plugin, external.speaks),
@@ -1922,15 +1718,11 @@ mod tests {
             let target = Target::built_in(engine);
             let expected = match engine.fields() {
                 Fields::Server => "localhost",
-                Fields::File | Fields::Account | Fields::ConnectionString => "",
+                Fields::File | Fields::ConnectionString => "",
             };
-            assert_eq!(prefilled_host(target, false, false), expected, "{engine:?}");
-            assert_eq!(prefilled_host(target, true, false), "", "{engine:?}");
+            assert_eq!(prefilled_host(target, false), expected, "{engine:?}");
+            assert_eq!(prefilled_host(target, true), "", "{engine:?}");
         }
-        assert_eq!(
-            prefilled_host(Target::built_in(Engine::MongoDb), false, true),
-            ""
-        );
     }
 
     #[test]
@@ -1960,13 +1752,7 @@ mod tests {
         for engine in Engine::ALL {
             let takes = matches!(
                 engine,
-                Engine::Postgres
-                    | Engine::MySql
-                    | Engine::MariaDb
-                    | Engine::SqlServer
-                    | Engine::Sqlite
-                    | Engine::Turso
-                    | Engine::DuckDb
+                Engine::Postgres | Engine::SqlServer | Engine::Sqlite
             );
             assert_eq!(
                 Target::built_in(engine).takes_startup_script(),
@@ -2008,13 +1794,11 @@ mod tests {
                 );
             }
         }
-        for engine in [Engine::Sqlite, Engine::Turso] {
-            assert_eq!(
-                placeholders(Target::built_in(engine)).startup_script,
-                Hints::DEFAULT.startup_script,
-                "{engine:?} has no statement Read-only admits"
-            );
-        }
+        assert_eq!(
+            placeholders(Target::built_in(Engine::Sqlite)).startup_script,
+            Hints::DEFAULT.startup_script,
+            "Sqlite has no statement Read-only admits"
+        );
     }
 
     #[test]
@@ -2046,10 +1830,7 @@ mod tests {
 
         for engine in Engine::ALL {
             let target = Target::built_in(engine);
-            let listed = matches!(
-                engine,
-                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::SqlServer
-            );
+            let listed = matches!(engine, Engine::Postgres | Engine::SqlServer);
             assert_eq!(!target.driver_properties().is_empty(), listed, "{engine:?}");
         }
         let plugin = Target {
@@ -2113,10 +1894,7 @@ mod tests {
         assert!(typed_time_zone(postgres, "Europe/Paris'").is_err());
         assert_eq!(typed_time_zone(postgres, "  "), Ok(None));
         for engine in Engine::ALL {
-            let takes = matches!(
-                engine,
-                Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::ClickHouse
-            );
+            let takes = matches!(engine, Engine::Postgres | Engine::ClickHouse);
             assert_eq!(
                 Target::built_in(engine).takes_time_zone(),
                 takes,
@@ -2137,10 +1915,10 @@ mod tests {
                 ..ServerConfig::default()
             })
         };
-        let snowflake = |database: &str| {
-            ConnectionConfig::Snowflake(SnowflakeConfig {
+        let clickhouse = |database: &str| {
+            ConnectionConfig::ClickHouse(ServerConfig {
                 database: database.into(),
-                ..SnowflakeConfig::default()
+                ..ServerConfig::default()
             })
         };
         let kept = |picked_on: &ConnectionConfig, mut saved: ConnectionConfig| {
@@ -2163,26 +1941,7 @@ mod tests {
         };
         assert_eq!(kept(&on_service("a"), on_service("a")), sales);
         assert_eq!(kept(&on_service("a"), on_service("b")), None);
-        assert_eq!(kept(&postgres("app"), snowflake("app")), None);
-        assert_eq!(kept(&snowflake("ANALYTICS"), snowflake("analytics")), sales);
-        assert_eq!(
-            kept(&snowflake("ANALYTICS"), snowflake(r#""analytics""#)),
-            None
-        );
-
-        let duckdb = |path: &str| ConnectionConfig::duckdb(path.into(), 0);
-        let mut picked = duckdb("/data/dev.duckdb");
-        picked.set_database("other".into());
-        picked.set_schema(Some("sales".into()));
-        let saved = |mut saved: ConnectionConfig| {
-            keep_schema(&mut saved, &picked);
-            (saved.database_name(), saved.schema().map(str::to_string))
-        };
-        assert_eq!(
-            saved(duckdb("/data/dev.duckdb")),
-            (Some("other".into()), sales.clone())
-        );
-        assert_eq!(saved(duckdb("/data/prod.duckdb")), (None, None));
+        assert_eq!(kept(&postgres("app"), clickhouse("app")), None);
     }
 
     #[test]
@@ -2317,7 +2076,7 @@ mod tests {
 
     #[test]
     fn the_summary_says_where_the_form_points_once_it_points_somewhere() {
-        let at = |engine, srv, typed: &Typed| summary(Target::built_in(engine), srv, typed);
+        let at = |engine, typed: &Typed| summary(Target::built_in(engine), typed);
         let server = Typed {
             host: "db.internal",
             port: "5432",
@@ -2326,13 +2085,12 @@ mod tests {
             ..Typed::default()
         };
         assert_eq!(
-            at(Engine::Postgres, false, &server).as_deref(),
+            at(Engine::Postgres, &server).as_deref(),
             Some("ada@db.internal:5432/orders")
         );
         assert_eq!(
             at(
                 Engine::Postgres,
-                false,
                 &Typed {
                     tunnel: Some("bastion.internal"),
                     ..server
@@ -2345,7 +2103,6 @@ mod tests {
         assert_eq!(
             at(
                 Engine::Postgres,
-                false,
                 &Typed {
                     tunnel: Some(""),
                     ..server
@@ -2357,8 +2114,7 @@ mod tests {
         // Only what was typed: a blank port is the default, not "".
         assert_eq!(
             at(
-                Engine::MySql,
-                false,
+                Engine::ClickHouse,
                 &Typed {
                     host: "localhost",
                     ..Typed::default()
@@ -2367,24 +2123,9 @@ mod tests {
             .as_deref(),
             Some("localhost")
         );
-        // The port an SRV name hides is not where it points.
-        assert_eq!(
-            at(
-                Engine::MongoDb,
-                true,
-                &Typed {
-                    host: "cluster0.example.net",
-                    port: "27017",
-                    ..Typed::default()
-                }
-            )
-            .as_deref(),
-            Some("cluster0.example.net")
-        );
         assert_eq!(
             at(
                 Engine::Sqlite,
-                false,
                 &Typed {
                     path: "~/Projects/app/data.sqlite",
                     ..server
@@ -2393,28 +2134,13 @@ mod tests {
             .as_deref(),
             Some("~/Projects/app/data.sqlite")
         );
-        assert_eq!(
-            at(
-                Engine::Snowflake,
-                false,
-                &Typed {
-                    account: "acme-prod",
-                    user: "ada",
-                    database: "ANALYTICS",
-                    ..Typed::default()
-                }
-            )
-            .as_deref(),
-            Some("ada@acme-prod/ANALYTICS")
-        );
         for engine in Engine::ALL {
-            assert_eq!(at(engine, false, &Typed::default()), None, "{engine:?}");
+            assert_eq!(at(engine, &Typed::default()), None, "{engine:?}");
         }
         // A user on its own points nowhere.
         assert_eq!(
             at(
                 Engine::Postgres,
-                false,
                 &Typed {
                     user: "ada",
                     ..Typed::default()
@@ -2458,22 +2184,13 @@ mod tests {
             "Service, else system trust store"
         );
         assert_eq!(
-            placeholders(Target::built_in(Engine::MongoDb)).user,
-            "Optional"
-        );
-        assert_eq!(
             placeholders(Target::built_in(Engine::Redis)).name,
             "Named after the host"
         );
         assert_eq!(
-            placeholders(Target::built_in(Engine::Turso)).name,
+            placeholders(Target::built_in(Engine::Sqlite)).name,
             "Named after the file"
         );
-        assert_eq!(
-            placeholders(Target::built_in(Engine::DuckDb)).path,
-            "Blank for a database in memory"
-        );
-        assert_eq!(placeholders(Target::built_in(Engine::Snowflake)).port, "");
     }
 
     #[test]
@@ -2502,7 +2219,6 @@ mod tests {
         let typed = |engine| typed_command(Target::built_in(engine), " printf %s token ");
         assert_eq!(typed(Engine::Postgres).as_deref(), Some("printf %s token"));
         assert_eq!(typed(Engine::Redis).as_deref(), Some("printf %s token"));
-        assert_eq!(typed(Engine::MongoDb), None);
         assert_eq!(typed(Engine::Sqlite), None);
         let plugin = Target {
             engine: Engine::Postgres,
@@ -2588,7 +2304,7 @@ mod tests {
         // Blank is a valid password; an empty keychain item is not how one is
         // recorded.
         assert_eq!(
-            password_to_persist(&ConnectionConfig::MySql(server("")), Origin::Form),
+            password_to_persist(&ConnectionConfig::ClickHouse(server("")), Origin::Form),
             None
         );
         assert_eq!(
@@ -2601,21 +2317,12 @@ mod tests {
             ),
             None
         );
-        // An account signs in with a key file the profile only points at, so
-        // there is no secret for the Keychain to hold.
-        let account = ConnectionConfig::Snowflake(crate::db::SnowflakeConfig {
-            database: "ANALYTICS".to_string(),
-            private_key: "/Users/dev/.ssh/snowflake.p8".to_string(),
-            ..Default::default()
-        });
-        assert_eq!(password_to_persist(&account, Origin::Form), None);
-        assert_eq!(default_profile_name(&account), "ANALYTICS");
     }
 
     #[test]
     fn a_typed_key_passphrase_goes_to_the_keychain_and_blank_is_none() {
         let tunnelled = |passphrase: &str| {
-            ConnectionConfig::MySql(ServerConfig {
+            ConnectionConfig::ClickHouse(ServerConfig {
                 ssm: None,
                 ssh: Some(SshTunnel {
                     host: "bastion".into(),
@@ -2631,7 +2338,7 @@ mod tests {
         );
         assert_eq!(passphrase_to_persist(&tunnelled("")), None);
         assert_eq!(
-            passphrase_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
+            passphrase_to_persist(&ConnectionConfig::ClickHouse(ServerConfig::default())),
             None
         );
     }
@@ -2639,7 +2346,7 @@ mod tests {
     #[test]
     fn a_typed_proxy_password_goes_to_the_keychain_and_blank_is_none() {
         let proxied = |password: Option<&str>| {
-            ConnectionConfig::MySql(ServerConfig {
+            ConnectionConfig::ClickHouse(ServerConfig {
                 proxy: Some(Proxy {
                     host: "proxy".into(),
                     port: 1080,
@@ -2657,7 +2364,7 @@ mod tests {
         assert_eq!(proxy_password_to_persist(&proxied(Some(""))), None);
         assert_eq!(proxy_password_to_persist(&proxied(None)), None);
         assert_eq!(
-            proxy_password_to_persist(&ConnectionConfig::MySql(ServerConfig::default())),
+            proxy_password_to_persist(&ConnectionConfig::ClickHouse(ServerConfig::default())),
             None
         );
     }
@@ -2680,7 +2387,7 @@ mod tests {
     #[test]
     fn only_an_edit_that_drops_a_proxy_user_deletes_its_saved_password() {
         let proxied = |user: &str| {
-            ConnectionConfig::MySql(ServerConfig {
+            ConnectionConfig::ClickHouse(ServerConfig {
                 proxy: Some(Proxy {
                     host: "proxy".into(),
                     port: 1080,
@@ -2690,8 +2397,8 @@ mod tests {
                 ..ServerConfig::default()
             })
         };
-        let direct = ConnectionConfig::MySql(ServerConfig::default());
-        let ssh = ConnectionConfig::MySql(ServerConfig {
+        let direct = ConnectionConfig::ClickHouse(ServerConfig::default());
+        let ssh = ConnectionConfig::ClickHouse(ServerConfig {
             ssh: Some(SshTunnel {
                 host: "bastion".into(),
                 ..Default::default()
@@ -2867,7 +2574,7 @@ mod tests {
     fn a_plugin_speaks_sql_with_a_session_hold_generic_first() {
         let offered = dialects();
         assert_eq!(offered[0], Engine::Generic);
-        for engine in [Engine::ClickHouse, Engine::MongoDb, Engine::Redis] {
+        for engine in [Engine::ClickHouse, Engine::Redis] {
             assert!(!offered.contains(&engine), "{engine:?}");
         }
         assert!(offered.contains(&Engine::Postgres));
@@ -2906,7 +2613,6 @@ mod tests {
         let at = |connection: &str, tunnel| {
             summary(
                 target,
-                false,
                 &Typed {
                     connection,
                     user: "a@b.example",
@@ -2935,7 +2641,7 @@ mod tests {
             ..Typed::default()
         };
         assert_eq!(
-            summary(Target::built_in(Engine::Postgres), false, &typed).as_deref(),
+            summary(Target::built_in(Engine::Postgres), &typed).as_deref(),
             Some("service harness")
         );
         let typed = Typed {
@@ -2944,7 +2650,7 @@ mod tests {
             ..typed
         };
         assert_eq!(
-            summary(Target::built_in(Engine::Postgres), false, &typed).as_deref(),
+            summary(Target::built_in(Engine::Postgres), &typed).as_deref(),
             Some("db.internal:6432")
         );
     }

@@ -78,28 +78,6 @@ pub struct StoredProfile {
     /// The database file, for SQLite. Absent for a server engine.
     #[serde(default)]
     pub path: Option<String>,
-    /// What Snowflake needs beyond the fields it shares with a server engine.
-    /// All four absent for every other engine. `private_key` is a path: the
-    /// key itself never leaves its file.
-    #[serde(default)]
-    pub account: Option<String>,
-    #[serde(default)]
-    pub private_key: Option<String>,
-    #[serde(default)]
-    pub warehouse: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
-    /// What MongoDB needs beyond a server engine's fields: whether the host is
-    /// an SRV name, and the connection string's options as typed. Both absent
-    /// for every other engine.
-    #[serde(default)]
-    pub srv: Option<bool>,
-    #[serde(default)]
-    pub options: Option<String>,
-    /// MongoDB's database to log in to, once Select Database has moved the
-    /// profile off it. Absent until then, and for every other engine.
-    #[serde(default)]
-    pub login_database: Option<String>,
     /// The schema unqualified names resolve in first, as picked in the
     /// titlebar. Absent leaves the server's `search_path` as it is, which is
     /// what every profile written before it could be picked connected with.
@@ -2955,7 +2933,7 @@ pub(crate) mod tests {
             let text = format!(
                 "{}{}",
                 supported_stub(Some("postgres"), extra),
-                supported_stub(Some("mysql"), "").replace("'a'", "'b'")
+                supported_stub(Some("sqlite"), "").replace("'a'", "'b'")
             );
             let list = decode_profiles(&text, &[]).expect(extra);
             let ids: Vec<&str> = list
@@ -2995,7 +2973,6 @@ pub(crate) mod tests {
             "next_query_id = -1",
             "editor_font_size = 14",
             "editor_font_size = 15.5",
-            "srv = 1",
         ] {
             let text = supported_stub(Some("postgres"), extra);
             assert_eq!(
@@ -3393,7 +3370,7 @@ id = 0
     #[test]
     fn an_alias_or_no_engine_is_still_a_supported_profile() {
         let file = stub("a", "postgresql")
-            + &stub("b", " MySQL ")
+            + &stub("b", " MSSQL ")
             + &stub("c", "x").replace("engine = 'x'\n", "");
         let list = decode_profiles(&file, &[]).unwrap();
         assert_eq!((list.profiles.len(), list.unavailable.len()), (3, 0));
@@ -3779,13 +3756,6 @@ user = "shayan"
                 speaks: None,
                 connection: None,
                 path: None,
-                account: None,
-                private_key: None,
-                warehouse: None,
-                role: None,
-                srv: None,
-                options: None,
-                login_database: None,
                 schema: None,
                 service: None,
                 editor_font_size: None,
@@ -3854,13 +3824,6 @@ user = "shayan"
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: Some(16.0),
@@ -4017,13 +3980,6 @@ open_objects = []
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -4659,7 +4615,12 @@ folder = "Hot"
         let direct = a_stored_profile();
         let legacy: LegacyProfile = toml::from_str(&toml::to_string(&direct).unwrap()).unwrap();
         assert_eq!(legacy.engine.as_deref(), Some("postgres"));
-        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+        for engine in [
+            None,
+            Some("postgres"),
+            Some("clickhouse"),
+            Some("plugin:odbc"),
+        ] {
             let mut profile = direct.clone();
             profile.engine = engine.map(Into::into);
             profile.ssm = Some(crate::db::SsmTunnel {
@@ -4851,7 +4812,12 @@ folder = "Hot"
             target: "i-0123456789abcdef0".into(),
             ..Default::default()
         };
-        for engine in [None, Some("postgres"), Some("mysql"), Some("plugin:odbc")] {
+        for engine in [
+            None,
+            Some("postgres"),
+            Some("clickhouse"),
+            Some("plugin:odbc"),
+        ] {
             for ssm in [None, Some(ssm.clone())] {
                 let mut profile = a_stored_profile();
                 profile.engine = engine.map(Into::into);
@@ -5153,13 +5119,6 @@ folder = "Hot"
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5255,13 +5214,6 @@ folder = "Hot"
             speaks: None,
             connection: None,
             path: Some("/Users/dev/dbdelve_dev.db".into()),
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: Some(14.0),
@@ -5306,79 +5258,6 @@ folder = "Hot"
                 active: true,
                 bars: Vec::new(),
             }],
-            folders: Vec::new(),
-            pins: Vec::new(),
-            folds: BTreeMap::new(),
-        };
-        let file = ProfileFile {
-            active: None,
-            fonts: None,
-            settings: None,
-            projects: Vec::new(),
-            profiles: vec![profile.clone()],
-        };
-
-        let text = toml::to_string_pretty(&file).expect("profiles must encode");
-        let decoded: ProfileFile = toml::from_str(&text).expect("profiles must decode");
-
-        assert_eq!(decoded.profiles, vec![profile]);
-    }
-
-    #[test]
-    fn a_snowflake_profile_survives_the_round_trip_through_toml() {
-        // The key is a path, so it is a profile field like any other and the
-        // round trip is the whole of what persists for this engine.
-        let profile = StoredProfile {
-            id: "warehouse".into(),
-            name: "Warehouse".into(),
-            host: String::new(),
-            port: None,
-            database: "ANALYTICS".into(),
-            user: "TIM".into(),
-            sslmode: None,
-            root_certificate: None,
-            client_certificate: None,
-            client_key: None,
-            engine: Some("snowflake".into()),
-            speaks: None,
-            connection: None,
-            path: None,
-            account: Some("myorg-myaccount".into()),
-            private_key: Some("/Users/dev/.ssh/snowflake.p8".into()),
-            warehouse: Some("COMPUTE_WH".into()),
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
-            schema: None,
-            service: None,
-            editor_font_size: None,
-            statement_timeout: Some(60),
-            password_command: None,
-            password_expires: None,
-            next_query_id: Some(1),
-            color: None,
-            mode: None,
-            confirmed: Vec::new(),
-            open_query: None,
-            ssm: None,
-            proxy: None,
-            open_rows: Vec::new(),
-            recent_files: Vec::new(),
-            recent_added: Vec::new(),
-            selected_rows: Vec::new(),
-            include_databases: Vec::new(),
-            include_schemas: Vec::new(),
-            include_tables: Vec::new(),
-            introspection_depth: None,
-            startup_script: None,
-            keep_alive_seconds: None,
-            idle_timeout_minutes: None,
-            time_zone: None,
-            driver_properties: Vec::new(),
-            ssh: None,
-            open_queries: Vec::new(),
-            open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
             folds: BTreeMap::new(),
@@ -5477,13 +5356,6 @@ open_objects = []
             speaks: None,
             connection: None,
             path: Some("/tmp/dev.sqlite".into()),
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5643,13 +5515,6 @@ open_objects = []
                     speaks: None,
                     connection: None,
                     path: None,
-                    account: None,
-                    private_key: None,
-                    warehouse: None,
-                    role: None,
-                    srv: None,
-                    options: None,
-                    login_database: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -5698,13 +5563,6 @@ open_objects = []
                     speaks: None,
                     connection: None,
                     path: Some("/tmp/dev.sqlite".into()),
-                    account: None,
-                    private_key: None,
-                    warehouse: None,
-                    role: None,
-                    srv: None,
-                    options: None,
-                    login_database: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -6604,13 +6462,6 @@ active = true
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: Some(15.0),
@@ -7264,13 +7115,6 @@ name = \"accounts\"
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -7408,13 +7252,6 @@ name = \"accounts\"
             speaks: None,
             connection: None,
             path: None,
-            account: None,
-            private_key: None,
-            warehouse: None,
-            role: None,
-            srv: None,
-            options: None,
-            login_database: None,
             schema: None,
             service: None,
             editor_font_size: None,

@@ -1,6 +1,5 @@
 use super::{
-    KEY, RELATIONS, check, column_types_of, fragment, home, mongo_types, outcome, refusal, set,
-    statement_with,
+    KEY, RELATIONS, check, column_types_of, fragment, home, outcome, refusal, set, statement_with,
 };
 use crate::{
     db::{Engine, Target, UpdateSpelling},
@@ -43,154 +42,6 @@ fn update_batches_per_engine() {
     for engine in Engine::ALL {
         let (schema, table) = home(engine);
         match engine {
-            Engine::MongoDb => {
-                let types = mongo_types();
-                let a = "65f0c0ffee0000000000abcd";
-                let b = "65f0c0ffee0000000000abce";
-                let one = |sets: &[(&str, NewValue)], keys: &[(&str, &str)]| {
-                    [pending(schema, table, sets, keys, &types)]
-                };
-                let name = [("Name", set("it's"))];
-                record(
-                    &mut out,
-                    engine,
-                    "one row",
-                    &one(&name, &[("_id", a)]),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "two rows",
-                    &[
-                        pending(schema, table, &name, &[("_id", a)], &types),
-                        pending(
-                            schema,
-                            table,
-                            &[("Name", NewValue::Null)],
-                            &[("_id", b)],
-                            &types,
-                        ),
-                    ],
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "several sets",
-                    &one(
-                        &[
-                            ("Name", set("it's")),
-                            ("flag", set("true")),
-                            ("id", set("42")),
-                            ("price", set("19.99")),
-                        ],
-                        &[("_id", a)],
-                    ),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "typed sets",
-                    &one(
-                        &[
-                            ("created", set("2024-01-02T03:04:05.123Z")),
-                            ("big", set("9007199254740993")),
-                            ("ref", set("507f1f77bcf86cd799439011")),
-                            ("score", set("1.5")),
-                        ],
-                        &[("_id", a)],
-                    ),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "nullable typed set",
-                    &one(&[("maybe", set("7"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "mixed typed set",
-                    &one(&[("mixed", set("42"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "integer key",
-                    &one(&name, &[("id", "7")]),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "composite key",
-                    &one(&name, &[("_id", a), ("flag", "true")]),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "quoted key field",
-                    &one(&name, &[("we\"ird", "1")]),
-                    true,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "default",
-                    &one(&[("Name", NewValue::Default)], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "invalid typed set",
-                    &one(&[("id", set("abc"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "invalid typed key",
-                    &one(&name, &[("_id", "xyz")]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "empty field name",
-                    &one(&[("", set("v"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "dotted field name",
-                    &one(&[("a.b", set("v"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "operator field name",
-                    &one(&[("$set", set("v"))], &[("_id", a)]),
-                    false,
-                );
-                record(
-                    &mut out,
-                    engine,
-                    "operator value",
-                    &one(&[("x", set("{\"$gt\": 1}"))], &[("_id", a)]),
-                    false,
-                );
-                record(&mut out, engine, "empty", &[], false);
-                record(&mut out, engine, "keyless", &one(&name, &[]), false);
-            }
             Engine::Redis => {
                 let types: Vec<(String, String)> =
                     [("key", STRING), ("ttl", INTEGER), ("value", STRING)]
@@ -371,7 +222,7 @@ fn update_batches_per_engine() {
 fn expect_by_engine(engine: Engine, skip: bool) -> bool {
     match engine {
         // Each has `SkipDuplicates::None`: no clause to skip a row that exists.
-        Engine::Snowflake | Engine::SqlServer | Engine::ClickHouse | Engine::Generic => !skip,
+        Engine::SqlServer | Engine::ClickHouse | Engine::Generic => !skip,
         Engine::Redis => false,
         _ => true,
     }
@@ -406,10 +257,6 @@ fn import_case(
 
 fn some(values: Vec<Value>) -> Vec<Option<Value>> {
     values.into_iter().map(Some).collect()
-}
-
-fn mongo_only_false(engine: Engine, skip: bool) -> bool {
-    engine != Engine::MongoDb && expect_by_engine(engine, skip)
 }
 
 #[test]
@@ -486,11 +333,9 @@ fn import_chunks_per_engine() {
             home,
             &[("id", "integer"), ("Name", "text")],
             &vec![vec![Some(Value::Number("1".into())), None]],
-            |engine, _| engine == Engine::MongoDb,
+            |_, _| false,
         );
-        run("empty columns", home, &[], &vec![vec![]], |engine, _| {
-            engine == Engine::MongoDb
-        });
+        run("empty columns", home, &[], &vec![vec![]], |_, _| false);
         run("empty rows", home, &base_columns, &vec![], |_, _| false);
         run(
             "big numbers",
@@ -499,27 +344,13 @@ fn import_chunks_per_engine() {
             &numbers,
             expect_by_engine,
         );
-        if engine == Engine::MongoDb {
-            run(
-                "35 digit number",
-                home,
-                &[("n", "numeric")],
-                &vec![some(vec![Value::Number("1".repeat(35))])],
-                |_, _| false,
-            );
-        }
         for name in ["we\"ird", "back`tick", "it's", "[x]", "a.b", ""] {
-            let rejected = matches!(name, "a.b" | "");
             run(
                 &format!("conflict column {name}"),
                 home,
                 &[(name, "text")],
                 &one_text("v"),
-                if rejected {
-                    mongo_only_false
-                } else {
-                    expect_by_engine
-                },
+                expect_by_engine,
             );
         }
         run(
@@ -527,7 +358,7 @@ fn import_chunks_per_engine() {
             home,
             &[("$set", "text")],
             &one_text("v"),
-            mongo_only_false,
+            expect_by_engine,
         );
         for (case, schema, relation) in RELATIONS {
             run(
@@ -571,11 +402,7 @@ fn transaction_brackets_per_engine() {
 fn appended_statements_per_engine() {
     let mut out = String::new();
     for engine in Engine::ALL {
-        let types = if engine == Engine::MongoDb {
-            mongo_types()
-        } else {
-            column_types_of(engine)
-        };
+        let types = column_types_of(engine);
         let generated = if engine == Engine::Redis {
             "UNLINK k".to_owned()
         } else {
@@ -588,10 +415,8 @@ fn appended_statements_per_engine() {
             "SELECT 1 -- note",
             "SELECT 1\n/* c */\n",
         ];
-        match engine {
-            Engine::MongoDb => buffers.push(r#"db.getCollection("a").find({})"#),
-            Engine::Redis => buffers.push("GET k"),
-            _ => {}
+        if engine == Engine::Redis {
+            buffers.push("GET k");
         }
         for buffer in buffers {
             let appended = sql::appended_statement(engine, buffer, &generated);
@@ -788,71 +613,4 @@ fn every_draft_output_is_gated_wherever_row_mode_is_offered() {
             }
         }
     }
-}
-
-/// The MongoDB draft's spellings: one statement per document, in the draft's
-/// order, each ending `;`, and the refusals a draft that cannot be written has.
-#[test]
-fn mongo_draft_batches() {
-    let mut out = String::new();
-    let engine = Engine::MongoDb;
-    let types = mongo_types();
-    let id = |n: u8| format!("ObjectId('65a4f1c0ffffffffffffff{n:02x}')");
-    let delete = |n: u8| sql::DraftDelete {
-        keys: vec![("_id".to_owned(), id(n))],
-        ..draft_delete("dbdelve_dev", "accounts", "", &types)
-    };
-    let update = |n: u8, name: &str| {
-        pending(
-            "dbdelve_dev",
-            "accounts",
-            &[("Name", set(name))],
-            &[("_id", &id(n))],
-            &types,
-        )
-    };
-    let insert = |name: Option<&str>| {
-        draft_insert(
-            "dbdelve_dev",
-            "accounts",
-            &[("id", Some("9")), ("Name", name)],
-            &types,
-        )
-    };
-    let mut record = |case: &str, deletes: &[_], updates: &[_], inserts: &[_], ok| {
-        outcome(
-            &mut out,
-            engine,
-            case,
-            crate::mql::draft_batch(deletes, updates, inserts),
-            ok,
-        );
-    };
-    record(
-        "mixed",
-        &[delete(1), delete(2)],
-        &[update(3, "it's"), update(4, "b")],
-        &[insert(Some("a")), insert(Some("b"))],
-        true,
-    );
-    record("marks only", &[delete(1), delete(2)], &[], &[], true);
-    record(
-        "adds only",
-        &[],
-        &[],
-        &[insert(Some("a")), insert(Some("b"))],
-        true,
-    );
-    record(
-        "an added document holding a null",
-        &[],
-        &[],
-        &[insert(None)],
-        true,
-    );
-    let mut unnamed = delete(1);
-    unnamed.null_keys = vec!["_id".to_owned()];
-    record("a mark with a null key", &[unnamed], &[], &[], false);
-    record("empty", &[], &[], &[], false);
-    check("batches_mongo_draft", &out);
 }

@@ -1,6 +1,6 @@
 use super::{
-    KEY, NAMES, RELATIONS, VALUES, check, column_types_of, fragment, long_text, mongo_types,
-    outcome, set, statement, statement_with,
+    KEY, NAMES, RELATIONS, VALUES, check, column_types_of, fragment, long_text, outcome, set,
+    statement, statement_with,
 };
 use crate::{
     db::{ColumnDefinition, Engine, Syntax},
@@ -127,7 +127,6 @@ fn update_rows_per_engine() {
 }
 
 type Columns<'a> = Vec<(&'a str, Option<&'a str>)>;
-type InsertCase<'a> = (String, &'a str, Columns<'a>, &'a [(String, String)], bool);
 type Keys<'a> = Vec<(&'a str, &'a str)>;
 type DeleteCase<'a> = (String, &'a str, &'a str, Keys<'a>, bool);
 
@@ -199,137 +198,6 @@ fn single_inserts_per_engine() {
             let text = sql::insert_row(engine, schema, table, &columns, &types);
             outcome(&mut out, engine, &case, text, ok);
         }
-    }
-
-    let engine = Engine::MongoDb;
-    let types = mongo_types();
-    let untyped: Vec<(String, String)> = vec![];
-    let mut cases: Vec<InsertCase> = vec![
-        (
-            "four columns".into(),
-            "accounts",
-            four_columns(),
-            &types,
-            true,
-        ),
-        (
-            "null alone".into(),
-            "accounts",
-            vec![("Name", None)],
-            &types,
-            true,
-        ),
-        (
-            "lone empty".into(),
-            "accounts",
-            vec![("Name", Some(""))],
-            &types,
-            false,
-        ),
-        (
-            "only empty values".into(),
-            "accounts",
-            vec![("Name", Some("")), ("flag", Some(""))],
-            &types,
-            false,
-        ),
-        ("no columns".into(), "accounts", vec![], &types, false),
-        (
-            "operator field name".into(),
-            "accounts",
-            vec![("$set", Some("v"))],
-            &untyped,
-            false,
-        ),
-        (
-            "operator value".into(),
-            "accounts",
-            vec![("x", Some("{\"$gt\": 1}"))],
-            &untyped,
-            false,
-        ),
-    ];
-    for name in NAMES.iter().filter(|name| !name.is_empty()) {
-        let value = match *name {
-            "id" => "42",
-            "_id" => "507f1f77bcf86cd799439011",
-            _ => "v",
-        };
-        cases.push((
-            format!("name {name}"),
-            "accounts",
-            vec![(name, Some(value))],
-            &types,
-            true,
-        ));
-    }
-    for (case, value) in VALUES {
-        cases.push((
-            format!("value {case}"),
-            "accounts",
-            vec![("id", Some("1")), ("Name", Some(value))],
-            &types,
-            true,
-        ));
-    }
-    for (case, _, relation) in RELATIONS {
-        cases.push((
-            format!("relation {case}"),
-            relation,
-            vec![("Name", Some("v"))],
-            &types,
-            true,
-        ));
-    }
-    let valid = [
-        ("id", "42"),
-        ("flag", "true"),
-        ("created", "2024-01-02T03:04:05.123Z"),
-        ("big", "9007199254740993"),
-        ("price", "19.99"),
-        ("ref", "507f1f77bcf86cd799439011"),
-        ("score", "1.5"),
-        ("mixed", "42"),
-        ("maybe", "7"),
-    ];
-    for (name, value) in valid {
-        cases.push((
-            format!("typed {name}"),
-            "accounts",
-            vec![(name, Some(value))],
-            &types,
-            true,
-        ));
-    }
-    cases.push((
-        "typed all".into(),
-        "accounts",
-        valid
-            .iter()
-            .map(|&(name, value)| (name, Some(value)))
-            .collect(),
-        &types,
-        true,
-    ));
-    for (name, value) in [
-        ("id", "abc"),
-        ("flag", "maybe"),
-        ("created", "yesterday"),
-        ("big", "1.5"),
-        ("price", "abc"),
-        ("ref", "xyz"),
-    ] {
-        cases.push((
-            format!("invalid {name}"),
-            "accounts",
-            vec![(name, Some(value))],
-            &types,
-            false,
-        ));
-    }
-    for (case, table, columns, types, ok) in cases {
-        let text = sql::insert_row(engine, "dbdelve_dev", table, &columns, types);
-        outcome(&mut out, engine, &format!("mongo {case}"), text, ok);
     }
 
     let engine = Engine::Redis;
@@ -638,31 +506,6 @@ fn deletes_per_engine() {
                 &mut out, engine, &case, schema, table, &keys, &types, expected,
             );
         }
-    }
-
-    let engine = Engine::MongoDb;
-    let types = mongo_types();
-    let objectid = "65f0c0ffee0000000000abcd";
-    let cases: [(&str, Keys, bool); 7] = [
-        ("objectid", vec![("_id", objectid)], true),
-        ("bad objectid", vec![("_id", "xyz")], false),
-        ("int", vec![("id", "7")], true),
-        ("bad int", vec![("id", "abc")], false),
-        ("composite", vec![("_id", objectid), ("flag", "true")], true),
-        ("quoted field", vec![("we\"ird", "1")], true),
-        ("empty keys", vec![], false),
-    ];
-    for (case, keys, expected) in cases {
-        record(
-            &mut out,
-            engine,
-            &format!("mongo {case}"),
-            "dbdelve_dev",
-            "accounts",
-            &keys,
-            &types,
-            expected,
-        );
     }
 
     let engine = Engine::Redis;

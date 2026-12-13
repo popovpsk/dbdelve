@@ -10,9 +10,6 @@ use super::Engine;
 /// What [`probe`] asks of an engine's catalog.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Probe {
-    /// Nothing on this engine rewrites a row behind a statement: DuckDB has no
-    /// triggers, and its foreign keys never cascade.
-    Never,
     /// A catalog read, run inside the apply's transaction, that returns a row
     /// when something can.
     Ask(String),
@@ -30,9 +27,6 @@ type Table<'a> = (Option<&'a str>, &'a str);
 /// `earlier` whose `ON DELETE` or `ON UPDATE` cascades, sets NULL or sets the
 /// default. A table whose name cannot be read is [`Probe::Unknown`].
 pub(super) fn probe(engine: Engine, later: &[String], earlier: &[Vec<String>]) -> Probe {
-    if engine == Engine::DuckDb {
-        return Probe::Never;
-    }
     let Some(later) = table(later) else {
         return Probe::Unknown;
     };
@@ -83,27 +77,6 @@ pub(super) fn probe(engine: Engine, later: &[String], earlier: &[Vec<String>]) -
                 named("n", "c"),
                 pair(later),
                 named("pn", "p"),
-            ))
-        }
-        Engine::MySql | Engine::MariaDb => {
-            let pair = |(schema, name): Table| {
-                let schema = schema.map_or("DATABASE()".into(), literal);
-                format!("({schema}, {})", literal(name))
-            };
-            let pairs = |tables: &[Table]| tables.iter().map(|t| pair(*t)).collect::<Vec<_>>();
-            Probe::Ask(format!(
-                "SELECT 1 FROM information_schema.TRIGGERS \
-                 WHERE (EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE) IN ({}) \
-                 UNION ALL \
-                 SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS \
-                 WHERE (CONSTRAINT_SCHEMA, TABLE_NAME) = {} \
-                 AND (UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME) IN ({}) \
-                 AND (DELETE_RULE IN ('CASCADE', 'SET NULL', 'SET DEFAULT') \
-                 OR UPDATE_RULE IN ('CASCADE', 'SET NULL', 'SET DEFAULT')) \
-                 LIMIT 1",
-                pairs(&all).join(", "),
-                pair(later),
-                pairs(&earlier).join(", "),
             ))
         }
         Engine::SqlServer => {
@@ -211,12 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_whose_catalog_is_not_read_is_taken_as_rewriting_and_duckdb_never() {
+    fn an_engine_whose_catalog_is_not_read_is_taken_as_rewriting() {
         let later = parts(&["main", "t"]);
         let earlier = [parts(&["main", "t"])];
-        assert_eq!(probe(Engine::Snowflake, &later, &earlier), Probe::Unknown);
         assert_eq!(probe(Engine::ClickHouse, &later, &earlier), Probe::Unknown);
-        assert_eq!(probe(Engine::DuckDb, &later, &earlier), Probe::Never);
         assert_eq!(
             probe(Engine::Sqlite, &parts(&["a", "b", "c"]), &earlier),
             Probe::Unknown
@@ -226,13 +197,7 @@ mod tests {
     #[test]
     fn a_name_is_read_as_a_literal_in_every_catalog_read() {
         let later = parts(&["main", "o'brien"]);
-        for engine in [
-            Engine::Sqlite,
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::SqlServer,
-        ] {
+        for engine in [Engine::Sqlite, Engine::Postgres, Engine::SqlServer] {
             let Probe::Ask(sql) = probe(engine, &later, std::slice::from_ref(&later)) else {
                 panic!("{engine:?} reads its catalog");
             };

@@ -8,10 +8,7 @@
 
 pub(super) mod ansi;
 pub(super) mod clickhouse;
-pub(super) mod duckdb;
-pub(super) mod mysql;
 pub(super) mod postgres;
-pub(super) mod snowflake;
 pub(super) mod sqlite;
 pub(super) mod sqlserver;
 

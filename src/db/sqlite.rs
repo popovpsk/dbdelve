@@ -29,10 +29,10 @@ use sqlparser::parser::Parser;
 
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, ColumnDefinition, DbError, EditTarget, Engine,
-    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, Row, RowBuilder,
+    Fetch, ForeignKey, Index, IndexKind, NamedDefinition, QueryResult, Reference, RowBuilder,
     RowMatch, SchemaGraph, Sending, Stopped, Structure, VerifiedStep, assemble_catalog,
-    assemble_references, assemble_schema_graph, assemble_structure, named, non_utf8_error,
-    optional_cell, percent_decoded, plain_error, required_cell,
+    assemble_references, assemble_schema_graph, assemble_structure, non_utf8_error, optional_cell,
+    percent_decoded, plain_error, required_cell,
 };
 
 /// The path out of a `sqlite:` or `file:` URL.
@@ -357,44 +357,11 @@ pub(super) struct Schema<F> {
 
 impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     fn argument(&self, schema: &str) -> String {
-        match self.pragma_functions_take_a_schema() {
-            true => format!(", {}", self.engine.quote_literal(schema)),
-            false => String::new(),
-        }
-    }
-
-    fn pragma_functions_take_a_schema(&self) -> bool {
-        match self.engine {
-            Engine::Sqlite => true,
-            Engine::Turso => false,
-            Engine::Postgres
-            | Engine::MySql
-            | Engine::MariaDb
-            | Engine::DuckDb
-            | Engine::SqlServer
-            | Engine::Snowflake
-            | Engine::ClickHouse
-            | Engine::MongoDb
-            | Engine::Redis
-            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
-        }
+        format!(", {}", self.engine.quote_literal(schema))
     }
 
     fn hidden(&self) -> &'static [&'static str] {
-        match self.engine {
-            Engine::Sqlite => &[],
-            Engine::Turso => &["__turso_internal_"],
-            Engine::Postgres
-            | Engine::MySql
-            | Engine::MariaDb
-            | Engine::DuckDb
-            | Engine::SqlServer
-            | Engine::Snowflake
-            | Engine::ClickHouse
-            | Engine::MongoDb
-            | Engine::Redis
-            | Engine::Generic => unreachable!("only SQLite and Turso read pragmas"),
-        }
+        &[]
     }
 
     /// The table's primary key columns, in key order.
@@ -529,10 +496,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let mut read: [QueryResult; 3] = Default::default();
         for schema in schemas {
-            let rows = match self.pragma_functions_take_a_schema() {
-                true => self.graph_rows(schema)?,
-                false => self.graph_rows_by_table(schema)?,
-            };
+            let rows = self.graph_rows(schema)?;
             for (all, more) in read.iter_mut().zip(rows) {
                 all.columns = more.columns;
                 all.rows.extend(more.rows);
@@ -675,209 +639,6 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                AND tables.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'{}",
             hidden_prefixes(self.hidden(), "tables.name")
         )
-    }
-
-    /// [`Self::graph_rows`] where the pragma functions take no schema
-    /// ([`Self::pragma_functions_take_a_schema`]): those resolve a name as an
-    /// unqualified one does, `temp` first, so a table that a `temp` table or
-    /// view shares a name with would be read as that one. The statement form
-    /// does take the schema but cannot be joined, so each table is read on
-    /// its own, into the rows the joined statements give.
-    fn graph_rows_by_table(&self, schema: &str) -> Result<[QueryResult; 3], DbError> {
-        let master = self.engine.quote_identifier(schema);
-        let pragma = |name: &str, argument: &str| {
-            (self.run)(&format!(
-                "PRAGMA {master}.{name}({})",
-                self.engine.quote_literal(argument)
-            ))
-        };
-        let names = (self.run)(&format!(
-            "SELECT tables.name AS table_name, tables.sql AS table_sql
-             FROM {master}.sqlite_master AS tables
-             WHERE {}
-             ORDER BY tables.name",
-            self.graph_tables()
-        ))?;
-        let mut tables = Vec::with_capacity(names.rows.len());
-        let mut definitions = Vec::with_capacity(names.rows.len());
-        for row in &names.rows {
-            let name = required_cell(&names, row, "table_name")?.to_string();
-            let columns = pragma("table_xinfo", &name)?;
-            tables.push((name, columns));
-            definitions.push(optional_cell(&names, row, "table_sql"));
-        }
-        let by_name: HashMap<String, &(String, QueryResult)> = (tables.iter())
-            .map(|table| (table.0.to_ascii_lowercase(), table))
-            .collect();
-        let cell = |result: &QueryResult, row: &Row, name: &str| {
-            optional_cell(result, row, name).map(str::to_string)
-        };
-        let number = |result: &QueryResult, row: &Row, name: &str| {
-            optional_cell(result, row, name).and_then(|value| value.parse::<i64>().ok())
-        };
-        let owned = |value: &str| Some(value.to_string());
-
-        let (mut columns, mut unique_keys, mut foreign_keys) = (Vec::new(), Vec::new(), Vec::new());
-        for ((table, info), definition) in tables.iter().zip(&definitions) {
-            let indexes = pragma("index_list", table)?;
-            let shown: Vec<&Row> = (info.rows.iter())
-                .filter(|row| number(info, row, "hidden") != Some(1))
-                .collect();
-            if shown.is_empty() {
-                columns.push(vec![owned(schema), owned(table), None, None, None]);
-            }
-            // As in `graph_rows`: the rowid alias cannot hold a null.
-            let alias = (info.rows.iter())
-                .filter(|row| number(info, row, "pk") > Some(0))
-                .count()
-                == 1
-                && !(indexes.rows.iter())
-                    .any(|row| optional_cell(&indexes, row, "origin") == Some("pk"));
-            for row in &shown {
-                let data_type = cell(info, row, "type").unwrap_or_default();
-                let nullable = match number(info, row, "notnull") != Some(0)
-                    || (alias
-                        && number(info, row, "pk") == Some(1)
-                        && data_type.eq_ignore_ascii_case("INTEGER"))
-                {
-                    true => "no",
-                    false => "yes",
-                };
-                columns.push(vec![
-                    owned(schema),
-                    owned(table),
-                    Some(required_cell(info, row, "name")?.to_string()),
-                    Some(data_type),
-                    owned(nullable),
-                ]);
-            }
-
-            let mut primary: Vec<&Row> = (info.rows.iter())
-                .filter(|row| number(info, row, "pk") > Some(0))
-                .collect();
-            primary.sort_by_key(|row| number(info, row, "pk"));
-            for row in primary {
-                unique_keys.push(vec![
-                    owned(schema),
-                    owned(table),
-                    owned("p"),
-                    Some(required_cell(info, row, "name")?.to_string()),
-                    owned("primary"),
-                ]);
-            }
-            for index in &indexes.rows {
-                if number(&indexes, index, "unique") != Some(1)
-                    || optional_cell(&indexes, index, "origin") == Some("pk")
-                    || number(&indexes, index, "partial") != Some(0)
-                {
-                    continue;
-                }
-                let name = required_cell(&indexes, index, "name")?;
-                let parts = pragma("index_xinfo", name)?;
-                // By `cid`, not name: Turso folds an automatic index's names
-                // to lower case and names an expression part after its text,
-                // so only the table's own row is the column. An expression
-                // (`cid` -1) leaves the whole index out, as `graph_rows` does.
-                let keys: Option<Vec<&Row>> = (parts.rows.iter())
-                    .filter(|row| number(&parts, row, "key") == Some(1))
-                    .map(|part| {
-                        let cid = number(&parts, part, "cid").filter(|cid| *cid >= 0)?;
-                        (info.rows.iter()).find(|row| number(info, row, "cid") == Some(cid))
-                    })
-                    .collect();
-                for row in keys.into_iter().flatten() {
-                    unique_keys.push(vec![
-                        owned(schema),
-                        owned(table),
-                        Some(format!("i{name}")),
-                        Some(required_cell(info, row, "name")?.to_string()),
-                        owned("unique"),
-                    ]);
-                }
-            }
-
-            // As in `graph_rows`: names matched to the tables' own spelling,
-            // a key naming no parent column takes the parent's primary key,
-            // and a key left without a parent column is left out whole. The
-            // keys come from the definition read with the table's name, not
-            // from `foreign_key_list`, which is read apart and gives an empty
-            // `to` for both a key naming no column and one naming `""`.
-            let spelled = |result: &QueryResult, name: &str| {
-                (result.rows.iter())
-                    .find(|row| {
-                        optional_cell(result, row, "name")
-                            .is_some_and(|own| own.eq_ignore_ascii_case(name))
-                    })
-                    .and_then(|row| cell(result, row, "name"))
-            };
-            let declared = definition.map(super::turso::foreign_keys);
-            for (id, key) in declared.iter().flatten().enumerate() {
-                let referenced = by_name.get(&key.parent_table.to_ascii_lowercase()).copied();
-                let mut paired = Vec::with_capacity(key.child_columns.len());
-                for (seq, from) in key.child_columns.iter().enumerate() {
-                    let referenced_column = match (referenced, key.parent_columns.is_empty()) {
-                        (None, _) => None,
-                        (Some((_, parent)), false) => (key.parent_columns.get(seq))
-                            .map(|to| spelled(parent, to).unwrap_or_else(|| to.clone())),
-                        (Some((_, parent)), true) => (parent.rows.iter())
-                            .find(|row| number(parent, row, "pk") == Some(seq as i64 + 1))
-                            .map(|row| required_cell(parent, row, "name").map(str::to_string))
-                            .transpose()?,
-                    };
-                    let (Some((parent, _)), Some(referenced_column)) =
-                        (referenced, referenced_column)
-                    else {
-                        break;
-                    };
-                    paired.push(vec![
-                        owned(schema),
-                        owned(table),
-                        Some(id.to_string()),
-                        spelled(info, from).or_else(|| owned(from)),
-                        owned(schema),
-                        owned(parent),
-                        Some(referenced_column),
-                    ]);
-                }
-                if paired.len() == key.child_columns.len() {
-                    foreign_keys.extend(paired);
-                }
-            }
-        }
-        Ok([
-            named(
-                &[
-                    "table_schema",
-                    "table_name",
-                    "column_name",
-                    "data_type",
-                    "nullable",
-                ],
-                columns,
-            )?,
-            named(
-                &[
-                    "table_schema",
-                    "table_name",
-                    "constraint_name",
-                    "column_name",
-                    "key_kind",
-                ],
-                unique_keys,
-            )?,
-            named(
-                &[
-                    "table_schema",
-                    "table_name",
-                    "constraint_name",
-                    "column_name",
-                    "referenced_schema",
-                    "referenced_table",
-                    "referenced_column",
-                ],
-                foreign_keys,
-            )?,
-        ])
     }
 
     pub(super) fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {

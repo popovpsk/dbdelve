@@ -102,93 +102,10 @@ alias Postgres(
         ),
     },
 )
-mysql MySql(
-    ServerConfig {
-        host: "mysql.internal",
-        port: Some(
-            3306,
-        ),
-        database: "shop",
-        user: "root",
-        password: "",
-        password_command: None,
-        sslmode: Require,
-        root_certificate: None,
-        client_certificate: None,
-        client_key: None,
-        statement_timeout: 0,
-        ssh: None,
-        ssm: None,
-        proxy: None,
-        schema: None,
-        time_zone: None,
-        properties: Properties {
-            application_name: None,
-            connect_timeout: None,
-        },
-    },
-)
-maria MariaDb(
-    ServerConfig {
-        host: "127.0.0.1",
-        port: Some(
-            3307,
-        ),
-        database: "dbdelve_dev",
-        user: "dbdelve",
-        password: "",
-        password_command: None,
-        sslmode: Prefer,
-        root_certificate: None,
-        client_certificate: None,
-        client_key: None,
-        statement_timeout: 0,
-        ssh: None,
-        ssm: None,
-        proxy: None,
-        schema: None,
-        time_zone: None,
-        properties: Properties {
-            application_name: None,
-            connect_timeout: None,
-        },
-    },
-)
 lite Sqlite {
     path: "/Users/ada/data/app.sqlite",
     statement_timeout: 10,
 }
-turso Turso {
-    path: "/Users/ada/data/edge.db",
-    statement_timeout: 0,
-}
-duck DuckDb {
-    path: "/Users/ada/data/lake.duckdb",
-    statement_timeout: 60,
-    database: "other",
-    schema: Some(
-        "analytics",
-    ),
-}
-snow Snowflake(
-    SnowflakeConfig {
-        account: "acme-prod",
-        host: None,
-        user: "ADA",
-        private_key: "/Users/ada/.ssh/snowflake.p8",
-        database: "PROD",
-        warehouse: Some(
-            "COMPUTE_WH",
-        ),
-        role: Some(
-            "ANALYST",
-        ),
-        statement_timeout: 120,
-        schema: Some(
-            "PUBLIC",
-        ),
-    },
-)
 mssql SqlServer(
     ServerConfig {
         host: "sql.internal",
@@ -217,37 +134,6 @@ mssql SqlServer(
             application_name: None,
             connect_timeout: None,
         },
-    },
-)
-mongo MongoDb(
-    MongoConfig {
-        server: ServerConfig {
-            host: "cluster0.example.net",
-            port: None,
-            database: "app",
-            user: "ada",
-            password: "",
-            password_command: None,
-            sslmode: Require,
-            root_certificate: None,
-            client_certificate: None,
-            client_key: None,
-            statement_timeout: 0,
-            ssh: None,
-            ssm: None,
-            proxy: None,
-            schema: None,
-            time_zone: None,
-            properties: Properties {
-                application_name: None,
-                connect_timeout: None,
-            },
-        },
-        srv: true,
-        options: "retryWrites=true&w=majority",
-        login_database: Some(
-            "admin",
-        ),
     },
 )
 redis Redis(
@@ -313,11 +199,11 @@ clk ClickHouse(
         },
     },
 )
-proxied MySql(
+proxied ClickHouse(
     ServerConfig {
         host: "db.internal",
         port: Some(
-            3306,
+            8123,
         ),
         database: "app",
         user: "app",

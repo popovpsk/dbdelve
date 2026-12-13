@@ -448,7 +448,7 @@ mod tests {
         result.cell_types = vec![vec!["null", MISSING], vec![MISSING, "string"]];
         assert_eq!(
             ExportFormat::AsciiTable
-                .render_clip(Engine::MongoDb, &result)
+                .render_clip(Engine::Postgres, &result)
                 .unwrap(),
             "+------+------+\n| n    | text |\n+------+------+\n| NULL |      |\n|      | x    |\n+------+------+"
         );

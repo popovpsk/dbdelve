@@ -880,7 +880,7 @@ fn rule_label(rule: &Rule) -> SharedString {
 fn target_column(targets: &[TargetColumn], target: Target) -> Option<&TargetColumn> {
     match target {
         Target::Column(i) => targets.get(i),
-        Target::NewField | Target::Skip => None,
+        Target::Skip => None,
     }
 }
 
@@ -918,7 +918,6 @@ fn import_mapping(
                     Unmapped::UsesDefault => "uses default",
                     Unmapped::Null => "NULL",
                     Unmapped::Generated => "generated",
-                    Unmapped::LeftOut => "left out",
                     Unmapped::Required => "NOT NULL, no default",
                 };
                 let required = what == Unmapped::Required;
@@ -991,14 +990,10 @@ fn mapping_row(
             .map(|(k, _)| Target::Column(k))
             .collect::<Vec<_>>(),
     ];
-    if editing.engine.takes_new_fields() {
-        choices.push(vec![Target::NewField]);
-    }
     choices.push(vec![Target::Skip]);
     choices.retain(|group| !group.is_empty());
     let target_dropdown = {
         let (labels, offered) = (targets.clone(), targets.clone());
-        let file_column = name.to_string();
         let profile = editing.profile.clone();
         Workspace::dropdown(
             ("import-target", i),
@@ -1008,7 +1003,6 @@ fn mapping_row(
                 Target::Column(k) => labels
                     .get(k)
                     .map_or_else(SharedString::default, |column| column.name.clone().into()),
-                Target::NewField => format!("New field \"{file_column}\"").into(),
                 Target::Skip => "Skip".into(),
             },
             |_| None,

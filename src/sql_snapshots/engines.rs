@@ -85,8 +85,6 @@ fn engine_answers_per_engine() {
         answer(&mut out, engine, "default_port", engine.default_port());
         answer(&mut out, engine, "fields", engine.fields());
         answer(&mut out, engine, "syntax", engine.syntax());
-        answer(&mut out, engine, "takes_options", engine.takes_options());
-        answer(&mut out, engine, "resolves_srv", engine.resolves_srv());
         answer(
             &mut out,
             engine,
@@ -111,12 +109,6 @@ fn engine_answers_per_engine() {
             "skips_duplicates",
             engine.skips_duplicates(),
         );
-        answer(
-            &mut out,
-            engine,
-            "takes_new_fields",
-            engine.takes_new_fields(),
-        );
         answer(&mut out, engine, "opened_column", engine.opened_column());
         answer(
             &mut out,
@@ -129,12 +121,6 @@ fn engine_answers_per_engine() {
         answer(
             &mut out,
             engine,
-            "exact_row_estimates",
-            Target::built_in(engine).exact_row_estimates(),
-        );
-        answer(
-            &mut out,
-            engine,
             "copies_ddl",
             Target::built_in(engine).copies_ddl(),
         );
@@ -143,12 +129,6 @@ fn engine_answers_per_engine() {
             engine,
             "switches_database",
             Target::built_in(engine).switches_database(),
-        );
-        answer(
-            &mut out,
-            engine,
-            "switches_database_in_session",
-            Target::built_in(engine).switches_database_in_session(),
         );
         answer(
             &mut out,

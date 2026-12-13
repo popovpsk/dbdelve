@@ -91,12 +91,6 @@ fn engine_spellings_per_engine() {
                 &format!("explain_prefix {mode:?}"),
                 engine.explain_prefix(mode),
             );
-            fragment(
-                &mut out,
-                engine,
-                &format!("explain_suffix {mode:?}"),
-                Some(engine.explain_suffix(mode)),
-            );
         }
     }
     check("spellings_engine", &out);

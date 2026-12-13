@@ -502,7 +502,6 @@ impl Workspace {
             held: false,
             holds: Arc::default(),
             in_transaction: false,
-            autocommit_off: false,
             transaction_aborted: false,
             transaction_statements: Vec::new(),
             transaction_sends: Arc::default(),
@@ -601,7 +600,6 @@ impl Workspace {
             held: false,
             holds: Arc::default(),
             in_transaction: false,
-            autocommit_off: false,
             transaction_aborted: false,
             transaction_statements: Vec::new(),
             transaction_sends: Arc::default(),
@@ -710,9 +708,6 @@ impl Workspace {
         form.last_url = url.clone();
         let text = url.trim();
         let parsed = match super::welcome::recognise(text) {
-            super::welcome::Recognised::File(Engine::DuckDb) => {
-                Ok(ConnectionConfig::duckdb(text.to_string(), 0))
-            }
             super::welcome::Recognised::File(_) => Ok(ConnectionConfig::Sqlite {
                 path: text.to_string(),
                 statement_timeout: 0,
@@ -739,18 +734,13 @@ impl Workspace {
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
         let filled = match &config {
-            ConnectionConfig::Sqlite { path, .. }
-            | ConnectionConfig::Turso { path, .. }
-            | ConnectionConfig::DuckDb { path, .. } => {
+            ConnectionConfig::Sqlite { path, .. } => {
                 vec![(&form.name, name.clone()), (&form.path, path.clone())]
             }
             ConnectionConfig::Postgres(crate::db::PostgresConfig { server, .. })
-            | ConnectionConfig::MySql(server)
-            | ConnectionConfig::MariaDb(server)
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
-            | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+            | ConnectionConfig::Redis(server) => {
                 let mut fields = vec![
                     (&form.name, name.clone()),
                     (&form.host, server.host.clone()),
@@ -781,20 +771,13 @@ impl Workspace {
                 fields
             }
             // `from_url` refuses the scheme, so no URL arrives as one.
-            ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
-        };
-        let mongo = match &config {
-            ConnectionConfig::MongoDb(mongo) => Some(mongo),
-            _ => None,
+            ConnectionConfig::External(_) => Vec::new(),
         };
         let service = config.engine().takes_service().then(|| {
             let service = config.service().unwrap_or_default();
             (&form.service, service.to_string())
         });
-        let filled = filled
-            .into_iter()
-            .chain(mongo.map(|mongo| (&form.options, mongo.options.clone())))
-            .chain(service);
+        let filled = filled.into_iter().chain(service);
         for (input, value) in filled {
             if input == &form.name && !name_is_automatic {
                 continue;
@@ -806,12 +789,10 @@ impl Workspace {
         let engine = config.engine();
         let sslmode = config.server().map(|server| server.sslmode);
         let has_server = config.server().is_some();
-        let srv = mongo.is_some_and(|mongo| mongo.srv);
         if let Some(form) = &mut self.form {
             // A URL for another kind of engine unmounts the field it was
             // pasted into, and `set_target` hands focus on.
             form.set_target(crate::db::Target::built_in(engine));
-            form.srv = srv;
             if has_server {
                 form.auto_host = None;
             }
@@ -1856,20 +1837,16 @@ impl Workspace {
         let opened = profile
             .connection()
             .and_then(|connection| connection.current_database().map(str::to_string));
-        let left = (
-            profile.config.database().unwrap_or_default().to_string(),
-            profile.config.schema().map(str::to_string),
-        );
+        let left = profile.config.database().unwrap_or_default().to_string();
         profile
             .config
             .set_database(match opened.as_deref() == Some(name.as_str()) {
                 true => String::new(),
                 false => name,
             });
-        let in_session = profile.config.target().switches_database_in_session();
         // The new connection's connect puts it back rather than reading it all
         // again ([`keeps_catalog_across_switch`]).
-        if !in_session && keeps_catalog_across_switch(profile, &left.0) {
+        if keeps_catalog_across_switch(profile, &left) {
             let kept = std::mem::replace(&mut profile.catalog, CatalogState::Loading);
             if let CatalogState::Loaded(catalog, routines) = kept {
                 profile.kept_catalog = Some(KeptCatalog {
@@ -1880,10 +1857,7 @@ impl Workspace {
             }
         }
         self.remember_profiles(cx);
-        match in_session {
-            true => self.use_database(index, left, cx),
-            false => self.reconnect(index, cx),
-        }
+        self.reconnect(index, cx);
         true
     }
 
@@ -1925,7 +1899,6 @@ impl Workspace {
         profile.idle_task = None;
         profile.state = ProfileState::Idle;
         profile.in_transaction = false;
-        profile.autocommit_off = false;
         profile.transaction_statements.clear();
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
@@ -2107,66 +2080,6 @@ impl Workspace {
         profile.left_database = false;
         self.leave_database(window, cx);
         self.remember_profiles(cx);
-    }
-
-    /// Move the open connection onto the database the profile at `index` now
-    /// names, where that is a `USE` and not a new connection
-    /// ([`Target::switches_database_in_session`]). The catalog is read again
-    /// under a new generation, as a connect would; a `USE` that fails puts
-    /// the profile back on `left`, the database and schema it was on.
-    fn use_database(
-        &mut self,
-        index: usize,
-        left: (String, Option<String>),
-        cx: &mut Context<Self>,
-    ) {
-        let Some(connection) = self.profiles.get(index).and_then(Profile::connection) else {
-            // Opening applies the pick.
-            self.reconnect(index, cx);
-            return;
-        };
-        self.next_generation += 1;
-        let generation = self.next_generation;
-        let Some(profile) = self.profiles.get_mut(index) else {
-            return;
-        };
-        profile.generation = generation;
-        // A read the old generation had under way lands nowhere now, and every
-        // read of the new one takes the saved filter and depth as it starts.
-        profile.reread_after_load = false;
-        profile.drop_sessions();
-        profile.catalog = CatalogState::Loading;
-        profile.session.structure_requests.clear();
-        // A transaction statement still out lands on the old generation and
-        // is dropped, so nothing would ever clear what it marked, and every
-        // other tab's transaction control would wait on it until a reconnect.
-        profile.transaction_in_flight = None;
-        let id = profile.id.clone();
-        connection.set_database(profile.config.database_name().as_deref());
-        let applying = connection.clone();
-        let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
-        self.refresh_explorer(&id, cx);
-        cx.notify();
-        cx.spawn(async move |workspace, cx| {
-            let result = set.await;
-            _ = workspace.update(cx, |workspace, cx| {
-                let Some(profile) = workspace.issued_to(&id, generation) else {
-                    return;
-                };
-                if let Err(error) = result {
-                    let (database, schema) = left;
-                    profile.config.set_database(database);
-                    profile.config.set_schema(schema);
-                    connection.set_database(profile.config.database_name().as_deref());
-                    connection.set_schema(profile.config.schema());
-                    profile.session.notice = Some(error.message);
-                    workspace.remember_profiles(cx);
-                }
-                workspace.load_catalog(&id, generation, cx);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// Offer the schemas the catalog already holds, to pick the active one.
@@ -2581,7 +2494,6 @@ impl Workspace {
             _attempt: attempt.guard(),
         };
         profile.in_transaction = false;
-        profile.autocommit_off = false;
         profile.transaction_statements.clear();
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
@@ -4358,23 +4270,7 @@ fn stored_config(
             path: stored.path.clone().unwrap_or_default(),
             statement_timeout: stored.statement_timeout.unwrap_or_default(),
         },
-        Engine::Turso => ConnectionConfig::Turso {
-            path: stored.path.clone().unwrap_or_default(),
-            statement_timeout: stored.statement_timeout.unwrap_or_default(),
-        },
-        Engine::DuckDb => ConnectionConfig::DuckDb {
-            path: stored.path.clone().unwrap_or_default(),
-            statement_timeout: stored.statement_timeout.unwrap_or_default(),
-            database: stored.database.clone(),
-            schema: stored.schema.clone(),
-        },
-        Engine::Postgres
-        | Engine::MySql
-        | Engine::MariaDb
-        | Engine::SqlServer
-        | Engine::ClickHouse
-        | Engine::MongoDb
-        | Engine::Redis => {
+        Engine::Postgres | Engine::SqlServer | Engine::ClickHouse | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
             let client = |path: &Option<String>| {
                 path.clone()
@@ -4401,17 +4297,9 @@ fn stored_config(
                 properties,
             };
             match engine {
-                Engine::MySql => ConnectionConfig::MySql(server),
-                Engine::MariaDb => ConnectionConfig::MariaDb(server),
                 Engine::SqlServer => ConnectionConfig::SqlServer(server),
                 Engine::ClickHouse => ConnectionConfig::ClickHouse(server),
                 Engine::Redis => ConnectionConfig::Redis(server),
-                Engine::MongoDb => ConnectionConfig::MongoDb(crate::db::MongoConfig {
-                    server,
-                    srv: stored.srv.unwrap_or_default(),
-                    options: stored.options.clone().unwrap_or_default(),
-                    login_database: stored.login_database.clone(),
-                }),
                 _ => ConnectionConfig::Postgres(crate::db::PostgresConfig {
                     server,
                     service: stored.service.clone(),
@@ -4421,18 +4309,6 @@ fn stored_config(
         // `restored_config` and `decode_profiles` hold such a profile back
         // before it reaches here.
         Engine::Generic => unreachable!("{}", crate::db::GENERIC_REFUSAL),
-        Engine::Snowflake => ConnectionConfig::Snowflake(SnowflakeConfig {
-            account: stored.account.clone().unwrap_or_default(),
-            // Blank on disk is the derived host, the same as absent.
-            host: Some(stored.host.clone()).filter(|host| !host.is_empty()),
-            user: stored.user.clone(),
-            private_key: stored.private_key.clone().unwrap_or_default(),
-            database: stored.database.clone(),
-            warehouse: stored.warehouse.clone(),
-            role: stored.role.clone(),
-            statement_timeout: stored.statement_timeout.unwrap_or_default(),
-            schema: stored.schema.clone(),
-        }),
     }
 }
 
@@ -4596,11 +4472,10 @@ pub(crate) fn pasted_url(before: &str, after: &str) -> bool {
         .take_while(|(a, b)| a == b)
         .count();
     let inserted = after_chars.len() - prefix - suffix;
-    let fills = match super::welcome::recognise(after) {
-        super::welcome::Recognised::Url(engine) => engine.fields() != Fields::Account,
-        super::welcome::Recognised::File(_) => true,
-        _ => false,
-    };
+    let fills = matches!(
+        super::welcome::recognise(after),
+        super::welcome::Recognised::Url(_) | super::welcome::Recognised::File(_)
+    );
     inserted > 1 && fills
 }
 
@@ -4704,7 +4579,7 @@ client_key = '/k.pem'
             client(&stored),
             (Some("/c.pem".into()), Some("/k.pem".into()))
         );
-        stored.engine = Some("mysql".into());
+        stored.engine = Some("sqlserver".into());
         assert_eq!(client(&stored), (None, None));
     }
 
@@ -4713,9 +4588,9 @@ client_key = '/k.pem'
         let text = r#"[[profiles]]
 id = 'proxied'
 name = 'Behind a proxy'
-engine = { proxy = { engine = 'mysql' } }
+engine = { proxy = { engine = 'clickhouse' } }
 host = 'db.internal'
-port = 3306
+port = 8123
 database = 'app'
 user = 'reader'
 [profiles.proxy]
@@ -4729,7 +4604,7 @@ user = 'relay'
             .profiles
             .remove(0);
         let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
-        assert_eq!(config.engine(), Engine::MySql);
+        assert_eq!(config.engine(), Engine::ClickHouse);
         assert_eq!(config.proxy(), stored.proxy.as_ref());
         assert_eq!(config.server().unwrap().host, "db.internal");
         let odbc = store::tests::odbc_plugin();
@@ -4749,42 +4624,8 @@ user = 'relay'
         });
         assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
         stored.ssm = None;
-        for engine in ["sqlite", "duckdb", "snowflake"] {
-            stored.engine = Some(engine.into());
-            assert!(
-                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
-                "{engine}"
-            );
-        }
-    }
-
-    #[test]
-    fn ssm_restore_refuses_mongodb_but_preserves_its_ssh_support() {
-        let mut stored = store::decode_profiles(
-            r#"[[profiles]]
-id = 'mongo'
-name = 'MongoDB'
-engine = 'mongodb'
-host = 'private.example.test'
-port = 27017
-database = 'app'
-user = 'reader'
-[profiles.ssm]
-target = 'i-0123456789abcdef0'
-"#,
-            &[],
-        )
-        .unwrap()
-        .profiles
-        .remove(0);
+        stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
-        stored.ssm = None;
-        let (direct, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
-        assert_eq!(direct.engine(), Engine::MongoDb);
-        stored.ssh = Some(crate::db::SshTunnel::default());
-        let (ssh, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
-        assert_eq!(ssh.engine(), Engine::MongoDb);
-        assert_eq!(ssh.ssh(), stored.ssh.as_ref());
     }
 
     #[test]
@@ -4925,7 +4766,7 @@ target = 'i-0123456789abcdef0'
             )
         };
         assert!(restored_configs(&profile("postgres")).contains("harness"));
-        assert!(!restored_configs(&profile("mysql")).contains("harness"));
+        assert!(!restored_configs(&profile("clickhouse")).contains("harness"));
     }
 
     /// A supported `pg` and, hand-edited to the same id, one on a plugin.
@@ -5035,35 +4876,6 @@ target = 'i-0123456789abcdef0'
     }
 
     #[test]
-    fn a_duckdb_profiles_picked_database_and_schema_survive_a_restart() {
-        let mut picked = ConnectionConfig::duckdb("/data/dev.duckdb".into(), 30);
-        picked.set_database("other".into());
-        picked.set_schema(Some("analytics".into()));
-        let file = |fields: &str| -> store::StoredProfile {
-            toml::from_str(&format!(
-                "id = 'dev'\nname = 'Dev'\nhost = ''\nuser = ''\nengine = 'duckdb'\n\
-                 path = '/data/dev.duckdb'\n{fields}"
-            ))
-            .expect("a profile")
-        };
-        // The two fields `Profile::stored` writes from the config.
-        let stored = file(&format!(
-            "statement_timeout = 30\ndatabase = '{}'\nschema = '{}'",
-            picked.database().unwrap(),
-            picked.schema().unwrap()
-        ));
-        assert_eq!(
-            stored_config(&stored, Engine::DuckDb, SslMode::default()),
-            picked
-        );
-        // Written before either could be picked: the file's own database.
-        assert_eq!(
-            stored_config(&file("database = ''"), Engine::DuckDb, SslMode::default()),
-            ConnectionConfig::duckdb("/data/dev.duckdb".into(), 0)
-        );
-    }
-
-    #[test]
     fn a_password_command_restores_only_where_the_login_runs_one() {
         let file = |fields: &str| -> store::StoredProfile {
             toml::from_str(&format!(
@@ -5093,8 +4905,6 @@ target = 'i-0123456789abcdef0'
             restored(command, Engine::Redis).map(|command| command.expires),
             Some(0)
         );
-        // MongoDB's driver redials with what it parsed at connect.
-        assert_eq!(restored(command, Engine::MongoDb), None);
         assert_eq!(restored("password_command = '  '", Engine::Postgres), None);
     }
 
@@ -5141,31 +4951,24 @@ target = 'i-0123456789abcdef0'
         let listed = |routines| {
             CatalogState::Loaded(
                 Catalog {
-                    schemas: vec![schema("app"), schema("other"), schema("mysql")],
+                    schemas: vec![schema("app"), schema("other"), schema("system")],
                     ..Catalog::default()
                 },
                 routines,
             )
         };
-        let mysql = Target::built_in(Engine::MySql);
+        let clickhouse = Target::built_in(Engine::ClickHouse);
         let loaded = listed(Routines::Loaded);
         assert!(catalog_survives_switch(
-            mysql,
+            clickhouse,
             &loaded,
             false,
             "app",
             Some("other")
         ));
-        assert!(catalog_survives_switch(
-            Target::built_in(Engine::MariaDb),
-            &listed(Routines::Skipped),
-            false,
-            "app",
-            Some("other"),
-        ));
         // The routines' answer would land on the old generation.
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse,
             &listed(Routines::Loading),
             false,
             "app",
@@ -5173,7 +4976,7 @@ target = 'i-0123456789abcdef0'
         ));
         // A database list keeps the session's own whatever it says.
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse,
             &loaded,
             true,
             "app",
@@ -5181,30 +4984,32 @@ target = 'i-0123456789abcdef0'
         ));
         // The server's own is listed only while the session is on it.
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse,
             &loaded,
             false,
             "app",
-            Some("mysql")
+            Some("system")
         ));
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse,
             &loaded,
             false,
-            "mysql",
+            "system",
             Some("app")
         ));
         // One the catalog does not list, or none named.
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse,
             &loaded,
             false,
             "app",
             Some("new")
         ));
-        assert!(!catalog_survives_switch(mysql, &loaded, false, "app", None));
         assert!(!catalog_survives_switch(
-            mysql,
+            clickhouse, &loaded, false, "app", None
+        ));
+        assert!(!catalog_survives_switch(
+            clickhouse,
             &CatalogState::Loading,
             false,
             "app",

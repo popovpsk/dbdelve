@@ -271,68 +271,12 @@ impl Workspace {
                 .child(browse_button("browse-path", &form.path, t, cx))
                 .into_any_element(),
             ),
-            // No encryption row: the transport is HTTPS and always verified,
-            // so there is no choice to show. No password either; the key
-            // file is the credential.
-            Fields::Account => {
-                for (id, label, input, monospace) in [
-                    ("account", "Account", &form.account, false),
-                    ("user", "User", &form.user, false),
-                    ("private-key", "Private key file", &form.private_key, true),
-                    ("database", "Database", &form.database, false),
-                    ("warehouse", "Warehouse", &form.warehouse, false),
-                    ("role", "Role", &form.role, false),
-                    // Last, because it is nearly always blank: the account
-                    // names its own host.
-                    ("host", "Host", &form.host, false),
-                ] {
-                    let control = if monospace {
-                        mono_field(input)
-                    } else {
-                        bare(input)
-                    };
-                    connection.push(
-                        field_row(id, label, input, control, t)
-                            .when(id == "private-key", |row| {
-                                row.child(browse_button("browse-private-key", input, t, cx))
-                            })
-                            .into_any_element(),
-                    );
-                }
-            }
             Fields::Server => {
-                // An SRV name takes no port: its records name each server's
-                // own.
-                let srv = form.srv && form.engine.resolves_srv();
                 connection.push(
                     field_row("host", "Host", &form.host, bare(&form.host), t)
-                        .when(!srv, |row| row.child(port_field(&form.port, t)))
+                        .child(port_field(&form.port, t))
                         .into_any_element(),
                 );
-                if form.engine.resolves_srv() {
-                    connection.push(
-                        ui::option_row(
-                            "SRV host",
-                            Some("The host is a DNS name whose records list the servers (mongodb+srv).".into()),
-                            ui::switch("srv-host", form.srv, t).on_click(cx.listener(
-                                |workspace, _, window, cx| {
-                                    if let Some(form) = &mut workspace.form {
-                                        form.srv = !form.srv;
-                                        // The port going takes the focus with it.
-                                        if form.srv && form.port.focus_handle(cx).is_focused(window) {
-                                            form.needs_focus = Some(form.host.clone());
-                                        }
-                                        form.error = None;
-                                        form.test = None;
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                }
                 let from_command = form.typed_password_command(cx).is_some();
                 let password_input = if from_command {
                     bare(&form.password).disabled(true)
@@ -384,18 +328,6 @@ impl Workspace {
                     connection.push(
                         field_row("service", "Service", &form.service, bare(&form.service), t)
                             .into_any_element(),
-                    );
-                }
-                if form.engine.takes_options() {
-                    connection.push(
-                        field_row(
-                            "options",
-                            "Options",
-                            &form.options,
-                            mono_field(&form.options),
-                            t,
-                        )
-                        .into_any_element(),
                     );
                 }
             }
@@ -5164,7 +5096,6 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
     let fields = form.target().fields();
     match fields {
         Fields::File => vec![&form.path],
-        Fields::Account => vec![&form.private_key],
         Fields::Server | Fields::ConnectionString => {
             let mut shown = Vec::new();
             if fields == Fields::Server && form.shows_root_certificate(cx) {

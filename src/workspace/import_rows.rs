@@ -63,11 +63,10 @@ impl Workspace {
                 _ => None,
             })
         });
-        let documents = self.engine().takes_new_fields();
         let request = self.import_requests;
-        let reading = cx.background_executor().spawn(async move {
-            text.and_then(|text| pasted(&text, metadata.as_deref(), documents))
-        });
+        let reading = cx
+            .background_executor()
+            .spawn(async move { text.and_then(|text| pasted(&text, metadata.as_deref())) });
         cx.spawn_in(window, async move |workspace, cx| {
             let read = reading.await;
             _ = workspace.update_in(cx, |workspace, window, cx| {

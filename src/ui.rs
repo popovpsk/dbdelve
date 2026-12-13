@@ -94,8 +94,6 @@ pub(crate) fn code_highlights(
     theme: &HighlightTheme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let (prefix, suffix) = match (syntax, code) {
-        // A bare `{` opens a block, so a document is read as the object it is.
-        (Syntax::Mongo, _) => ("(", ")"),
         (Syntax::Sql, Code::Expression) => ("SELECT ", ""),
         _ => ("", ""),
     };
@@ -171,10 +169,9 @@ pub(crate) fn kind_color(path: &str) -> Option<ConnectionColor> {
         icon::TABLE | icon::PARTITIONED_TABLE | icon::VIEW | icon::MATERIALIZED_VIEW => {
             Some(ConnectionColor::Blue)
         }
-        icon::SCRATCH_QUERY
-        | icon::SAVED_QUERY
-        | icon::SAVED_QUERY_MONGO
-        | icon::SAVED_QUERY_REDIS => Some(ConnectionColor::Red),
+        icon::SCRATCH_QUERY | icon::SAVED_QUERY | icon::SAVED_QUERY_REDIS => {
+            Some(ConnectionColor::Red)
+        }
         icon::FUNCTION | icon::STRUCTURE => Some(ConnectionColor::Yellow),
         icon::PROCEDURE => Some(ConnectionColor::Orange),
         _ => None,
@@ -1425,8 +1422,6 @@ mod tests {
                 Syntax::Sql,
                 Code::Statement,
             ),
-            ("é ' ( ;; \u{1F600}", Syntax::Mongo, Code::Statement),
-            (r#"{"a":1} unique"#, Syntax::Mongo, Code::Statement),
         ] {
             for (range, _) in code_highlights(text, grammar, code, &syntax) {
                 assert!(range.end <= text.len(), "{text:?} {range:?}");
@@ -1457,16 +1452,6 @@ mod tests {
                 "AND"
             ),
             color("keyword")
-        );
-        // A partial filter is a document, not the block a bare `{` would open.
-        assert_eq!(
-            styled(
-                r#"{"active":true}"#,
-                Syntax::Mongo,
-                Code::Expression,
-                "true"
-            ),
-            color("boolean")
         );
     }
 

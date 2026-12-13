@@ -3433,11 +3433,6 @@ mod tests {
             [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
         );
         assert_eq!(
-            on(table, Engine::MySql),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants],
-            "a target that lists roles shows grants, whether or not it edits them"
-        );
-        assert_eq!(
             on(table, Engine::Sqlite),
             [copy(), NodeAction::ShowDdl],
             "a target that lists no roles shows no grants"
@@ -3460,7 +3455,7 @@ mod tests {
             [NodeAction::NewQueryHere, copy(), NodeAction::Refresh],
             "a database that holds schemas has no relations to filter"
         );
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::ClickHouse, Engine::Sqlite] {
             assert_eq!(
                 on(NodeKind::Schema, engine),
                 [
@@ -3473,14 +3468,14 @@ mod tests {
             );
         }
         assert_eq!(
-            on(NodeKind::Database, Engine::MongoDb),
+            on(NodeKind::Database, Engine::Redis),
             [
                 NodeAction::NewQueryHere,
                 copy(),
                 NodeAction::Refresh,
                 NodeAction::FilterTables
             ],
-            "where the database is the schema, its row holds the relations"
+            "where the database holds objects directly, its row holds the relations"
         );
         assert_eq!(
             on(NodeKind::Connection, Engine::Postgres),
@@ -3657,7 +3652,7 @@ mod tests {
     fn a_sequence_offers_copy_name_and_show_ddl() {
         use crate::db::Engine;
         assert_eq!(
-            node_actions(NodeKind::Sequence, "s", Target::built_in(Engine::DuckDb)),
+            node_actions(NodeKind::Sequence, "s", Target::built_in(Engine::SqlServer)),
             [NodeAction::CopyName("s".into()), NodeAction::ShowDdl]
         );
         assert_eq!(

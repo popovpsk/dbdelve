@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn the_port_is_the_one_the_login_dials() {
         let mut server = server("u", "", 0);
-        assert_eq!(login_port(&server, Engine::MySql), Some(3306));
+        assert_eq!(login_port(&server, Engine::Postgres), Some(5432));
         server.sslmode = crate::tls::SslMode::Require;
         assert_eq!(login_port(&server, Engine::ClickHouse), Some(8443));
         server.port = Some(1);

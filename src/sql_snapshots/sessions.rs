@@ -6,7 +6,7 @@ use crate::{
     sql::{self, Buffer},
 };
 
-const BUFFERS: [(&str, &str); 12] = [
+const BUFFERS: [(&str, &str); 11] = [
     ("two statements", "SELECT 1; SELECT 2"),
     ("go and a counted go", "SELECT 1;\nGO\nSELECT 2\nGO 2\n"),
     (
@@ -32,7 +32,6 @@ const BUFFERS: [(&str, &str); 12] = [
         "trailing comment and quoted semicolon",
         "SELECT 1 -- trailing\n;\n\nSELECT 'a;b'",
     ),
-    ("mongosh", "db.a.find({})\ndb.b.find({})"),
     ("redis-cli", "GET a\nSET b 1"),
 ];
 
@@ -115,7 +114,7 @@ fn statement_units_per_engine() {
     check("sessions_units", &out);
 }
 
-const STATEMENTS: [&str; 28] = [
+const STATEMENTS: [&str; 27] = [
     "SELECT * FROM t",
     "SELECT a, b FROM s.t",
     "SELECT nextval('s')",
@@ -138,7 +137,6 @@ const STATEMENTS: [&str; 28] = [
     "ANALYZE SELECT 1",
     "ANALYZE FORMAT=JSON SELECT 1",
     "ANALYZE TABLE t",
-    "db.a.find({})",
     "GET k",
     "MULTI",
     "EXEC",
@@ -154,14 +152,13 @@ fn typed_statements_per_engine() {
             let verdict = sql::classify(engine, sql);
             let record = format!(
                 "classify={:?} {:?} rerunnable={} stoppable={} plain_read={} leaves={:?} \
-                 answers_with_rows={} table_read={:?} typed_explain={:?} explainable={:?}",
+                 table_read={:?} typed_explain={:?} explainable={:?}",
                 verdict.mode,
                 verdict.destructive,
                 sql::rerunnable(engine, sql),
                 sql::stoppable(engine, sql),
                 sql::plain_read(engine, sql),
                 sql::leaves(engine, sql),
-                sql::answers_with_rows(engine, sql),
                 sql::table_read(engine, sql),
                 sql::typed_explain(engine, sql),
                 sql::explainable(engine, sql),

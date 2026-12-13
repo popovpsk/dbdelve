@@ -21,8 +21,8 @@ pub enum ExportFormat {
     Tsv,
     Csv,
     Json,
-    /// The engine's own insert form: `INSERT`s, `insertOne` or `insertMany`,
-    /// or the command that adds a row to a Redis key.
+    /// The engine's own insert form: `INSERT`s, or the command that adds a row
+    /// to a Redis key.
     Inserts,
     Markdown,
     UnicodeTable,
@@ -72,11 +72,9 @@ impl ExportFormat {
         }
     }
 
-    /// [`Self::extension`], spelled for `engine`: the inserts of MongoDB are
-    /// shell statements and Redis's are commands.
+    /// [`Self::extension`], spelled for `engine`: Redis's inserts are commands.
     pub fn extension_on(self, engine: Engine) -> &'static str {
         match (self, engine.syntax()) {
-            (Self::Inserts, Syntax::Mongo) => "js",
             (Self::Inserts, Syntax::Redis) => "redis",
             _ => self.extension(),
         }
@@ -94,7 +92,7 @@ impl ExportFormat {
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
             "json" => Some(Self::Json),
-            "sql" | "js" | "redis" => Some(Self::Inserts),
+            "sql" | "redis" => Some(Self::Inserts),
             "md" => Some(Self::Markdown),
             _ => None,
         }

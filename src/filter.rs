@@ -80,7 +80,7 @@ impl Operator {
     /// because the bar is read beside the statement it writes.
     pub(crate) fn symbol(self, engine: Engine) -> &'static str {
         if engine.syntax() != Syntax::Sql {
-            return self.mongo_symbol();
+            return self.english_symbol();
         }
         match self {
             Self::Equals => "=",
@@ -104,9 +104,9 @@ impl Operator {
         }
     }
 
-    /// MongoDB's filter documents and Redis's patterns have no `LIKE`: the
-    /// same operators read as the English they compile from.
-    fn mongo_symbol(self) -> &'static str {
+    /// Redis's patterns have no `LIKE`: the same operators read as the English
+    /// they compile from.
+    fn english_symbol(self) -> &'static str {
         match self {
             Self::Equals => "=",
             Self::NotEquals => "!=",
@@ -140,7 +140,7 @@ impl Operator {
                 Self::GreaterOrEqual => ">= greater or equal",
                 Self::Less => "< less than",
                 Self::LessOrEqual => "<= less or equal",
-                other => other.mongo_symbol(),
+                other => other.english_symbol(),
             };
         }
         match self {
@@ -196,7 +196,7 @@ impl Operator {
     pub(crate) fn offered(self, engine: Engine, column: Option<&str>) -> bool {
         match engine.syntax() {
             Syntax::Redis => crate::redis_cmd::browse::offers(column, self),
-            Syntax::Sql | Syntax::Mongo => self.on(engine),
+            Syntax::Sql => self.on(engine),
         }
     }
 
@@ -376,7 +376,7 @@ pub(crate) fn shape_value(
 /// The grammar a bar's value is highlighted with, `"text"` being none.
 pub(crate) fn value_language(engine: Engine, raw: bool) -> &'static str {
     match (raw, engine.syntax()) {
-        (true, Syntax::Sql | Syntax::Mongo) => engine.syntax().highlighter(),
+        (true, Syntax::Sql) => engine.syntax().highlighter(),
         // A `MATCH` glob, which a shell grammar would only colour wrongly.
         (true, Syntax::Redis) | (false, _) => "text",
     }
@@ -416,7 +416,7 @@ pub(crate) fn filter_bars(filters: &[FilterRow]) -> Vec<FilterBar> {
 pub(crate) fn filters_on(engine: Engine, column: &str) -> bool {
     match engine.syntax() {
         Syntax::Redis => crate::redis_cmd::browse::filters_on(column),
-        Syntax::Sql | Syntax::Mongo => true,
+        Syntax::Sql => true,
     }
 }
 
@@ -459,7 +459,6 @@ pub(crate) fn derived_filter(
         folded = Some(match folded {
             None => predicate,
             Some(left) => match engine.syntax() {
-                Syntax::Mongo => crate::mql::browse::joined(bar.conjunction, &left, &predicate),
                 Syntax::Redis => {
                     crate::redis_cmd::browse::joined(bar.conjunction, &left, &predicate)
                 }
@@ -484,7 +483,6 @@ pub(crate) fn bar_predicate(
         // rather than inspected here: a filter dbdelve does not understand is
         // exactly what the gate is for (spec §2.3).
         return (!value.is_empty()).then(|| match engine.syntax() {
-            Syntax::Mongo => crate::mql::browse::raw_filter(value),
             Syntax::Redis => crate::redis_cmd::browse::raw_filter(value),
             Syntax::Sql => value.to_string(),
         });
@@ -533,7 +531,6 @@ pub(crate) fn filter_predicate(
     value: &str,
 ) -> Option<String> {
     match engine.syntax() {
-        Syntax::Mongo => crate::mql::browse::filter_predicate(column, data_type, operator, value),
         Syntax::Redis => crate::redis_cmd::browse::filter_predicate(column, operator, value),
         Syntax::Sql => sql_predicate(engine.spec(), column, data_type, operator, value),
     }
@@ -601,31 +598,8 @@ pub(crate) fn sql_predicate(
                 literal(high)
             ))
         }
-        // Postgres spells it as an operator; MySQL's own `REGEXP` infix is not
-        // in the grammar the gate parses with, so the function form it has had
-        // since 8.0.4 goes out instead. SQLite has no regex at all, which
-        // `Operator::on` is what refuses (spec §7).
         Operator::Regex => match spec.sql.regex {
             RegexMatch::Tilde => comparison("~"),
-            RegexMatch::RegexpLike => Some(format!("REGEXP_LIKE({name}, {})", literal(value))),
-            // MariaDB has no `REGEXP_LIKE`, and its infix `REGEXP` is not in
-            // the grammar; `REGEXP_INSTR` is a plain function that matches
-            // anywhere in the value.
-            RegexMatch::RegexpInstr => {
-                Some(format!("REGEXP_INSTR({name}, {}) > 0", literal(value)))
-            }
-            // Matches anywhere in the value, as `~` does; `regexp_full_match`
-            // would anchor it to the whole of it.
-            RegexMatch::RegexpMatches => Some(format!(
-                "regexp_matches(CAST({name} AS VARCHAR), {})",
-                literal(value)
-            )),
-            // Not `REGEXP_LIKE`: Snowflake's anchors the pattern to the whole
-            // value, where the other two match anywhere in it. Counting matches
-            // asks the question the dropdown's entry has always meant.
-            RegexMatch::RegexpCount => {
-                Some(format!("REGEXP_COUNT({name}, {}) > 0", literal(value)))
-            }
             RegexMatch::Match => Some(format!("match(toString({name}), {})", literal(value))),
             RegexMatch::None => None,
         },
@@ -657,14 +631,7 @@ pub(crate) fn substring(
     value: &str,
 ) -> String {
     let literal = spec.quote_literal(value);
-    if matches!(
-        spec.sql.substring,
-        SubstringMatch::Instr | SubstringMatch::InstrCast
-    ) {
-        let name = match spec.sql.substring {
-            SubstringMatch::InstrCast => format!("CAST({name} AS VARCHAR)"),
-            _ => name.to_string(),
-        };
+    if spec.sql.substring == SubstringMatch::Instr {
         return match operator {
             Operator::NotContains => format!("instr({name}, {literal}) = 0"),
             Operator::StartsWith => format!("instr({name}, {literal}) = 1"),
@@ -676,20 +643,6 @@ pub(crate) fn substring(
             ),
             _ => format!("instr({name}, {literal}) > 0"),
         };
-    }
-    // No default escape here either, but there are exact functions for the
-    // job, so there is no arithmetic to do. Case-sensitive, like SQLite's arm.
-    if spec.sql.substring == SubstringMatch::Contains {
-        let function = match operator {
-            Operator::StartsWith => "STARTSWITH",
-            Operator::EndsWith => "ENDSWITH",
-            _ => "CONTAINS",
-        };
-        let negation = match operator {
-            Operator::NotContains => "NOT ",
-            _ => "",
-        };
-        return format!("{negation}{function}({name}, {literal})");
     }
     // T-SQL's `LIKE` has no default escape either, but a bracket makes any
     // character literal, so `[%]` is a percent sign -- and `[` itself has to be
@@ -890,13 +843,6 @@ pub(crate) fn sort_expression(
     column: usize,
 ) -> Option<String> {
     let name = &columns.get(column)?.name;
-    match engine.syntax() {
-        // A document's fields are unique, and a position names nothing there.
-        Syntax::Mongo => return crate::mql::browse::sort_field(name),
-        // Never written into a command: a key of the sort in memory, which is
-        // the only one Redis has (`Engine::sorts_on_server`).
-        Syntax::Redis | Syntax::Sql => {}
-    }
     let unique = columns.iter().filter(|other| &other.name == name).count() == 1;
 
     Some(match unique && !name.is_empty() {
@@ -958,19 +904,6 @@ mod tests {
         assert_eq!(one_line("id > 5"), None);
     }
 
-    #[test]
-    fn mongo_operators_read_as_english_not_like() {
-        for operator in Operator::ALL {
-            let label = operator.label(Engine::MongoDb);
-            assert!(
-                !label.contains("LIKE") && !label.contains("NULL"),
-                "{label}"
-            );
-        }
-        assert_eq!(Operator::Contains.symbol(Engine::MongoDb), "contains");
-        assert_eq!(Operator::Contains.symbol(Engine::Postgres), "LIKE %..%");
-    }
-
     fn columns(names: &[&str]) -> Vec<db::Column> {
         names
             .iter()
@@ -1008,7 +941,7 @@ mod tests {
             Some(r#""state" = 'ok'"#)
         );
         assert_eq!(
-            predicate(Engine::MySql, Operator::Equals, "ok").as_deref(),
+            predicate(Engine::ClickHouse, Operator::Equals, "ok").as_deref(),
             Some("`state` = 'ok'")
         );
         assert_eq!(
@@ -1022,10 +955,10 @@ mod tests {
                 .as_deref(),
             Some(r#""od""d" = 'it''s'"#)
         );
-        // And a backslash is the third, on the one engine that reads it as an
+        // And a backslash is the third, on an engine that reads it as an
         // escape.
         assert_eq!(
-            filter_predicate(Engine::MySql, "path", None, Operator::Equals, r"a\b").as_deref(),
+            filter_predicate(Engine::ClickHouse, "path", None, Operator::Equals, r"a\b").as_deref(),
             Some(r"`path` = 'a\\b'")
         );
     }
@@ -1084,13 +1017,6 @@ mod tests {
         assert_eq!(
             predicate(Engine::Postgres, Operator::Contains, r"a\b").as_deref(),
             Some(r#""state" LIKE '%a\\b%'"#)
-        );
-        // MySQL reads a backslash inside a literal as an escape of its own, so
-        // every one of them is doubled on the way into the string and the
-        // pattern still sees the single one the escaping put there.
-        assert_eq!(
-            predicate(Engine::MySql, Operator::Contains, "50%").as_deref(),
-            Some(r"`state` LIKE '%50\\%%'")
         );
     }
 
@@ -1177,44 +1103,11 @@ mod tests {
         // SQLite ships no `REGEXP`, so the operator is a syntax error there
         // rather than a query that returns nothing.
         assert!(Operator::Regex.on(Engine::Postgres));
-        assert!(Operator::Regex.on(Engine::MySql));
+        assert!(Operator::Regex.on(Engine::ClickHouse));
         assert!(!Operator::Regex.on(Engine::Sqlite));
-        assert!(Operator::Regex.on(Engine::MariaDb));
-        assert_eq!(
-            predicate(Engine::MariaDb, Operator::Regex, "^a").as_deref(),
-            Some("REGEXP_INSTR(`state`, '^a') > 0")
-        );
-        // The infix `REGEXP` MySQL documents is not in the grammar the gate
-        // parses with, so the function form goes out instead.
-        assert_eq!(
-            predicate(Engine::MySql, Operator::Regex, "^a").as_deref(),
-            Some("REGEXP_LIKE(`state`, '^a')")
-        );
         // A bar restored onto a SQLite profile from a session that was on
         // another engine narrows nothing rather than breaking the statement.
         assert_eq!(predicate(Engine::Sqlite, Operator::Regex, "^a"), None);
-    }
-
-    #[test]
-    fn snowflake_asks_with_exact_functions_rather_than_a_pattern() {
-        // No default `LIKE` escape, as on SQLite, but functions that ask the
-        // question directly -- so a `%` in the value is a percent sign.
-        assert_eq!(
-            predicate(Engine::Snowflake, Operator::Contains, "50%").as_deref(),
-            Some(r#"CONTAINS("state", '50%')"#)
-        );
-        assert_eq!(
-            predicate(Engine::Snowflake, Operator::NotContains, "ok").as_deref(),
-            Some(r#"NOT CONTAINS("state", 'ok')"#)
-        );
-        assert_eq!(
-            predicate(Engine::Snowflake, Operator::StartsWith, "ok").as_deref(),
-            Some(r#"STARTSWITH("state", 'ok')"#)
-        );
-        assert_eq!(
-            predicate(Engine::Snowflake, Operator::EndsWith, "ok").as_deref(),
-            Some(r#"ENDSWITH("state", 'ok')"#)
-        );
     }
 
     #[test]
@@ -1301,17 +1194,6 @@ mod tests {
                 &columns
             ),
             Some(r#""hash" = '0x00FF'"#.to_string())
-        );
-    }
-
-    #[test]
-    fn a_snowflake_regex_matches_anywhere_like_the_others() {
-        // `REGEXP_LIKE` there anchors to the whole value, which would make the
-        // same dropdown entry mean something narrower on one engine.
-        assert!(Operator::Regex.on(Engine::Snowflake));
-        assert_eq!(
-            predicate(Engine::Snowflake, Operator::Regex, r"^a\d").as_deref(),
-            Some(r#"REGEXP_COUNT("state", '^a\\d') > 0"#)
         );
     }
 
@@ -1436,7 +1318,7 @@ mod tests {
             Some(r#""id" = '42'"#)
         );
         assert_eq!(
-            followed(Engine::MySql, &key, Some("42")).as_deref(),
+            followed(Engine::ClickHouse, &key, Some("42")).as_deref(),
             Some("`id` = '42'")
         );
         assert_eq!(
@@ -1457,10 +1339,8 @@ mod tests {
             followed(Engine::Postgres, &key, Some("it's")).as_deref(),
             Some(r#""od""d" = 'it''s'"#)
         );
-        // And a backslash is the third, on the one engine that reads it as an
-        // escape: `Engine::MySql::quote_literal` writes it back as two.
         assert_eq!(
-            followed(Engine::MySql, &account_key(), Some(r"a\b")).as_deref(),
+            followed(Engine::ClickHouse, &account_key(), Some(r"a\b")).as_deref(),
             Some(r"`id` = 'a\\b'")
         );
     }
@@ -1495,7 +1375,7 @@ mod tests {
         // §6.2: the filter dbdelve writes for itself goes out through the same
         // check as one the user typed, and this is that check run on it.
         let key = account_key();
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::ClickHouse, Engine::Sqlite] {
             let filter = followed(engine, &key, Some("it's 42")).expect("a value");
             let sql = explorer::preview_sql(
                 engine,
@@ -1717,7 +1597,7 @@ mod tests {
         // The backslash doubles on the one engine that reads it as an escape,
         // and the double quote is an ordinary character inside backticks.
         assert_eq!(
-            filter_of(Engine::MySql, &bars),
+            filter_of(Engine::ClickHouse, &bars),
             r#"(`state` = 'it''s') AND (`od"d` = 'a\\b')"#
         );
         assert_eq!(
@@ -2052,7 +1932,7 @@ mod tests {
         // server raises nothing, and the grid comes back in the same order it
         // went out. This is the assertion that catches that.
         assert_eq!(
-            sort_expression(Engine::MySql, &unique, 1),
+            sort_expression(Engine::ClickHouse, &unique, 1),
             Some("`name`".into())
         );
         assert_eq!(
@@ -2215,7 +2095,7 @@ mod tests {
         // Keeps the generator and the gate from drifting apart, per engine:
         // the identifier quote differs, and a MySQL preview the gate cannot
         // read would refuse every filtered browse on MySQL.
-        for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for engine in [Engine::Postgres, Engine::ClickHouse, Engine::Sqlite] {
             let predicate = format!(
                 "{} = {}",
                 engine.quote_identifier("state"),
@@ -2241,47 +2121,46 @@ mod tests {
     fn a_name_only_backticks_can_spell_still_browses_sorts_and_edits() {
         // A dash is no bare name, and the grammar once read a backticked name
         // only where a bare one would do: the tab spun forever (issue #248).
-        for engine in [Engine::MySql, Engine::MariaDb, Engine::ClickHouse] {
-            let preview = relation_sql(
-                engine,
-                "client-test",
-                "alerts",
-                "",
-                &[],
-                Some(PREVIEW_ROW_LIMIT),
-                0,
-            );
-            assert!(
-                sql::is_generated_select(engine, &preview),
-                "{preview} was refused on {engine:?}"
-            );
-            let sorted = relation_sql(
-                engine,
-                "client-test",
-                "alerts",
-                "",
-                &[SortKey::new("`id`", true)],
-                Some(PREVIEW_ROW_LIMIT),
-                0,
-            );
-            assert_eq!(
-                sorted,
-                "SELECT * FROM `client-test`.`alerts` ORDER BY `id` ASC LIMIT 1000"
-            );
-            let update = sql::update_row(
-                engine,
-                "client-test",
-                "alerts",
-                &[("level", crate::result_grid::NewValue::Value("high".into()))],
-                &[("id", "7")],
-                &[("id".to_owned(), "UInt32".to_owned())],
-            )
-            .unwrap();
-            assert!(
-                sql::is_generated_write_on(engine, &update),
-                "{update} was refused on {engine:?}"
-            );
-        }
+        let engine = Engine::ClickHouse;
+        let preview = relation_sql(
+            engine,
+            "client-test",
+            "alerts",
+            "",
+            &[],
+            Some(PREVIEW_ROW_LIMIT),
+            0,
+        );
+        assert!(
+            sql::is_generated_select(engine, &preview),
+            "{preview} was refused on {engine:?}"
+        );
+        let sorted = relation_sql(
+            engine,
+            "client-test",
+            "alerts",
+            "",
+            &[SortKey::new("`id`", true)],
+            Some(PREVIEW_ROW_LIMIT),
+            0,
+        );
+        assert_eq!(
+            sorted,
+            "SELECT * FROM `client-test`.`alerts` ORDER BY `id` ASC LIMIT 1000"
+        );
+        let update = sql::update_row(
+            engine,
+            "client-test",
+            "alerts",
+            &[("level", crate::result_grid::NewValue::Value("high".into()))],
+            &[("id", "7")],
+            &[("id".to_owned(), "UInt32".to_owned())],
+        )
+        .unwrap();
+        assert!(
+            sql::is_generated_write_on(engine, &update),
+            "{update} was refused on {engine:?}"
+        );
     }
 
     #[test]

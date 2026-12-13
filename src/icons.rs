@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 93] = [
+const ICONS: [(&str, &IconData); 85] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -102,9 +102,7 @@ const ICONS: [(&str, &IconData); 93] = [
     ("icons/pin-filled.svg", &PIN_FILLED_DATA),
     ("icons/package.svg", icondata_lu::LuPackage),
     ("icons/code.svg", icondata_lu::LuCode),
-    ("icons/braces.svg", icondata_lu::LuBraces),
     ("icons/terminal.svg", icondata_lu::LuTerminal),
-    ("icons/file-json.svg", icondata_lu::LuFileJson),
     ("icons/file-terminal.svg", icondata_lu::LuFileTerminal),
     (
         "icons/sliders-horizontal.svg",
@@ -120,15 +118,9 @@ const ICONS: [(&str, &IconData); 93] = [
     ("icons/scan.svg", icondata_lu::LuScan),
     ("icons/download.svg", icondata_lu::LuDownload),
     ("icons/engine-postgres.svg", icondata_si::SiPostgresql),
-    ("icons/engine-mysql.svg", icondata_si::SiMysql),
-    ("icons/engine-mariadb.svg", icondata_si::SiMariadb),
     ("icons/engine-sqlite.svg", icondata_si::SiSqlite),
-    ("icons/engine-turso.svg", icondata_si::SiTurso),
-    ("icons/engine-duckdb.svg", icondata_si::SiDuckdb),
-    ("icons/engine-snowflake.svg", icondata_si::SiSnowflake),
     ("icons/engine-clickhouse.svg", icondata_si::SiClickhouse),
     ("icons/engine-sqlserver.svg", icondata_lu::LuServer),
-    ("icons/engine-mongodb.svg", icondata_si::SiMongodb),
     ("icons/engine-redis.svg", icondata_si::SiRedis),
     ("icons/engine-generic.svg", icondata_lu::LuDatabase),
     ("icons/plugin.svg", icondata_lu::LuPlug),
@@ -139,7 +131,6 @@ const ICONS: [(&str, &IconData); 93] = [
 pub fn queries_group_icon(syntax: Syntax) -> &'static str {
     match syntax {
         Syntax::Sql => icon::QUERIES_SQL,
-        Syntax::Mongo => icon::QUERIES_MONGO,
         Syntax::Redis => icon::QUERIES_REDIS,
     }
 }
@@ -148,7 +139,6 @@ pub fn queries_group_icon(syntax: Syntax) -> &'static str {
 pub fn saved_query_icon(syntax: Syntax) -> &'static str {
     match syntax {
         Syntax::Sql => icon::SAVED_QUERY,
-        Syntax::Mongo => icon::SAVED_QUERY_MONGO,
         Syntax::Redis => icon::SAVED_QUERY_REDIS,
     }
 }
@@ -190,11 +180,9 @@ pub mod icon {
     /// No connection colour.
     pub const NO_COLOR: &str = "icons/ban.svg";
     pub const SAVED_QUERY: &str = "icons/file-code.svg";
-    pub const SAVED_QUERY_MONGO: &str = "icons/file-json.svg";
     pub const SAVED_QUERY_REDIS: &str = "icons/file-terminal.svg";
     /// The Files group, in the glyph of the language its queries are in.
     pub const QUERIES_SQL: &str = "icons/code.svg";
-    pub const QUERIES_MONGO: &str = "icons/braces.svg";
     pub const QUERIES_REDIS: &str = "icons/terminal.svg";
     pub const DELETE: &str = "icons/trash.svg";
     pub const SEARCH: &str = "icons/search.svg";
@@ -363,12 +351,10 @@ mod tests {
     #[test]
     fn query_icons_follow_the_query_language() {
         assert_eq!(queries_group_icon(Syntax::Sql), icon::QUERIES_SQL);
-        assert_eq!(queries_group_icon(Syntax::Mongo), icon::QUERIES_MONGO);
         assert_eq!(queries_group_icon(Syntax::Redis), icon::QUERIES_REDIS);
         assert_eq!(saved_query_icon(Syntax::Sql), icon::SAVED_QUERY);
-        assert_eq!(saved_query_icon(Syntax::Mongo), icon::SAVED_QUERY_MONGO);
         assert_eq!(saved_query_icon(Syntax::Redis), icon::SAVED_QUERY_REDIS);
-        for syntax in [Syntax::Sql, Syntax::Mongo, Syntax::Redis] {
+        for syntax in [Syntax::Sql, Syntax::Redis] {
             assert_draws(queries_group_icon(syntax));
             assert_draws(saved_query_icon(syntax));
         }

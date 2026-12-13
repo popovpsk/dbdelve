@@ -838,13 +838,7 @@ pub(crate) fn role_columns(view: &RoleView, editing: bool) -> Vec<String> {
 /// What one way of holding a privilege shows as: the strongest source's.
 fn source_mark(sources: &[Source]) -> Mark {
     match sources.first() {
-        Some(
-            Source::Superuser
-            | Source::Owner(_)
-            | Source::Direct
-            | Source::Global
-            | Source::Pattern(_),
-        ) => Mark::Granted,
+        Some(Source::Superuser | Source::Owner(_) | Source::Direct) => Mark::Granted,
         Some(Source::Via(_) | Source::Predefined(_) | Source::Implicit) => Mark::Through,
         Some(Source::Public) => Mark::Public,
         None => Mark::None,

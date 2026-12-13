@@ -6,7 +6,6 @@ use std::sync::Arc;
 use super::{Cell, Format, Json, Options, Problem, Rule, Table, Value};
 use super::{DateFormat, Decimal};
 use crate::db::{Engine, Structure};
-use crate::mql;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TargetColumn {
@@ -25,8 +24,7 @@ impl TargetColumn {
             .map(|column| Self {
                 name: column.name.clone(),
                 data_type: column.data_type.clone(),
-                // A sampled field that was always present is not a NOT NULL constraint.
-                nullable: column.nullable || engine.takes_new_fields(),
+                nullable: column.nullable,
                 has_default: column.default.is_some(),
                 generated: engine.generates(column),
             })
@@ -38,7 +36,6 @@ impl TargetColumn {
 pub(crate) enum Target {
     Skip,
     Column(usize),
-    NewField,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,10 +55,9 @@ pub(crate) fn auto_map(
     columns: &[String],
     targets: &[TargetColumn],
     header: bool,
-    engine: Engine,
+    _engine: Engine,
 ) -> Vec<Mapping> {
     let mut claimed = vec![false; targets.len()];
-    let mut new_fields: Vec<&str> = Vec::new();
     let mut by_position = targets
         .iter()
         .enumerate()
@@ -82,10 +78,6 @@ pub(crate) fn auto_map(
                     }
                     // A repeat of a name already mapped must not become a second field of that name.
                     Some(_) => Target::Skip,
-                    None if engine.takes_new_fields() && !new_fields.contains(&name.as_str()) => {
-                        new_fields.push(name);
-                        Target::NewField
-                    }
                     None => Target::Skip,
                 }
             } else {
@@ -114,23 +106,20 @@ pub(crate) enum Unmapped {
     UsesDefault,
     Null,
     Generated,
-    LeftOut,
     Required,
 }
 
 pub(crate) fn unmapped(
     targets: &[TargetColumn],
     mappings: &[Mapping],
-    engine: Engine,
+    _engine: Engine,
 ) -> Vec<(usize, Unmapped)> {
     targets
         .iter()
         .enumerate()
         .filter(|(i, _)| !mappings.iter().any(|m| m.target == Target::Column(*i)))
         .map(|(i, target)| {
-            let what = if engine.takes_new_fields() {
-                Unmapped::LeftOut
-            } else if target.generated {
+            let what = if target.generated {
                 Unmapped::Generated
             } else if target.has_default {
                 Unmapped::UsesDefault
@@ -212,7 +201,6 @@ pub(crate) fn check(
         let (name, data_type, null) = match mapping.target {
             Target::Skip => continue,
             Target::Column(i) => (&targets[i].name, &targets[i].data_type, targets[i].nullable),
-            Target::NewField => (&table.columns[source], &String::new(), true),
         };
         columns.push((name.clone(), data_type.clone()));
         sources.push(source);
@@ -241,9 +229,6 @@ pub(crate) fn check(
         }
     }
     for (k, (name, _)) in columns.iter().enumerate() {
-        if engine.takes_new_fields() && !mql::writable_field(name) {
-            problems.push(file_wide(Some(sources[k]), mql::unwritable_field(name)));
-        }
         if columns[..k].iter().any(|(earlier, _)| earlier == name) {
             problems.push(file_wide(
                 Some(sources[k]),
@@ -265,7 +250,7 @@ pub(crate) fn check(
         for (k, &source) in sources.iter().enumerate() {
             let name = &columns[k].0;
             let cell = file_row.cells.get(source).unwrap_or(&Cell::Missing);
-            let column = (!engine.takes_new_fields()).then_some(columns[k].1.as_str());
+            let column = Some(columns[k].1.as_str());
             let value = match super::value(cell, rules[k], options, column, engine) {
                 Err(message) => {
                     problems.push(problem(source, message));
@@ -275,20 +260,6 @@ pub(crate) fn check(
                     problems.push(problem(source, format!("empty, but `{name}` is NOT NULL")));
                     None
                 }
-                Ok(Some(value)) if engine.takes_new_fields() => match mql::imported(&value) {
-                    Err(message) => {
-                        problems.push(problem(source, message));
-                        None
-                    }
-                    Ok(document) if !mql::operator_free(&document) => {
-                        problems.push(problem(
-                            source,
-                            format!("`{name}` holds a field starting with `$`, which is an operator, not a field DBDelve writes"),
-                        ));
-                        None
-                    }
-                    Ok(_) => Some(value),
-                },
                 Ok(None) => {
                     let required = matches!(mappings[source].target, Target::Column(i)
                         if !targets[i].nullable && !targets[i].has_default);
@@ -441,7 +412,6 @@ mod tests {
                 Target::Skip
             ]
         );
-        assert_eq!(got(Engine::MongoDb)[3], Target::NewField);
     }
 
     #[test]
@@ -465,10 +435,6 @@ mod tests {
         assert_eq!(
             targets_of(&auto_map(&file, &targets, true, Engine::Postgres)),
             [Target::Column(0), Target::Skip, Target::Skip]
-        );
-        assert_eq!(
-            targets_of(&auto_map(&file, &targets, true, Engine::MongoDb)),
-            [Target::Column(0), Target::NewField, Target::Skip]
         );
     }
 
@@ -504,14 +470,6 @@ mod tests {
                 (2, Unmapped::Null),
                 (3, Unmapped::Required)
             ]
-        );
-        assert_eq!(
-            unmapped(
-                &[col("f", "string", true, false, false)],
-                &[],
-                Engine::MongoDb
-            ),
-            [(0, Unmapped::LeftOut)]
         );
     }
 
@@ -637,48 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn mongo_field_names_the_gate_would_refuse_are_problems() {
-        let bytes = b"a.b,$x,ok\n1,2,3\n";
-        let prepared = prepare(bytes, &opts("a.csv", bytes), &[], None, Engine::MongoDb).unwrap();
-        let refused = |field: &str, column| Problem {
-            row: None,
-            line: None,
-            column: Some(column),
-            message: format!(
-                "`{field}` is a field name DBDelve does not write: a `.` or a leading `$` would make it name another field or an operator."
-            ),
-        };
-        assert_eq!(
-            prepared.checked.problems,
-            [refused("a.b", 0), refused("$x", 1)]
-        );
-
-        let bytes = br#"[{"n": 1234567890123456789012345678901234567}]"#;
-        let prepared = prepare(bytes, &opts("a.json", bytes), &[], None, Engine::MongoDb).unwrap();
-        assert_eq!(
-            prepared.checked.problems,
-            [Problem {
-                row: Some(0),
-                line: Some(1),
-                column: Some(0),
-                message: "`1234567890123456789012345678901234567` has more significant digits than a Decimal128 holds (34)".into()
-            }]
-        );
-
-        let bytes = br#"[{"ok": {"$gt": 1}}]"#;
-        let prepared = prepare(bytes, &opts("a.json", bytes), &[], None, Engine::MongoDb).unwrap();
-        assert_eq!(
-            prepared.checked.problems,
-            [Problem {
-                row: Some(0),
-                line: Some(1),
-                column: Some(0),
-                message: "`ok` holds a field starting with `$`, which is an operator, not a field DBDelve writes".into()
-            }]
-        );
-    }
-
-    #[test]
     fn a_row_with_no_present_values_is_a_problem() {
         let bytes = br#"[{"a": 1}, {"b": 2}]"#;
         let options = opts("a.json", bytes);
@@ -696,27 +612,6 @@ mod tests {
                 message: "This row has no values to import.".into()
             }]
         );
-    }
-
-    #[test]
-    fn a_sampled_mongo_field_is_never_not_null() {
-        use crate::db::ColumnDefinition;
-        let structure = Structure {
-            columns: ["_id", "email"]
-                .map(|name| ColumnDefinition {
-                    name: name.into(),
-                    data_type: "string".into(),
-                    nullable: false,
-                    default: None,
-                })
-                .to_vec(),
-            ..Default::default()
-        };
-        let targets = TargetColumn::from_structure(&structure, Engine::MongoDb);
-        let bytes = br#"[{"email": null}, {"email": "a"}]"#;
-        let options = opts("a.json", bytes);
-        let prepared = prepare(bytes, &options, &targets, None, Engine::MongoDb).unwrap();
-        assert_eq!(prepared.checked.problems, []);
     }
 
     #[test]

@@ -65,12 +65,11 @@ impl InsertTarget {
     }
 
     /// Whether a result of `engine` has somewhere to be inserted into: any SQL
-    /// result, which falls back to `table_name`; a MongoDB result of one
-    /// collection; a Redis result of a key of a type that takes rows.
+    /// result, which falls back to `table_name`; or a Redis result of a key of
+    /// a type that takes rows.
     pub fn takes_inserts(&self, engine: Engine) -> bool {
         match engine.syntax() {
             Syntax::Sql => true,
-            Syntax::Mongo => self.relation.is_some(),
             Syntax::Redis => self
                 .relation
                 .as_ref()
@@ -188,9 +187,8 @@ impl Inserts {
 }
 
 /// One value of an `INSERT … VALUES` row, as a copy as INSERTs
-/// writes it: what the engine says of a value its driver rendered
-/// ([`Engine::fetched_literal`]), a number bare, a fetched binary value in the
-/// engine's own literal (`0xAB`, `x'AB'`) bare, and everything else through
+/// writes it: a number bare, a fetched binary value in the engine's own
+/// literal (`0xAB`, `x'AB'`) bare, and everything else through
 /// [`Engine::quote_value`].
 ///
 /// Binary is handled here rather than in `quote_value` because the two have
@@ -198,16 +196,10 @@ impl Inserts {
 /// into a filter bar or an edit, free text that must stay a quoted string
 /// unless it is `SqlServer`'s own hex shape (its one unquoted path in).
 /// `insert_literal`'s value, by contrast, is never anything but what dbdelve
-/// itself rendered (`mssql::render`, `mysql::render`, `sqlite::render`), so a
-/// shape check alone is enough.
+/// itself rendered (`mssql::render`, `sqlite::render`), so a shape check alone
+/// is enough.
 fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column, one_line: bool) -> String {
     let data_type = column.data_type.as_deref();
-    let fetched = cell
-        .zip(data_type)
-        .and_then(|(value, data_type)| engine.fetched_literal(value, data_type));
-    if let Some(literal) = fetched {
-        return literal;
-    }
     match cell {
         None => "NULL".to_string(),
         Some(value)
@@ -331,8 +323,8 @@ fn rendered(writer: io::Result<Writer<Vec<u8>>>, rows: &[Row], cell_types: &[Vec
     String::from_utf8(written).expect("every piece written is a str")
 }
 
-/// [`rendered`] for text a writer can refuse to write: a MongoDB document with
-/// a field MongoDB would read as an operator, or a Redis row no command holds.
+/// [`rendered`] for text a writer can refuse to write: a Redis row no command
+/// holds.
 fn rendered_with(
     writer: io::Result<Writer<Vec<u8>>>,
     rows: &[Row],
@@ -395,10 +387,6 @@ enum Shape {
     /// between the pieces.
     Json(Vec<String>, &'static JsonLayout),
     Inserts(Inserts),
-    MongoInserts {
-        collection: String,
-        names: Vec<String>,
-    },
     RedisInserts {
         schema: String,
         key: String,
@@ -644,13 +632,6 @@ impl<W: Write> Writer<W> {
             ExportFormat::Csv => Shape::Delimited(',', header),
             ExportFormat::Json => Shape::json(columns, &PRETTY_JSON),
             ExportFormat::Inserts => match (engine.syntax(), &target.relation) {
-                (Syntax::Mongo, relation) => Shape::MongoInserts {
-                    collection: relation
-                        .as_ref()
-                        .map(|(_, table)| table.clone())
-                        .unwrap_or_default(),
-                    names: names(),
-                },
                 (Syntax::Redis, relation) => {
                     let (schema, key) = relation.clone().unwrap_or_default();
                     Shape::RedisInserts {
@@ -788,38 +769,6 @@ impl<W: Write> Writer<W> {
                     self.written += 1;
                 }
             }
-            // One call writes its rows as one `insertMany`, or one `insertOne`
-            // for a lone row: a file fed in chunks holds a call to each.
-            Shape::MongoInserts { collection, names } => {
-                let batch: Vec<_> = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(row_ix, row)| {
-                        let mut fields = Vec::with_capacity(names.len());
-                        let mut types = Vec::with_capacity(names.len());
-                        for (col_ix, name) in names.iter().enumerate() {
-                            if missing(row_ix, col_ix) {
-                                continue;
-                            }
-                            fields.push((name.as_str(), row.get(col_ix)));
-                            types.push(
-                                cell_types
-                                    .get(row_ix)
-                                    .and_then(|types| types.get(col_ix))
-                                    .copied(),
-                            );
-                        }
-                        (fields, types)
-                    })
-                    .collect();
-                if !batch.is_empty() {
-                    let text = crate::mql::insert_result_rows(collection, &batch)
-                        .map_err(io::Error::other)?;
-                    out.write_all(text.as_bytes())?;
-                    out.write_all(b"\n")?;
-                    self.written += batch.len();
-                }
-            }
             Shape::RedisInserts { schema, key, names } => {
                 for (row_ix, row) in rows.iter().enumerate() {
                     let tags: Vec<(&str, &str)> = cell_types
@@ -871,16 +820,6 @@ impl<W: Write> Writer<W> {
                                     |value| engine.quote_value(value, None),
                                 ),
                             },
-                            Syntax::Mongo => cell.map_or_else(
-                                || "null".to_string(),
-                                |value| {
-                                    let tag = cell_types
-                                        .get(row_ix)
-                                        .and_then(|types| types.get(col_ix))
-                                        .copied();
-                                    crate::mql::shell_literal(value, tag)
-                                },
-                            ),
                             // Redis's own quoting, so the list pastes into a
                             // command, and bytes the driver spelled stay so.
                             Syntax::Redis => cell.map_or_else(
@@ -1169,25 +1108,10 @@ mod tests {
 
     #[test]
     fn insert_sql_writes_a_fetched_binary_value_as_its_engines_own_literal() {
-        // MySQL renders a fetched blob as `0xABCD` and SQLite as `x'ABCD'`
-        // (see `mysql::render`, `sqlite::render`); quoting either back as a
-        // string is what makes the statement store ASCII text instead of
-        // bytes. SQL Server's `0x…` already round-trips through `quote_value`.
-        let result = QueryResult {
-            columns: vec![Column {
-                name: "data".into(),
-                data_type: Some("blob".into()),
-            }],
-            rows: rows(vec![vec![Some("0xABCD".into())]]),
-            ..QueryResult::default()
-        };
+        // SQLite renders a fetched blob as `x'ABCD'` (see `sqlite::render`);
+        // quoting it back as a string would make the statement store ASCII text
+        // instead of bytes. SQL Server's `0x…` already round-trips through `quote_value`.
         let edit = edit_target(&["data"]);
-
-        assert_eq!(
-            render_rows_as(FixedCopy::InsertSql, Engine::MySql, Some(&edit), &result),
-            "INSERT INTO `public`.`notes` (`data`) VALUES (0xABCD);\n"
-        );
-
         let result = QueryResult {
             columns: vec![Column {
                 name: "data".into(),
@@ -1212,23 +1136,17 @@ mod tests {
             insert_literal(engine, Some(value), &column, false)
         };
 
-        assert_eq!(literal(Engine::MySql, "0xA5", "bit"), "0xA5");
-        assert_eq!(literal(Engine::MariaDb, "0x0001", "geometry"), "0x0001");
-        assert_eq!(literal(Engine::MySql, "0x", "varbinary"), "x''");
         assert_eq!(literal(Engine::SqlServer, "0x", "varbinary"), "0x");
-        assert_eq!(literal(Engine::MySql, "0xA5", "varchar"), "'0xA5'");
-        assert_eq!(literal(Engine::DuckDb, "00ff", "blob"), "unhex('00ff')");
-        assert_eq!(literal(Engine::DuckDb, "00ff", "varchar"), "'00ff'");
     }
 
     #[test]
     fn a_nul_is_escaped_where_the_engine_reads_escapes() {
         let column = Column {
             name: "c".into(),
-            data_type: Some("char".into()),
+            data_type: Some("String".into()),
         };
         assert_eq!(
-            insert_literal(Engine::MySql, Some("a\0b\\0"), &column, false),
+            insert_literal(Engine::ClickHouse, Some("a\0b\\0"), &column, false),
             r"'a\0b\\0'"
         );
     }
@@ -1317,7 +1235,7 @@ mod tests {
         let expected = serde_json::json!([{ "phone": null }]);
         for text in [
             render(Format::Json, &result),
-            render_rows_as(FixedCopy::Json, Engine::MongoDb, None, &result),
+            render_rows_as(FixedCopy::Json, Engine::Postgres, None, &result),
         ] {
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed, expected, "{text}");
@@ -1472,20 +1390,6 @@ mod tests {
     }
 
     #[test]
-    fn an_auto_increment_keeps_its_value_with_nothing_said_and_a_computed_column_goes() {
-        let target = numbered_target(
-            Engine::MySql,
-            "AUTO_INCREMENT",
-            "GENERATED ALWAYS AS (`id` * 2)",
-        );
-        let row = rows(vec![vec![Some("3".into()), None, Some("6".into())]]);
-        assert_eq!(
-            file_of(Engine::MySql, &target, &row),
-            "INSERT INTO `s`.`t` (`id`, `note`) VALUES ('3', NULL);\n"
-        );
-    }
-
-    #[test]
     fn sources_of_a_result_reordered_since_fall_back_to_the_columns_own_names() {
         let result = QueryResult {
             columns: vec![column("id"), column("b"), column("a")],
@@ -1590,10 +1494,6 @@ mod tests {
             spelled(Engine::Sqlite).as_deref(),
             Some("'a' || char(0) || 'b'")
         );
-        assert_eq!(
-            spelled(Engine::DuckDb).as_deref(),
-            Some("'a' || chr(0) || 'b'")
-        );
         assert_eq!(spelled(Engine::Postgres), None);
         let postgres = Engine::Postgres.spec();
         assert_eq!(
@@ -1625,18 +1525,12 @@ mod tests {
     #[test]
     fn inserts_are_offered_where_there_is_somewhere_to_insert() {
         let none = InsertTarget::default();
-        let table = InsertTarget {
-            relation: Some(("main".into(), "t".into())),
-            ..InsertTarget::default()
-        };
         let key = |schema: &str| InsertTarget {
             relation: Some((schema.into(), "k".into())),
             ..InsertTarget::default()
         };
         // A SQL result with no table inserts into `table_name`.
         assert!(Format::Inserts.offered_on(Engine::Postgres, &none));
-        assert!(!Format::Inserts.offered_on(Engine::MongoDb, &none));
-        assert!(Format::Inserts.offered_on(Engine::MongoDb, &table));
         assert!(!Format::Inserts.offered_on(Engine::Redis, &none));
         assert!(!Format::Inserts.offered_on(Engine::Redis, &key("string")));
         assert!(Format::Inserts.offered_on(Engine::Redis, &key("hash")));
@@ -1662,49 +1556,6 @@ mod tests {
                 .unwrap(),
             "key\ttype\nuser:1\thash\n"
         );
-    }
-
-    #[test]
-    fn mongodb_inserts_follow_the_insert_form() {
-        let columns = vec![column("_id"), column("name")];
-        let two = rows(vec![
-            vec![Some("1".into()), Some("Ana".into())],
-            vec![Some("2".into()), None],
-        ]);
-        let types = vec![vec!["int", "string"], vec!["int", "null"]];
-        let target = InsertTarget {
-            relation: Some(("app".into(), "people".into())),
-            ..InsertTarget::default()
-        };
-        let one = Format::Inserts
-            .render_rows(
-                Engine::MongoDb,
-                &target,
-                &columns,
-                &two[..1],
-                &types[..1],
-                true,
-            )
-            .unwrap();
-        let form = crate::mql::insert_row(
-            "people",
-            &[("_id", Some("1")), ("name", Some("Ana"))],
-            &[
-                ("_id".into(), "int".into()),
-                ("name".into(), "string".into()),
-            ],
-        )
-        .unwrap();
-        assert_eq!(one, format!("{form}\n"));
-        let many = Format::Inserts
-            .render_rows(Engine::MongoDb, &target, &columns, &two, &types, true)
-            .unwrap();
-        assert!(
-            many.starts_with("db.getCollection(\"people\").insertMany([{"),
-            "{many}"
-        );
-        assert!(many.contains("\"name\": null"), "{many}");
-        assert!(crate::mql::is_generated_write(many.trim_end()));
     }
 
     #[test]
@@ -1812,7 +1663,6 @@ mod tests {
         );
         let nulls = rows(vec![vec![Some("1".into()), None, Some("5".into())]]);
         assert_eq!(text(Engine::Postgres, &nulls), "1, NULL, 5");
-        assert_eq!(text(Engine::MongoDb, &nulls), "1, null, 5");
         assert_eq!(
             text(Engine::Redis, &people),
             "\"1\" \"Ana\" \"1990\" \"2\" \"Andrea\" \"1996\""
@@ -1865,8 +1715,7 @@ mod tests {
                 Engine::Postgres,
                 "'a''b\\c' || chr(10) || 'd' || chr(13) || 'e'",
             ),
-            (Engine::MySql, "'a''b\\\\c\\nd\\re'"),
-            (Engine::MariaDb, "'a''b\\\\c\\nd\\re'"),
+            (Engine::ClickHouse, "'a''b\\\\c\\nd\\re'"),
             (
                 Engine::Sqlite,
                 "'a''b\\c' || char(10) || 'd' || char(13) || 'e'",
@@ -1889,20 +1738,22 @@ mod tests {
             assert_eq!(text, expected, "{engine:?}");
             assert!(!text.contains(['\n', '\r']), "{engine:?} split a line");
         }
-        // The engines that do not write SQL have a line of their own.
-        for engine in [Engine::MongoDb, Engine::Redis] {
-            let text = Format::OneRow
-                .render_rows(engine, &InsertTarget::default(), &columns, &data, &[], true)
-                .unwrap();
-            assert!(
-                !text.contains(['\n', '\r']),
-                "{engine:?} split a line: {text:?}"
-            );
-        }
-        // Not asked to stay on one line, a MySQL-style literal keeps its breaks.
+        // The engine that does not write SQL has a line of its own.
+        let text = Format::OneRow
+            .render_rows(
+                Engine::Redis,
+                &InsertTarget::default(),
+                &columns,
+                &data,
+                &[],
+                true,
+            )
+            .unwrap();
+        assert!(!text.contains(['\n', '\r']), "Redis split a line: {text:?}");
+        // Not asked to stay on one line, a backslash-escaping literal keeps its breaks.
         let raw = Format::Inserts
             .render_rows(
-                Engine::MySql,
+                Engine::ClickHouse,
                 &InsertTarget::default(),
                 &columns,
                 &data,
@@ -1960,12 +1811,10 @@ mod tests {
             conflict(Format::Inserts, Engine::Postgres, "rows.sql"),
             None
         );
-        assert_eq!(conflict(Format::Inserts, Engine::MongoDb, "rows.js"), None);
         assert_eq!(conflict(Format::Inserts, Engine::Redis, "rows.redis"), None);
         // One format whatever it is spelled, so there is nothing to warn of.
-        assert_eq!(conflict(Format::Inserts, Engine::MongoDb, "rows.sql"), None);
+        assert_eq!(conflict(Format::Inserts, Engine::Redis, "rows.sql"), None);
         assert_eq!(Format::Markdown.extension_on(Engine::Postgres), "md");
-        assert_eq!(Format::Inserts.extension_on(Engine::MongoDb), "js");
         assert_eq!(Format::Inserts.extension_on(Engine::Redis), "redis");
     }
 
@@ -2108,8 +1957,8 @@ mod tests {
     #[test]
     fn insert_sql_is_offered_only_where_the_server_reads_sql() {
         assert!(FixedCopy::InsertSql.offered_on(Engine::Postgres));
-        assert!(!FixedCopy::InsertSql.offered_on(Engine::MongoDb));
-        assert!(FixedCopy::Json.offered_on(Engine::MongoDb));
+        assert!(!FixedCopy::InsertSql.offered_on(Engine::Redis));
+        assert!(FixedCopy::Json.offered_on(Engine::Redis));
     }
 
     #[test]

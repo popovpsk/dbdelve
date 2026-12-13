@@ -25,15 +25,11 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
-mod duckdb;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 mod include;
-mod mongo;
 mod mssql;
-mod mysql;
-mod mysql_roles;
 pub(crate) mod odbc_string;
 mod password_command;
 pub(crate) mod plugin;
@@ -43,7 +39,6 @@ pub(crate) mod proxy;
 mod redis;
 mod rewrites;
 pub mod roles;
-mod snowflake;
 mod spec;
 mod sqlite;
 mod ssh;
@@ -52,13 +47,10 @@ mod tunnel;
 pub use ssm::helper as ssm_helper;
 pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
 mod target;
-mod turso;
-mod xlsx;
 
 pub use builtins::{Builtin, BuiltinKind};
 #[cfg(test)]
 pub(crate) use clickhouse::mock as clickhouse_mock;
-pub use duckdb::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
 pub use external::ExternalConfig;
 #[cfg(test)]
 pub(crate) use external::echo;
@@ -71,14 +63,10 @@ pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
 #[cfg(test)]
-pub(crate) use snowflake::mock as snowflake_mock;
-#[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
 
-pub use mongo::MongoConfig;
 pub use postgres::PostgresConfig;
-pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
 #[cfg(test)]
 pub use spec::DdlNames;
 #[cfg(test)]
@@ -343,15 +331,9 @@ fn running_on<T>(
 pub enum Engine {
     #[default]
     Postgres,
-    MySql,
-    MariaDb,
     Sqlite,
-    Turso,
-    DuckDb,
-    Snowflake,
     ClickHouse,
     SqlServer,
-    MongoDb,
     Redis,
     /// SQL with no dialect of its own, reached through a plugin. No built-in
     /// driver: nothing in DBDelve opens a connection to it.
@@ -366,8 +348,6 @@ pub enum Fields {
     Server,
     /// A path and nothing else.
     File,
-    /// An account reached over HTTPS with a private key.
-    Account,
     /// A plugin driver's own connection string, a user and a password: the
     /// address is in the string, in keys only the driver knows.
     ConnectionString,
@@ -379,8 +359,6 @@ pub enum Fields {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Syntax {
     Sql,
-    /// mongosh statements, which are JavaScript expressions.
-    Mongo,
     /// redis-cli commands, one a line.
     Redis,
 }
@@ -390,7 +368,6 @@ impl Syntax {
     pub fn highlighter(self) -> &'static str {
         match self {
             Self::Sql => "sql",
-            Self::Mongo => "javascript",
             // A shell grammar: it colours the command word and quoted strings,
             // which is what a redis-cli line has.
             Self::Redis => "bash",
@@ -400,7 +377,6 @@ impl Syntax {
     pub fn line_comment(self) -> &'static str {
         match self {
             Self::Sql => "--",
-            Self::Mongo => "//",
             Self::Redis => "#",
         }
     }
@@ -408,7 +384,6 @@ impl Syntax {
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Sql => "Write SQL…",
-            Self::Mongo => "Write a query, like db.collection.find({})…",
             Self::Redis => "Write a command, like GET key…",
         }
     }
@@ -461,15 +436,9 @@ impl Engine {
     pub fn spec(self) -> &'static EngineSpec {
         match self {
             Self::Postgres => &spec::POSTGRES,
-            Self::MySql => &spec::MYSQL,
-            Self::MariaDb => &spec::MARIADB,
             Self::Sqlite => &spec::SQLITE,
-            Self::Turso => &spec::TURSO,
-            Self::DuckDb => &spec::DUCKDB,
-            Self::Snowflake => &spec::SNOWFLAKE,
             Self::ClickHouse => &spec::CLICKHOUSE,
             Self::SqlServer => &spec::SQL_SERVER,
-            Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
             Self::Generic => &spec::GENERIC,
         }
@@ -501,17 +470,11 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 6] = [
         Self::Postgres,
-        Self::MySql,
-        Self::MariaDb,
         Self::Sqlite,
-        Self::Turso,
-        Self::DuckDb,
-        Self::Snowflake,
         Self::ClickHouse,
         Self::SqlServer,
-        Self::MongoDb,
         Self::Redis,
         Self::Generic,
     ];
@@ -587,23 +550,10 @@ impl Engine {
         self.spec().layout
     }
 
-    /// Whether the form offers a field of driver options passed through as
-    /// typed: MongoDB's connection-string options (`authSource`, `replicaSet`,
-    /// `readPreference`, …), which outnumber any set of fields worth drawing.
-    pub fn takes_options(self) -> bool {
-        self.spec().takes_options
-    }
-
     /// Whether a profile can name a section of a connection service file
     /// rather than spell out where to connect.
     pub fn takes_service(self) -> bool {
         self.spec().takes_service
-    }
-
-    /// Whether the host may instead be a DNS name whose SRV records list the
-    /// servers (`mongodb+srv`), which the form offers as a toggle.
-    pub fn resolves_srv(self) -> bool {
-        self.spec().resolves_srv
     }
 
     /// What `mode` is spelled as here, or `None` where the engine has no such
@@ -620,13 +570,9 @@ impl Engine {
                 prefix.map(|prefix| match prefix {
                     ExplainPrefix::Explain => "EXPLAIN ",
                     ExplainPrefix::ExplainAnalyze => "EXPLAIN ANALYZE ",
-                    ExplainPrefix::Analyze => "ANALYZE ",
                     ExplainPrefix::ExplainQueryPlan => "EXPLAIN QUERY PLAN ",
                 })
             }
-            // A plan there is `.explain()` on the end of the statement, which
-            // is `explain_suffix`; nothing goes in front.
-            Syntax::Mongo => Some(""),
             // No command plans another.
             Syntax::Redis => None,
         }
@@ -636,18 +582,7 @@ impl Engine {
     /// `explain_prefix` is.
     pub fn explain(self, mode: ExplainMode, sql: &str) -> Option<String> {
         self.explain_prefix(mode)
-            .map(|prefix| format!("{prefix}{sql}{}", self.explain_suffix(mode)))
-    }
-
-    /// What goes after the statement to put it in `mode`: nothing on the SQL
-    /// engines, whose whole difference is the prefix, and the cursor's own
-    /// `.explain(verbosity)` on MongoDB.
-    pub fn explain_suffix(self, mode: ExplainMode) -> &'static str {
-        match (self.syntax(), mode) {
-            (Syntax::Mongo, ExplainMode::Plan) => r#".explain("queryPlanner")"#,
-            (Syntax::Mongo, ExplainMode::Analyze) => r#".explain("executionStats")"#,
-            (Syntax::Sql | Syntax::Redis, ExplainMode::Plan | ExplainMode::Analyze) => "",
-        }
+            .map(|prefix| format!("{prefix}{sql}"))
     }
 
     /// The word that opens a transaction around a generated multi-statement
@@ -657,10 +592,9 @@ impl Engine {
     pub fn transaction_start(self) -> Option<&'static str> {
         match self.syntax() {
             Syntax::Sql => self.spec().sql.transaction_opening(),
-            // No statement opens one: a batch applies in order, and a failure
-            // says which rows already did. Redis's `MULTI` queues commands
-            // without rolling back the ones that fail inside it.
-            Syntax::Mongo | Syntax::Redis => None,
+            // Redis's `MULTI` queues commands without rolling back the ones
+            // that fail inside it.
+            Syntax::Redis => None,
         }
     }
 
@@ -670,14 +604,8 @@ impl Engine {
     /// [`Connection::generated`], and one added later must be decided here.
     pub fn verifies_applies(self) -> bool {
         match self {
-            Self::Sqlite
-            | Self::DuckDb
-            | Self::Postgres
-            | Self::MySql
-            | Self::MariaDb
-            | Self::SqlServer
-            | Self::MongoDb => true,
-            Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
+            Self::Sqlite | Self::Postgres | Self::SqlServer => true,
+            Self::ClickHouse | Self::Redis | Self::Generic => false,
         }
     }
 
@@ -695,23 +623,12 @@ impl Engine {
     /// `transaction_start` has one.
     pub fn begins_transaction(self) -> Option<&'static str> {
         match self {
-            Self::Postgres
-            | Self::MySql
-            | Self::MariaDb
-            | Self::Sqlite
-            | Self::Turso
-            | Self::DuckDb => Some("BEGIN"),
+            Self::Postgres | Self::Sqlite => Some("BEGIN"),
             // A bare `BEGIN` opens a statement block in T-SQL, not a
             // transaction, and this spelling is the one the gate reads.
             Self::SqlServer => Some("BEGIN TRANSACTION"),
-            // Each request is a session of its own (`stateless_requests`), so
-            // a `BEGIN` ends with its request and every later write commits
-            // on its own under a switch that would read Manual.
-            Self::Snowflake => None,
-            // `MULTI` queues commands and rolls none of them back, and
-            // MongoDB's transactions need a client session dbdelve does not
-            // hold open across statements.
-            Self::MongoDb | Self::Redis => None,
+            // `MULTI` queues commands and rolls none of them back.
+            Self::Redis => None,
             // Its spec says `transactions: false`: no statement opens one that
             // a later submission could close, so there is nothing to drive.
             Self::ClickHouse => None,
@@ -719,18 +636,6 @@ impl Engine {
             // transaction (Db2 has no such statement), so none is driven.
             Self::Generic => None,
         }
-    }
-
-    /// Whether a `BEGIN` sent inside an open transaction commits it first.
-    ///
-    /// MySQL and MariaDB do: `START TRANSACTION` implicitly commits the
-    /// current transaction. Postgres warns and keeps the open one, Snowflake
-    /// ignores the second, SQL Server only raises its nesting count, and
-    /// SQLite, Turso and DuckDB refuse the `BEGIN`. Answering `false` where
-    /// unsure keeps statements listed rather than dropping them, which is the
-    /// safe side for the list of what the next `COMMIT` ends.
-    pub fn begin_ends_open_transaction(self) -> bool {
-        matches!(self, Self::MySql | Self::MariaDb)
     }
 
     /// Whether text dbdelve cannot read opens a transaction at a `BEGIN
@@ -794,17 +699,15 @@ impl Engine {
     pub fn new_row_omits(self, column: &str) -> bool {
         match self.syntax() {
             Syntax::Redis => column == "type",
-            Syntax::Sql | Syntax::Mongo => false,
+            Syntax::Sql => false,
         }
     }
 
     /// Whether New row sends a field typed into and emptied again as an empty
-    /// string. MongoDB leaves an empty field out of the document, and Redis
-    /// leaves out an empty one that is not text.
+    /// string. Redis leaves out an empty one that is not text.
     pub fn new_row_sends_empty(self, column: &str) -> bool {
         match self.syntax() {
             Syntax::Sql => true,
-            Syntax::Mongo => false,
             Syntax::Redis => !crate::redis_cmd::edit::empty_is_none(column),
         }
     }
@@ -815,16 +718,6 @@ impl Engine {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self {
             Self::ClickHouse => clickhouse::review_notes(sql),
-            // The apply is ordered and not atomic (`Target::ordered_edits`).
-            Self::MongoDb => match crate::sql::generated_writes(self, sql) {
-                Some(writes) if writes.len() > 1 => vec![
-                    "MongoDB runs these without a transaction. The statements run one at a \
-                     time and stop at the first one refused or that counts other than one \
-                     document; the ones before it stay applied."
-                        .into(),
-                ],
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         }
     }
@@ -836,7 +729,6 @@ impl Engine {
     pub fn boolean_literal(self, value: bool) -> &'static str {
         let literal = match self.syntax() {
             Syntax::Sql => self.spec().sql.boolean_literal,
-            Syntax::Mongo => spec::BooleanLiteral::TrueFalse,
             Syntax::Redis => spec::BooleanLiteral::OneZero,
         };
         literal.spelled(value)
@@ -845,30 +737,12 @@ impl Engine {
     /// Whether an insert can be told to leave a row that collides with an
     /// existing key alone.
     pub fn skips_duplicates(self) -> bool {
-        // MongoDB's and Redis's spec say `None`, which is their answer too.
         self.spec().sql.skip_duplicates != SkipDuplicates::None
     }
 
     /// [`Engine::skips_duplicates`] for an insert into a table of `structure`.
-    pub fn skips_duplicates_into(self, structure: &Structure) -> bool {
-        match self.spec().sql.skip_duplicates {
-            SkipDuplicates::None => false,
-            SkipDuplicates::OnConflictDoNothing {
-                needs_unique_key: true,
-            } => {
-                structure.constraints.iter().any(|constraint| {
-                    constraint.definition.starts_with("PRIMARY KEY (")
-                        || constraint.definition.starts_with("UNIQUE (")
-                }) || structure
-                    .indexes
-                    .iter()
-                    .any(|index| index.kind != IndexKind::Plain)
-            }
-            SkipDuplicates::OnConflictDoNothing {
-                needs_unique_key: false,
-            }
-            | SkipDuplicates::OnDuplicateKey => true,
-        }
+    pub fn skips_duplicates_into(self, _structure: &Structure) -> bool {
+        self.skips_duplicates()
     }
 
     /// The statement that opens a transaction spanning an import's chunks, or
@@ -883,16 +757,6 @@ impl Engine {
         }
     }
 
-    /// Whether an import may map a column to a field the sample has not seen.
-    /// A collection has no fixed columns, and an unmapped field is left out
-    /// rather than written as null.
-    pub fn takes_new_fields(self) -> bool {
-        match self.syntax() {
-            Syntax::Mongo => true,
-            Syntax::Sql | Syntax::Redis => false,
-        }
-    }
-
     /// The column of a relation's preview naming what each of its rows opens
     /// as a result of its own ([`crate::explorer::open_row_sql`]): a Redis key,
     /// whose contents are a read of their own. `None` where a row is all there
@@ -900,7 +764,7 @@ impl Engine {
     pub fn opened_column(self) -> Option<&'static str> {
         match self.syntax() {
             Syntax::Redis => Some("key"),
-            Syntax::Sql | Syntax::Mongo => None,
+            Syntax::Sql => None,
         }
     }
 
@@ -908,7 +772,7 @@ impl Engine {
     /// order is the command's own, so a view of one sorts the rows it holds.
     pub fn sorts_on_server(self) -> bool {
         match self.syntax() {
-            Syntax::Sql | Syntax::Mongo => true,
+            Syntax::Sql => true,
             Syntax::Redis => false,
         }
     }
@@ -918,7 +782,7 @@ impl Engine {
     /// cursor walk has no page after the first that it can be asked for.
     pub fn pages(self) -> bool {
         match self.syntax() {
-            Syntax::Sql | Syntax::Mongo => true,
+            Syntax::Sql => true,
             Syntax::Redis => false,
         }
     }
@@ -970,7 +834,6 @@ impl Engine {
     pub fn raw_filter_placeholder(self) -> &'static str {
         match self.syntax() {
             Syntax::Sql => "SQL…",
-            Syntax::Mongo => "{ status: \"active\" }",
             Syntax::Redis => "user:*",
         }
     }
@@ -979,7 +842,6 @@ impl Engine {
     pub fn raw_filter_label(self) -> &'static str {
         match self.syntax() {
             Syntax::Sql => "Raw SQL",
-            Syntax::Mongo => "Raw filter",
             Syntax::Redis => "MATCH pattern",
         }
     }
@@ -988,7 +850,6 @@ impl Engine {
     pub fn review_label(self) -> &'static str {
         match self.syntax() {
             Syntax::Sql => "Review SQL",
-            Syntax::Mongo => "Review statement",
             Syntax::Redis => "Review commands",
         }
     }
@@ -1001,31 +862,11 @@ impl Engine {
         self.json_type(tag).cell(text)
     }
 
-    pub(crate) fn json_copy_warning(self, result: &QueryResult) -> Option<&'static str> {
-        if self != Self::MongoDb {
-            return None;
-        }
-        // Older snapshots kept the rendered text without the BSON round-trip check.
-        let ambiguous = result.ambiguous_json.unwrap_or_else(|| {
-            result.columns.iter().any(|column| {
-                matches!(
-                    column.data_type.as_deref(),
-                    Some("object" | "array" | "javascriptWithScope" | "mixed")
-                )
-            })
-        });
-        ambiguous
-            .then_some("Copy JSON may change BSON types for fields that look like Extended JSON.")
-    }
-
     /// Only a reported type can turn cell text into JSON.
-    pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType<'_> {
+    pub(crate) fn json_type(self, tag: Option<&str>) -> JsonType {
         let Some(tag) = tag else {
             return JsonType::Text;
         };
-        if self == Self::MongoDb {
-            return JsonType::Mongo(tag);
-        }
         // Redis also reports per-cell types, with canonical spellings.
         if self == Self::Redis
             && let Some(tag) = crate::redis_cmd::edit::cell_type(tag)
@@ -1056,27 +897,20 @@ impl Engine {
     pub fn quote_identifier(self, identifier: &str) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().quote_identifier(identifier),
-            // A field name is a JavaScript string, escaped with a backslash
-            // rather than doubled.
-            Syntax::Mongo => json_string(identifier),
             Syntax::Redis => crate::redis_cmd::quoted(identifier),
         }
     }
 
     /// [`Self::quote_identifier`], for a name that is not one a bare spelling
-    /// reads back as: Postgres folds `Audit` to `audit`, Snowflake `events` to
-    /// `EVENTS`, and `Audit Log` is two words. For a name dbdelve writes where
-    /// the user reads it, where quoting every `users` would be noise.
+    /// reads back as: Postgres folds `Audit` to `audit`, and `Audit Log` is two
+    /// words. For a name dbdelve writes where the user reads it, where quoting
+    /// every `users` would be noise.
     pub fn quote_identifier_if_needed(self, identifier: &str) -> String {
-        let folded = |byte: u8| match self.spec().sql.identifier_folds_upper {
-            true => byte.is_ascii_uppercase(),
-            false => byte.is_ascii_lowercase(),
-        };
         let mut bytes = identifier.bytes();
         let plain = bytes
             .next()
-            .is_some_and(|first| folded(first) || first == b'_')
-            && bytes.all(|byte| folded(byte) || byte.is_ascii_digit() || byte == b'_');
+            .is_some_and(|first| first.is_ascii_lowercase() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
         match plain {
             true => identifier.to_string(),
             false => self.quote_identifier(identifier),
@@ -1092,8 +926,6 @@ impl Engine {
     pub fn unquote_identifier(self, expression: &str) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().unquote_identifier(expression),
-            Syntax::Mongo => serde_json::from_str::<String>(expression)
-                .unwrap_or_else(|_| expression.to_string()),
             Syntax::Redis => match crate::redis_cmd::split(expression).as_deref() {
                 Ok([word]) => String::from_utf8_lossy(word).into_owned(),
                 _ => expression.to_string(),
@@ -1122,7 +954,6 @@ impl Engine {
     pub fn quote_literal(self, value: &str) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().quote_literal(value),
-            Syntax::Mongo => json_string(value),
             Syntax::Redis => crate::redis_cmd::quoted(value),
         }
     }
@@ -1132,13 +963,8 @@ impl Engine {
     pub fn quote_value(self, value: &str, data_type: Option<&str>) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().quote_value(value, data_type),
-            Syntax::Mongo | Syntax::Redis => self.quote_literal(value),
+            Syntax::Redis => self.quote_literal(value),
         }
-    }
-
-    /// [`Hooks::fetched_literal`].
-    pub fn fetched_literal(self, value: &str, data_type: &str) -> Option<String> {
-        (self.spec().hooks.fetched_literal?)(value, data_type)
     }
 
     /// Whether a [`Column::data_type`] names a type whose values are bytes.
@@ -1181,7 +1007,7 @@ impl Engine {
     /// Whether bytes already arrive as hex digits, so that showing them as
     /// hex is showing them as they came.
     pub fn shows_bytes_as_hex(self) -> bool {
-        self.spec().binary_text != Some(spec::BinaryText::BinData)
+        true
     }
 
     /// Whether a column of `data_type` holds numbers on this engine: the names
@@ -1219,7 +1045,7 @@ impl Engine {
     pub fn edits_key_column(self, column: &str) -> bool {
         match self.syntax() {
             Syntax::Redis => crate::redis_cmd::edit::edits_key_column(column),
-            Syntax::Sql | Syntax::Mongo => false,
+            Syntax::Sql => false,
         }
     }
 
@@ -1227,25 +1053,20 @@ impl Engine {
     pub fn sort_clause(self) -> &'static str {
         match self.syntax() {
             Syntax::Sql => "an ORDER BY",
-            Syntax::Mongo | Syntax::Redis => "a sort",
+            Syntax::Redis => "a sort",
         }
     }
 
     pub fn qualified(self, schema: &str, name: &str) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().qualified(schema, name),
-            Syntax::Mongo | Syntax::Redis => format!(
+            Syntax::Redis => format!(
                 "{}.{}",
                 self.quote_identifier(schema),
                 self.quote_identifier(name)
             ),
         }
     }
-}
-
-/// A JavaScript string literal, which a JSON string always is.
-fn json_string(value: &str) -> String {
-    serde_json::Value::from(value).to_string()
 }
 
 /// A URL is percent-encoded by definition, and a path with a space in it is
@@ -1517,29 +1338,12 @@ impl ServerConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionConfig {
     Postgres(PostgresConfig),
-    MySql(ServerConfig),
-    MariaDb(ServerConfig),
     SqlServer(ServerConfig),
     Sqlite {
         path: String,
         statement_timeout: u32,
     },
-    Turso {
-        path: String,
-        statement_timeout: u32,
-    },
-    /// A file, or [`DUCKDB_IN_MEMORY`] for none. `database` is the attached
-    /// database picked to work in, blank for the one the path opens, and
-    /// `schema` the schema picked in it.
-    DuckDb {
-        path: String,
-        statement_timeout: u32,
-        database: String,
-        schema: Option<String>,
-    },
-    Snowflake(SnowflakeConfig),
     ClickHouse(ServerConfig),
-    MongoDb(MongoConfig),
     /// `database` is the database's number, blank for 0.
     Redis(ServerConfig),
     /// Through a plugin driver. Its host, port and database are inside its
@@ -1556,28 +1360,12 @@ impl ConnectionConfig {
         })
     }
 
-    /// A DuckDB profile on the database `path` opens, with nothing picked.
-    pub fn duckdb(path: String, statement_timeout: u32) -> Self {
-        Self::DuckDb {
-            path,
-            statement_timeout,
-            database: String::new(),
-            schema: None,
-        }
-    }
-
     pub fn engine(&self) -> Engine {
         match self {
             Self::Postgres(_) => Engine::Postgres,
-            Self::MySql(_) => Engine::MySql,
-            Self::MariaDb(_) => Engine::MariaDb,
             Self::SqlServer(_) => Engine::SqlServer,
             Self::Sqlite { .. } => Engine::Sqlite,
-            Self::Turso { .. } => Engine::Turso,
-            Self::DuckDb { .. } => Engine::DuckDb,
-            Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
-            Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(external) => external.speaks,
         }
@@ -1598,17 +1386,10 @@ impl ConnectionConfig {
     pub fn server(&self) -> Option<&ServerConfig> {
         match self {
             Self::Postgres(PostgresConfig { server, .. })
-            | Self::MySql(server)
-            | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
-            Self::MongoDb(mongo) => Some(&mongo.server),
-            Self::Sqlite { .. }
-            | Self::Turso { .. }
-            | Self::DuckDb { .. }
-            | Self::Snowflake(_)
-            | Self::External(_) => None,
+            Self::Sqlite { .. } | Self::External(_) => None,
         }
     }
 
@@ -1617,17 +1398,10 @@ impl ConnectionConfig {
     pub fn server_mut(&mut self) -> Option<&mut ServerConfig> {
         match self {
             Self::Postgres(PostgresConfig { server, .. })
-            | Self::MySql(server)
-            | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
-            Self::MongoDb(mongo) => Some(&mut mongo.server),
-            Self::Sqlite { .. }
-            | Self::Turso { .. }
-            | Self::DuckDb { .. }
-            | Self::Snowflake(_)
-            | Self::External(_) => None,
+            Self::Sqlite { .. } | Self::External(_) => None,
         }
     }
 
@@ -1709,23 +1483,12 @@ impl ConnectionConfig {
                 postgres.server.database = name;
                 postgres.server.schema = None;
             }
-            Self::MySql(server)
-            | Self::MariaDb(server)
-            | Self::SqlServer(server)
-            | Self::ClickHouse(server) => server.database = name,
-            Self::MongoDb(mongo) => mongo.set_database(name),
-            Self::Snowflake(account) => account.set_database(name),
+            Self::SqlServer(server) | Self::ClickHouse(server) => server.database = name,
             // Listed as `db3`, stored as the number a URL's path holds.
             Self::Redis(server) => {
                 server.database = name.strip_prefix("db").unwrap_or(&name).to_string();
             }
-            Self::DuckDb {
-                database, schema, ..
-            } => {
-                *database = name;
-                *schema = None;
-            }
-            Self::Sqlite { .. } | Self::Turso { .. } | Self::External(_) => {}
+            Self::Sqlite { .. } | Self::External(_) => {}
         }
     }
 
@@ -1739,11 +1502,7 @@ impl ConnectionConfig {
 
     /// The database as the profile holds it, which may be blank.
     pub fn database(&self) -> Option<&str> {
-        match self {
-            Self::Snowflake(account) => Some(&account.database),
-            Self::DuckDb { database, .. } => Some(database),
-            _ => self.server().map(|server| server.database.as_str()),
-        }
+        self.server().map(|server| server.database.as_str())
     }
 
     /// The database the profile is on, spelled as [`Connection::databases`]
@@ -1751,7 +1510,6 @@ impl ConnectionConfig {
     pub fn database_name(&self) -> Option<String> {
         let database = self.database()?;
         match self {
-            Self::Snowflake(account) => Some(account.stored_database()),
             Self::Postgres(postgres) if database.is_empty() && postgres.service.is_none() => {
                 Some("postgres".into())
             }
@@ -1768,18 +1526,13 @@ impl ConnectionConfig {
     pub fn schema(&self) -> Option<&str> {
         match self {
             Self::Postgres(postgres) => postgres.server.schema.as_deref(),
-            Self::Snowflake(account) => account.schema.as_deref(),
-            Self::DuckDb { schema, .. } => schema.as_deref(),
             _ => None,
         }
     }
 
     pub fn set_schema(&mut self, schema: Option<String>) {
-        match self {
-            Self::Postgres(postgres) => postgres.server.schema = schema,
-            Self::Snowflake(account) => account.schema = schema,
-            Self::DuckDb { schema: picked, .. } => *picked = schema,
-            _ => {}
+        if let Self::Postgres(postgres) = self {
+            postgres.server.schema = schema;
         }
     }
 
@@ -1801,10 +1554,7 @@ impl ConnectionConfig {
             format!("Connection URL scheme {scheme}:// is not a database dbdelve speaks.")
         })? {
             Engine::Postgres => postgres::config_from_url(url).map(Self::Postgres),
-            Engine::MySql => mysql::config_from_url(url).map(Self::MySql),
-            Engine::MariaDb => server_from_url(url, "MariaDB").map(Self::MariaDb),
             Engine::SqlServer => mssql::config_from_url(url).map(Self::SqlServer),
-            Engine::MongoDb => mongo::config_from_url(url).map(Self::MongoDb),
             Engine::Redis => redis::config_from_url(url).map(Self::Redis),
             Engine::ClickHouse => server_from_url(url, "ClickHouse").map(Self::ClickHouse),
             Engine::Sqlite => sqlite::path_from_url(url).map(|path| Self::Sqlite {
@@ -1812,15 +1562,6 @@ impl ConnectionConfig {
                 // A URL has nowhere to say it; the form is where it is set.
                 statement_timeout: 0,
             }),
-            Engine::Turso => sqlite::path_from_url(url).map(|path| Self::Turso {
-                path,
-                statement_timeout: 0,
-            }),
-            Engine::DuckDb => duckdb::path_from_url(url).map(|path| Self::duckdb(path, 0)),
-            // Nobody pastes a Snowflake URL, because there is no such form.
-            Engine::Snowflake => {
-                Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
-            }
             Engine::Generic => Err(GENERIC_REFUSAL.to_string()),
         }
     }
@@ -1831,22 +1572,12 @@ impl ConnectionConfig {
     pub fn statement_timeout(&self) -> u32 {
         match self {
             Self::Postgres(PostgresConfig { server, .. })
-            | Self::MySql(server)
-            | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.statement_timeout,
-            Self::MongoDb(mongo) => mongo.server.statement_timeout,
             Self::Sqlite {
                 statement_timeout, ..
-            }
-            | Self::Turso {
-                statement_timeout, ..
-            }
-            | Self::DuckDb {
-                statement_timeout, ..
             } => *statement_timeout,
-            Self::Snowflake(account) => account.statement_timeout,
             Self::External(external) => external.statement_timeout,
         }
     }
@@ -1912,30 +1643,12 @@ impl ConnectionConfig {
                 server.user.clone(),
                 format!("{service:?}"),
             ],
-            Self::MySql(server)
-            | Self::MariaDb(server)
-            | Self::SqlServer(server)
-            | Self::ClickHouse(server)
-            | Self::Redis(server) => vec![
+            Self::SqlServer(server) | Self::ClickHouse(server) | Self::Redis(server) => vec![
                 server.endpoint(),
                 server.database.clone(),
                 server.user.clone(),
             ],
-            Self::MongoDb(mongo) => vec![
-                mongo.server.endpoint(),
-                mongo.server.database.clone(),
-                mongo.server.user.clone(),
-                mongo.srv.to_string(),
-                mongo::target_options(&mongo.options),
-            ],
-            Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
-            Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
-            Self::Snowflake(account) => vec![
-                account.account.clone(),
-                format!("{:?}", account.host),
-                account.database.clone(),
-                account.user.clone(),
-            ],
+            Self::Sqlite { path, .. } => vec![path.clone()],
             Self::External(external) => {
                 vec![external.plugin.id.to_string(), external.connection.clone()]
             }
@@ -1946,27 +1659,19 @@ impl ConnectionConfig {
             .collect()
     }
 
-    /// Whether the database lives only as long as the connection holds it, as
-    /// a DuckDB in memory does: closing the connection for being idle would
-    /// throw away every table in it.
+    /// Whether the database lives only as long as the connection holds it.
     pub fn lives_with_its_connection(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. } if duckdb::is_in_memory(path))
+        false
     }
 
     /// What was being talked to, for an error or a title to name.
     pub fn endpoint(&self) -> String {
         match self {
             Self::Postgres(postgres) => postgres.endpoint(),
-            Self::MySql(server)
-            | Self::MariaDb(server)
-            | Self::SqlServer(server)
-            | Self::ClickHouse(server)
-            | Self::Redis(server) => server.endpoint(),
-            Self::MongoDb(mongo) => mongo.endpoint(),
-            Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
-            Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
-            Self::DuckDb { path, .. } => path.clone(),
-            Self::Snowflake(account) => account.host(),
+            Self::SqlServer(server) | Self::ClickHouse(server) | Self::Redis(server) => {
+                server.endpoint()
+            }
+            Self::Sqlite { path, .. } => path.clone(),
             // The string can carry a password of its own, so only a DSN,
             // which is a name and nothing else, is shown.
             Self::External(external) if !external.connection.contains('=') => {
@@ -1995,15 +1700,9 @@ impl ConnectionConfig {
 #[derive(Clone)]
 pub enum Connection {
     Postgres(postgres::Connection),
-    /// MariaDB's too: one driver, which holds the engine it was opened for.
-    MySql(mysql::Connection),
     SqlServer(mssql::Connection),
     Sqlite(sqlite::Connection),
-    Turso(turso::Connection),
-    DuckDb(duckdb::Connection),
-    Snowflake(snowflake::Connection),
     ClickHouse(clickhouse::Connection),
-    MongoDb(mongo::Connection),
     Redis(redis::Connection),
     External(external::Connection),
 }
@@ -2016,12 +1715,6 @@ impl Connection {
                 .resolved()
                 .and_then(|server| postgres::Connection::open(&server))
                 .map(Self::Postgres),
-            ConnectionConfig::MySql(server) => {
-                mysql::Connection::open(&server, Engine::MySql).map(Self::MySql)
-            }
-            ConnectionConfig::MariaDb(server) => {
-                mysql::Connection::open(&server, Engine::MariaDb).map(Self::MySql)
-            }
             ConnectionConfig::SqlServer(server) => {
                 mssql::Connection::open(&server).map(Self::SqlServer)
             }
@@ -2029,27 +1722,9 @@ impl Connection {
                 path,
                 statement_timeout,
             } => sqlite::Connection::open(&path, statement_timeout).map(Self::Sqlite),
-            ConnectionConfig::Turso {
-                path,
-                statement_timeout,
-            } => turso::Connection::open(&path, statement_timeout).map(Self::Turso),
-            ConnectionConfig::DuckDb {
-                path,
-                statement_timeout,
-                database,
-                schema,
-            } => duckdb::Connection::open(&path, statement_timeout).map(|connection| {
-                Self::DuckDb(
-                    connection.opened_on(Some(database).filter(|name| !name.is_empty()), schema),
-                )
-            }),
-            ConnectionConfig::Snowflake(account) => {
-                snowflake::Connection::open(&account).map(Self::Snowflake)
-            }
             ConnectionConfig::ClickHouse(server) => {
                 clickhouse::Connection::open(&server).map(Self::ClickHouse)
             }
-            ConnectionConfig::MongoDb(mongo) => mongo::Connection::open(&mongo).map(Self::MongoDb),
             ConnectionConfig::Redis(server) => redis::Connection::open(&server).map(Self::Redis),
             ConnectionConfig::External(external) => {
                 external::Connection::open(&external).map(Self::External)
@@ -2057,20 +1732,6 @@ impl Connection {
         }
     }
 
-    /// Run one statement verbatim.
-    ///
-    /// The SQL is never rewritten — no limit injected, no reformatting. A
-    /// limit bounds the rows kept, not the statement: past it they are read
-    /// and dropped, and [`QueryResult::capped_from`] says how many there were,
-    /// unless the statement could be stopped there instead
-    /// ([`QueryResult::stopped`]). A feed takes the rows as they arrive
-    /// instead of the result, which then holds none of them, and values
-    /// still waiting on their types are the caller's to [`render`]. Postgres,
-    /// MySQL, SQL Server, SQLite, Snowflake and MongoDB honour [`Fetch`]: SQL
-    /// Server by `SET ROWCOUNT` around a lone read, which the server stops
-    /// itself, and by draining anything else, Snowflake by not downloading the partitions
-    /// past the limit, whose rows the server has already counted, and MongoDB
-    /// without a feed.
     pub fn query(
         &self,
         sql: &str,
@@ -2079,38 +1740,14 @@ impl Connection {
     ) -> Result<QueryResult, DbError> {
         match self {
             Self::Postgres(connection) => connection.query(sql, fetch),
-            Self::MySql(connection) => connection.query(sql, fetch),
             Self::SqlServer(connection) => connection.query(sql, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
-            Self::Turso(connection) => connection.query(sql, fetch),
-            Self::DuckDb(connection) => connection.query(sql, fetch),
-            Self::Snowflake(connection) => connection.query_with(sql, cancel, fetch),
             Self::ClickHouse(connection) => connection.query(sql, cancel, fetch),
-            Self::MongoDb(connection) => connection.query(sql, cancel, fetch),
             Self::Redis(connection) => connection.query(sql, fetch),
             Self::External(connection) => connection.query(sql, cancel, fetch),
         }
     }
 
-    /// [`Connection::query`] on a session opened for a database
-    /// ([`Connection::on_database`]), for a tab bound to it: the session is put
-    /// back on the database it was opened for, and on `schema` where the
-    /// engine picks one, in the same acquisition of its lock as the statement.
-    /// Two tabs bound to different schemas of one database share a session,
-    /// and apply and run as two acquisitions would let one run in the other's
-    /// schema. The statement itself is never touched; the binding is applied
-    /// through the driver's own calls and no text of the user's carries it.
-    ///
-    /// Postgres, DuckDB, MySQL, MariaDB, Redis and ClickHouse apply it;
-    /// Snowflake sends the schema with the request. SQL Server and MongoDB run
-    /// the statement as [`Connection::query`] does: the first moves a session
-    /// a `USE` moved back before it returns (`held_to_database`), the second's
-    /// database is fixed for the session.
-    ///
-    /// `cancel` is made by [`CancelToken::alongside`]: a Cancel on it stops
-    /// this session only while this statement is what it is running, and a
-    /// statement still waiting behind another tab's is dropped unsent instead
-    /// of stopping that one.
     pub fn query_bound(
         &self,
         schema: Option<&str>,
@@ -2126,10 +1763,7 @@ impl Connection {
             };
             match self {
                 Self::Postgres(connection) => connection.query_bound(schema, sql, fetch),
-                Self::MySql(connection) => connection.query_bound(sql, fetch),
-                Self::DuckDb(connection) => connection.query_bound(schema, sql, fetch),
                 Self::Redis(connection) => connection.query_bound(sql, fetch),
-                Self::Snowflake(connection) => connection.query_bound(schema, sql, cancel, fetch),
                 Self::ClickHouse(connection) => connection.query_bound(sql, cancel, fetch),
                 _ => self.query(sql, cancel, fetch),
             }
@@ -2173,7 +1807,7 @@ impl Connection {
     /// came from, whichever way the session has been moved since.
     pub fn generated_bound(
         &self,
-        schema: Option<&str>,
+        _schema: Option<&str>,
         sql: &str,
         cancel: &CancelToken,
         feed: Option<&Feed>,
@@ -2196,16 +1830,6 @@ impl Connection {
                     },
                 )
             }),
-            Self::MySql(_) | Self::DuckDb(_) => self.query_bound(
-                schema,
-                sql,
-                cancel,
-                Fetch {
-                    feed,
-                    limit,
-                    ..Fetch::default()
-                },
-            ),
             // These two registered in the token as `query_bound` does, or a
             // Cancel on a bound run finds nothing to stop.
             Self::Redis(connection) => running_on(cancel, self, |held, let_go| {
@@ -2236,49 +1860,24 @@ impl Connection {
         }
     }
 
-    /// Applies `steps` as one verified sequence held on this session: each
-    /// `UPDATE`'s and `DELETE`'s row read again and compared with the row as it
-    /// was fetched before anything is written, each write counted, then
-    /// `COMMIT` (see [`run_verified`]). Registered in `cancel`, so a Cancel
-    /// finds the session and a Cancel between statements rolls the sequence
-    /// back.
-    ///
-    /// An explicit arm per connection, no wildcard: one that does not answer
-    /// [`Engine::verifies_applies`] answers [`ApplyOutcome::Failed`] with
-    /// nothing sent, and it is `Target::verifies_applies` that keeps an edit
-    /// from being routed here.
     pub(crate) fn apply_verified(
         &self,
         steps: &[VerifiedStep],
         cancel: &CancelToken,
     ) -> ApplyOutcome {
-        self.apply_verified_on(steps, cancel, None)
+        self.apply_verified_on(steps, cancel)
     }
 
-    /// [`Self::apply_verified`] for a tab bound to this session's database:
-    /// where [`Self::generated_bound`] puts the session back first (MySQL,
-    /// MariaDB and DuckDB), the apply does too, under the lock it holds for
-    /// the whole sequence, so an edit writes to the database its rows came
-    /// from whichever way a `USE` has moved the session since. Every other
-    /// engine that verifies an apply needs nothing put back, for the reasons
-    /// [`Self::generated_bound`] gives.
     pub(crate) fn apply_verified_bound(
         &self,
-        schema: Option<&str>,
+        _schema: Option<&str>,
         steps: &[VerifiedStep],
         cancel: &CancelToken,
     ) -> ApplyOutcome {
-        self.apply_verified_on(steps, cancel, Some(schema))
+        self.apply_verified_on(steps, cancel)
     }
 
-    /// `bound` is the schema to put the session back on first, itself `None`
-    /// for its own default, when the apply is a bound tab's.
-    fn apply_verified_on(
-        &self,
-        steps: &[VerifiedStep],
-        cancel: &CancelToken,
-        bound: Option<Option<&str>>,
-    ) -> ApplyOutcome {
+    fn apply_verified_on(&self, steps: &[VerifiedStep], cancel: &CancelToken) -> ApplyOutcome {
         // ponytail: `running_on` lets go of the session only once the engine
         // has released its lock, so a Cancel in that gap reaches whatever took
         // the session next, as before `Fetch::let_go`. Closing it means handing
@@ -2299,34 +1898,13 @@ impl Connection {
             };
             match self {
                 Self::Sqlite(connection) => connection.apply_verified(steps, &proceed),
-                Self::DuckDb(connection) => connection.apply_verified(steps, &proceed, bound),
                 Self::Postgres(connection) => connection.apply_verified(steps, &proceed),
-                Self::MySql(connection) => {
-                    connection.apply_verified(steps, &proceed, bound.is_some())
-                }
                 Self::SqlServer(connection) => connection.apply_verified(steps, &proceed),
-                // Each statement registers its own run in `cancel`, as `query`
-                // does, so this arm never asks `proceed`.
-                Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
-                Self::Turso(_)
-                | Self::Snowflake(_)
-                | Self::ClickHouse(_)
-                | Self::Redis(_)
-                | Self::External(_) => unverifiable(),
+                Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => unverifiable(),
             }
         })
     }
 
-    /// [`Connection::query`] on a connection of its own, opened the way this
-    /// one was (its tunnel and side session shared), so the statement runs
-    /// beside whatever this one is running rather than queued behind it, and
-    /// closed once it ends. Snowflake and MongoDB need no second one: they
-    /// already run statements side by side, and stop them by `cancel`. Nor
-    /// does a plugin's, which queues it on its one process rather than start
-    /// another per statement.
-    ///
-    /// `cancel` is made by [`CancelToken::alongside`]. `read_only` puts the
-    /// profile's Read-only hold on the new session as well.
     pub fn query_alongside(
         &self,
         sql: &str,
@@ -2335,7 +1913,7 @@ impl Connection {
         read_only: bool,
     ) -> Result<QueryResult, DbError> {
         let opened = match self {
-            Self::Snowflake(_) | Self::MongoDb(_) | Self::External(_) => {
+            Self::External(_) => {
                 return self.query(sql, cancel, fetch);
             }
             // Never joined to the arm above: that would put every statement
@@ -2344,11 +1922,8 @@ impl Connection {
                 return connection.query_alongside(sql, cancel, fetch, read_only);
             }
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
-            Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
-            Self::Turso(connection) => connection.alongside().map(Self::Turso),
-            Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
         };
         // A server out of connections still has this one, which the statement
@@ -2378,21 +1953,12 @@ impl Connection {
         })
     }
 
-    /// A session of its own for an import, opened the way this one was, so a
-    /// transaction spanning its submissions holds nobody else's statements and
-    /// a Cancel on it stops only the import's. Dropping it ends the session,
-    /// and the server rolls back whatever it left open. Snowflake and MongoDB
-    /// keep no session to hold apart, so it is this one.
     pub fn apart(&self) -> Result<Self, DbError> {
         match self {
-            Self::Snowflake(_) | Self::MongoDb(_) => Ok(self.clone()),
             Self::ClickHouse(connection) => Ok(Self::ClickHouse(connection.apart())),
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
-            Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
-            Self::Turso(connection) => connection.alongside().map(Self::Turso),
-            Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
             Self::External(connection) => connection.apart().map(Self::External),
         }
@@ -2453,35 +2019,21 @@ impl Connection {
     /// session is stored (`set_read_only`).
     pub fn on_database(&self, database: &str) -> Result<Self, DbError> {
         match self {
-            Self::DuckDb(connection) => connection.on_database(database).map(Self::DuckDb),
-            Self::MySql(connection) => connection.on_database(database).map(Self::MySql),
             Self::Redis(connection) => connection.on_database(database).map(Self::Redis),
-            Self::Snowflake(connection) => Ok(Self::Snowflake(connection.on_database(database))),
-            Self::MongoDb(connection) => Ok(Self::MongoDb(connection.on_database(database))),
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(plain_error(
+            Self::Sqlite(_) | Self::External(_) => Err(plain_error(
                 "This connection has no other database to open a session on.".into(),
             )),
         }
     }
 
-    /// Runs the profile's gated startup `statements` now, on this session, and
-    /// keeps them for every session the driver opens beside it. Only the live
-    /// connection a user works on is handed them: a connection opened from a
-    /// [`ConnectionConfig`] alone holds no script.
-    ///
-    /// An engine without a carrier is handed none; it refuses a non-empty list
-    /// rather than drop it, so a script is never silently skipped.
     pub fn with_startup(self, statements: Vec<String>) -> Result<Self, DbError> {
         match self {
             Self::Sqlite(connection) => connection.with_startup(statements).map(Self::Sqlite),
             Self::Postgres(connection) => connection.with_startup(statements).map(Self::Postgres),
-            Self::MySql(connection) => connection.with_startup(statements).map(Self::MySql),
             Self::SqlServer(connection) => connection.with_startup(statements).map(Self::SqlServer),
-            Self::Turso(connection) => connection.with_startup(statements).map(Self::Turso),
-            Self::DuckDb(connection) => connection.with_startup(statements).map(Self::DuckDb),
             other if statements.is_empty() => Ok(other),
             _ => Err(plain_error(
                 "This connection runs no startup script.".into(),
@@ -2496,21 +2048,6 @@ impl Connection {
         }
     }
 
-    /// Run a statement dbdelve wrote at the user's ask -- a relation tab's
-    /// preview, or an edit -- verbatim, as [`Connection::query`] does. SQL
-    /// Server runs it differently: its session options are the user's to
-    /// `SET`, and dbdelve's SQL is written for particular ones. So does Redis,
-    /// where a write that changed nothing, a `RENAMENX` onto a name that is
-    /// taken, is an error rather than a `0`. And Snowflake, which sends it
-    /// without the active schema, a field only the user's statements carry.
-    /// And a plugin, which runs a batch of writes as one transaction of its
-    /// driver's, each statement changing exactly one row or none saved.
-    ///
-    /// A `feed` takes its rows as they arrive, as for [`Connection::query`];
-    /// the statement carries its own `LIMIT`, so nothing else of [`Fetch`]
-    /// applies -- but `limit`, the row limit of a preview whose statement has
-    /// nowhere to write one (see [`Engine::pages`]), and `None` everywhere
-    /// else.
     pub fn generated(
         &self,
         sql: &str,
@@ -2535,15 +2072,6 @@ impl Connection {
                     ..Fetch::default()
                 },
             ),
-            Self::Snowflake(connection) => connection.generated(
-                sql,
-                cancel,
-                Fetch {
-                    feed,
-                    limit,
-                    ..Fetch::default()
-                },
-            ),
             Self::ClickHouse(connection) => connection.generated(
                 sql,
                 cancel,
@@ -2562,12 +2090,7 @@ impl Connection {
                     ..Fetch::default()
                 },
             ),
-            Self::Postgres(_)
-            | Self::MySql(_)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::MongoDb(_) => self.query(
+            Self::Postgres(_) | Self::Sqlite(_) => self.query(
                 sql,
                 cancel,
                 Fetch {
@@ -2579,49 +2102,23 @@ impl Connection {
         }
     }
 
-    /// The relations of every schema, and no routines.
-    ///
-    /// Split from [`Connection::routines`] because the two are separate
-    /// queries on every engine and one of them is reliably the slower: on
-    /// Snowflake `INFORMATION_SCHEMA.PROCEDURES` took eight seconds to report
-    /// that there were none, with the tables already in hand after two. The
-    /// explorer is worth more open and incomplete than closed and correct, so
-    /// what arrives first is shown first.
-    ///
-    /// Less the schemas `shown` leaves out, dropped before anything stores the
-    /// catalog.
     pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
         let catalog = match self {
             Self::Postgres(connection) => connection.catalog(),
-            Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
-            Self::Turso(connection) => connection.catalog(),
-            Self::DuckDb(connection) => connection.catalog(),
-            Self::Snowflake(connection) => connection.catalog(),
             Self::ClickHouse(connection) => connection.catalog(shown),
-            Self::MongoDb(connection) => connection.catalog(),
             Self::Redis(connection) => connection.catalog(),
             Self::External(connection) => connection.catalog(),
         }?;
         Ok(shown.narrow_catalog(catalog))
     }
 
-    /// The stored functions and procedures, and the sequences of an engine
-    /// that lists them, as a catalog holding nothing else, for
-    /// [`Catalog::merge`] to fold into the one already on screen, less the
-    /// schemas `shown` leaves out: one holding only a sequence would otherwise
-    /// come back through the merge.
     pub fn routines(&self, shown: &Shown) -> Result<Catalog, DbError> {
         let routines = match self {
             Self::Postgres(connection) => {
                 with_sequences(Engine::Postgres, connection.routines(), || {
                     connection.sequences()
-                })
-            }
-            Self::MySql(connection) => {
-                with_sequences(connection.engine(), connection.routines(shown), || {
-                    connection.sequences(shown)
                 })
             }
             Self::SqlServer(connection) => {
@@ -2630,47 +2127,16 @@ impl Connection {
                 })
             }
             Self::Sqlite(connection) => connection.routines(),
-            Self::Turso(connection) => connection.routines(),
-            Self::DuckDb(connection) => {
-                with_sequences(Engine::DuckDb, connection.routines(), || {
-                    connection.sequences()
-                })
-            }
-            Self::Snowflake(connection) => {
-                with_sequences(Engine::Snowflake, connection.routines(), || {
-                    connection.sequences()
-                })
-            }
-            Self::ClickHouse(_) => Ok(Catalog::default()),
-            Self::MongoDb(connection) => connection.routines(),
-            Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
+            Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_routines(routines))
     }
 
-    /// Each table's on-disk bytes and row estimate, for [`Catalog::set_sizes`]
-    /// to write onto the relations already on screen.
-    ///
-    /// Apart from [`Connection::catalog`] because on Postgres and MySQL the
-    /// numbers cost locks or opened tables, and both run it on a short-lived
-    /// connection of their own rather than behind the one every query on the
-    /// profile waits for. Engines whose catalog already carries sizes (SQL
-    /// Server's catalog views, a column Snowflake returns anyway) return none
-    /// here, as does SQLite, which keeps none.
-    ///
-    /// ponytail: Postgres still measures every relation of the database before
-    /// the schemas `shown` leaves out are dropped. The ceiling is a very large
-    /// database; the upgrade is the same per-engine push-down the catalog's.
     pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
         let sizes = match self {
             Self::Postgres(connection) => connection.sizes(),
-            Self::MySql(connection) => connection.sizes(shown),
-            Self::MongoDb(connection) => connection.sizes(),
             Self::SqlServer(_)
             | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Sizes::new()),
@@ -2678,175 +2144,72 @@ impl Connection {
         Ok(shown.narrow_sizes(sizes))
     }
 
-    /// The relations of `schema` alone, a schema the catalog listed as
-    /// [`Catalog::unread`], narrowed by `shown`'s table list for it, for
-    /// [`Catalog::read_relations`] to put in place. Only MySQL before 8.0
-    /// leaves a schema unread; every other connection answers none.
-    pub fn schema_relations(&self, schema: &str, shown: &Shown) -> Result<Catalog, DbError> {
-        let catalog = match self {
-            Self::MySql(connection) => connection.schema_relations(schema),
-            Self::Postgres(_)
-            | Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_)
-            | Self::External(_) => Ok(Catalog::default()),
-        }?;
-        Ok(shown.narrow_catalog(catalog))
+    pub fn schema_relations(&self, _schema: &str, shown: &Shown) -> Result<Catalog, DbError> {
+        Ok(shown.narrow_catalog(Catalog::default()))
     }
 
-    /// [`Self::sizes`] of the named schemas alone, server-listed names: those
-    /// a catalog with [`Catalog::unread`] schemas has read, so the numbers
-    /// never cost opening every table on the server. Only MySQL leaves a
-    /// schema unread, so only it is asked; the rest answer none.
-    pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
-        match self {
-            Self::MySql(connection) => connection.sizes_of(schemas),
-            Self::Postgres(_)
-            | Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_)
-            | Self::External(_) => Ok(Sizes::new()),
-        }
+    pub fn sizes_of(&self, _schemas: &[String]) -> Result<Sizes, DbError> {
+        Ok(Sizes::new())
     }
 
-    /// The foreign keys of other relations that point at this one, for the
-    /// arrow that opens them. Snowflake declares its keys and enforces none of
-    /// them, and its exported-keys listing is not one this has been checked
-    /// against, so it answers nothing rather than a guess.
     pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
         match self {
             Self::Postgres(connection) => connection.references(schema, relation),
-            Self::MySql(connection) => connection.references(schema, relation),
             Self::SqlServer(connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
-            Self::Turso(connection) => connection.references(schema, relation),
-            Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
-            // Nothing declares one document's field a reference to another's.
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => {
-                Ok(Vec::new())
-            }
+            Self::ClickHouse(_) | Self::Redis(_) => Ok(Vec::new()),
         }
     }
 
-    /// The databases on the server, for a profile to be moved onto one, less
-    /// those `shown` leaves out. Empty where [`Target::switches_database`] is
-    /// false.
     pub fn databases(&self, engine: Engine, shown: &Shown) -> Result<Databases, DbError> {
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
-            Self::MySql(connection) => connection.databases(),
             Self::SqlServer(connection) => connection.databases(),
-            Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
-            Self::Snowflake(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases(),
-            Self::DuckDb(connection) => connection.databases(),
-            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Ok(Databases::default()),
+            Self::Sqlite(_) | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
         Ok(shown.narrow_databases(databases))
     }
 
-    /// The databases the connections tree draws when nothing is filtered,
-    /// which the filter picker lists and a filtered catalog counts against.
-    /// Where the catalog lists databases as schemas, these are the ones
-    /// holding something it reads, the server's own left out. Elsewhere they
-    /// are every database [`Self::databases`] lists, unnarrowed.
-    ///
-    /// ponytail: where the catalog lists databases as schemas, an empty
-    /// database is not listed, since the tree draws none, so the picker's total
-    /// stays the connection row's and the database cannot be ticked before it
-    /// holds something, though a name typed in the pattern field still covers
-    /// it. The upgrade is drawing empty databases in the tree, which would
-    /// change the unfiltered count.
     pub fn catalog_databases(&self, engine: Engine) -> Result<Databases, DbError> {
         match self {
-            Self::MySql(connection) => connection.catalog_databases(),
             Self::ClickHouse(connection) => connection.catalog_databases(),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
-            | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => self.databases(engine, &Shown::everything()),
         }
     }
 
-    /// Make `schema` the first place unqualified names resolve in every
-    /// session this connection opens from here on. Never waits, so switches
-    /// made one after another are recorded in that order; the sessions
-    /// already open follow on [`Self::apply_schema`]. A no-op where
-    /// [`Target::picks_schema`] is false.
     pub fn set_schema(&self, schema: Option<&str>) {
-        match self {
-            Self::Postgres(connection) => connection.set_schema(schema),
-            Self::Snowflake(connection) => connection.set_schema(schema),
-            Self::DuckDb(connection) => connection.set_schema(schema),
-            _ => {}
+        if let Self::Postgres(connection) = self {
+            connection.set_schema(schema);
         }
     }
 
-    /// The same for the database, None for the one the connection opened,
-    /// where [`Target::switches_database_in_session`]: the schema picked in
-    /// the database left behind goes with it. A no-op elsewhere, where a
-    /// database is moved onto by connecting again.
-    pub fn set_database(&self, database: Option<&str>) {
-        if let Self::DuckDb(connection) = self {
-            connection.set_database(database);
-        }
-    }
-
-    /// Move the sessions already open onto the database and schema last
-    /// recorded by [`Self::set_database`] and [`Self::set_schema`], which may
-    /// be newer than the ones recorded when this was called. Waits for a
-    /// statement running on them to finish.
     pub fn apply_schema(&self) -> Result<(), DbError> {
         match self {
             Self::Postgres(connection) => connection.apply_schema(),
-            Self::DuckDb(connection) => connection.apply_pick(),
             _ => Ok(()),
         }
     }
 
-    /// The schema the server put the session in when it connected, before any
-    /// picked one was applied. None where it isn't asked or there was none.
     pub fn current_schema(&self) -> Option<&str> {
         match self {
             Self::Postgres(connection) => connection.current_schema(),
-            Self::DuckDb(connection) => Some(connection.current_schema()),
             Self::SqlServer(connection) => connection.current_schema(),
             _ => None,
         }
     }
 
-    /// The database a connection opens on before any picked one, where the
-    /// profile does not name it: the database a DuckDB file opens as. None
-    /// where the profile's own config says.
     pub fn current_database(&self) -> Option<&str> {
-        match self {
-            Self::DuckDb(connection) => Some(connection.current_database()),
-            _ => None,
-        }
+        None
     }
 
-    /// The database the connection is on as the server spells it, where
-    /// that can differ from the profile's: SQL Server reads a name in any
-    /// case, a login naming none lands where only the server can say, and a
-    /// Postgres service can name one the profile leaves blank.
     pub fn spelled_database(&self) -> Option<&str> {
         match self {
             Self::SqlServer(connection) => Some(connection.current_database()),
@@ -2855,43 +2218,21 @@ impl Connection {
         }
     }
 
-    /// The picked database or schema this connection could not move onto
-    /// when it opened, because it is no longer there.
     pub fn unpicked(&self) -> Option<&Unpicked> {
-        match self {
-            Self::DuckDb(connection) => connection.unpicked(),
-            _ => None,
-        }
+        None
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         match self {
             Self::Postgres(connection) => connection.structure(schema, relation),
-            Self::MySql(connection) => connection.structure(schema, relation),
             Self::SqlServer(connection) => connection.structure(schema, relation),
             Self::Sqlite(connection) => connection.structure(schema, relation),
-            Self::Turso(connection) => connection.structure(schema, relation),
-            Self::DuckDb(connection) => connection.structure(schema, relation),
-            Self::Snowflake(connection) => connection.structure(schema, relation),
             Self::ClickHouse(connection) => connection.structure(schema, relation),
-            Self::MongoDb(connection) => connection.structure(schema, relation),
             Self::Redis(connection) => connection.structure(schema, relation),
             Self::External(connection) => connection.structure(schema, relation),
         }
     }
 
-    /// The tables and foreign keys of `schemas` in bulk, for the ER diagram:
-    /// a few catalog statements for whole schemas rather than
-    /// [`Connection::structure`]'s several per relation. Run it on a
-    /// connection from [`Connection::apart`], so it never queues behind the
-    /// profile's statements, and so a [`Connection::cancel`] on that
-    /// connection stops nothing but this read.
-    ///
-    /// A schema named more than once is read once, where it was first named,
-    /// and [`SchemaGraph::schemas`] is that list: read twice, its columns and
-    /// key pairs would arrive twice and no single-column key would be unique.
-    ///
-    /// Asked only where [`Target::draws_diagrams`].
     pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
         for schema in schemas {
@@ -2907,85 +2248,57 @@ impl Connection {
         let schemas = distinct.as_slice();
         match self {
             Self::Postgres(connection) => connection.schema_graph(schemas),
-            Self::MySql(connection) => connection.schema_graph(schemas),
             Self::SqlServer(connection) => connection.schema_graph(schemas),
             Self::Sqlite(connection) => connection.schema_graph(schemas),
-            Self::Turso(connection) => connection.schema_graph(schemas),
-            Self::DuckDb(connection) => connection.schema_graph(schemas),
-            Self::Snowflake(connection) => connection.schema_graph(schemas),
-            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
+            Self::ClickHouse(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
 
-    /// The server's logins and roles and who belongs to whom. Asked only
-    /// where [`Target::manages_roles`] or the target lists roles, on a
-    /// connection from [`Connection::apart`]. A login that may not list
-    /// accounts gets [`roles::Roles::denied`], not an error.
     pub fn roles(&self) -> Result<roles::Roles, DbError> {
         match self {
             Self::Postgres(connection) => connection.roles(),
-            Self::MySql(connection) => connection.roles(),
             _ => Err(plain_error("This connection lists no roles.".into())),
         }
     }
 
-    /// Who holds which privilege on the relation or sequence `schema.name`.
     pub fn object_grants(&self, schema: &str, name: &str) -> Result<roles::ObjectGrants, DbError> {
         match self {
             Self::Postgres(connection) => connection.object_grants(schema, name),
-            Self::MySql(connection) => connection.object_grants(schema, name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
     }
 
-    /// What the role `name` can reach in the connection's database; on
-    /// MySQL and MariaDB, in every database, whose name each entry carries.
     pub fn role_reach(&self, name: &str) -> Result<roles::Reach, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_reach(name),
-            Self::MySql(connection) => connection.role_reach(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
     }
 
-    /// What the role `name` holds on every database of the server, read in
-    /// the connection's own: the catalogs it reads are shared. On MySQL and
-    /// MariaDB it says what is inside each database too
-    /// ([`roles::DatabaseAccess::inside`]).
     pub fn role_access(&self, name: &str) -> Result<roles::RoleAccess, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_access(name),
-            Self::MySql(connection) => connection.role_access(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
     }
 
-    /// What the role `name` holds on the schemas and relations of the
-    /// connection's database. Postgres only: MySQL's comes with
-    /// [`Self::role_access`].
     pub fn role_grants(&self, name: &str) -> Result<roles::RoleGrants, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_grants(name),
-            Self::MySql(connection) => connection.role_grants(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
     }
 
-    /// The audit lists of the Users and roles tab's Reports.
     pub fn role_reports(&self, roles: &roles::Roles) -> Result<roles::Reports, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_reports(roles),
-            Self::MySql(connection) => connection.role_reports(roles),
             _ => Err(plain_error("This connection lists no roles.".into())),
         }
     }
 
-    /// Whether [`Self::schema_graph`] answers on this connection: what
-    /// `target`, the profile's, says for a built-in driver, and for a plugin
-    /// whether it offered `graph` when it opened, which `target` cannot know.
     pub fn draws_diagrams(&self, target: Target) -> bool {
         match self {
             Self::External(connection) => connection.draws_diagrams(),
@@ -2993,21 +2306,12 @@ impl Connection {
         }
     }
 
-    /// The statements that would create this relation, for the clipboard:
-    /// nothing dbdelve does runs them. The server's own rendering wherever it
-    /// has one; Postgres and SQL Server tables are written back out of their
-    /// structure ([`create_table`]).
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
         match self {
             Self::Postgres(connection) => connection.ddl(schema, relation, kind),
-            Self::MySql(connection) => connection.ddl(schema, relation),
             Self::SqlServer(connection) => connection.ddl(schema, relation, kind),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
-            Self::Turso(connection) => connection.ddl(schema, relation),
-            Self::DuckDb(connection) => connection.ddl(schema, relation),
-            Self::Snowflake(connection) => connection.ddl(schema, relation, kind),
             Self::ClickHouse(connection) => connection.ddl(schema, relation, kind),
-            Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
             Self::External(_) => Err(plain_error(
                 "Copy DDL is not offered through a plugin driver.".into(),
@@ -3015,25 +2319,13 @@ impl Connection {
         }
     }
 
-    /// The statement that would create the sequence `schema.name`, for
-    /// reading: nothing dbdelve does runs it, and no current value is read.
-    /// Apart from [`Self::ddl`], which takes a [`RelationKind`] a sequence is
-    /// not.
     pub fn sequence_ddl(&self, schema: &str, name: &str) -> Result<String, DbError> {
         match self {
             Self::Postgres(connection) => connection.sequence_ddl(schema, name),
-            Self::MySql(connection) => connection.sequence_ddl(schema, name),
             Self::SqlServer(connection) => connection.sequence_ddl(schema, name),
-            Self::DuckDb(connection) => connection.sequence_ddl(schema, name),
-            Self::Snowflake(connection) => connection.sequence_ddl(schema, name),
-            Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_)
-            | Self::External(_) => Err(plain_error(
-                "This connection lists no sequences to show a definition of.".into(),
-            )),
+            Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => Err(
+                plain_error("This connection lists no sequences to show a definition of.".into()),
+            ),
         }
     }
 
@@ -3092,10 +2384,7 @@ impl Connection {
     /// a query already returning gigabytes is past the point where stopping the
     /// server helps.
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
-        let stops_alongside = !matches!(
-            self,
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::External(_)
-        );
+        let stops_alongside = !matches!(self, Self::ClickHouse(_) | Self::External(_));
         if let Some(Some(sent)) = cancel.stop_alongside(|alongside| {
             stops_alongside.then(|| {
                 alongside
@@ -3108,75 +2397,31 @@ impl Connection {
         }
         match self {
             Self::Postgres(connection) => connection.cancel(),
-            Self::MySql(connection) => connection.cancel(),
             Self::SqlServer(connection) => connection.cancel(),
             Self::Sqlite(connection) => connection.cancel(),
-            Self::Turso(connection) => connection.cancel(),
-            Self::DuckDb(connection) => connection.cancel(),
-            Self::Snowflake(connection) => connection.cancel(cancel),
             Self::ClickHouse(connection) => connection.cancel(cancel),
-            Self::MongoDb(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
             Self::External(connection) => connection.cancel(cancel),
         }
     }
 
-    /// Whether the session behind a failed statement is gone, so nothing sent
-    /// on it again can succeed. Asked only after a failure.
-    ///
-    /// Only the engines with one long-lived session can lose it: SQL Server
-    /// reconnects inside its next run, MongoDB's driver redials from its pool,
-    /// Snowflake speaks HTTP, and a SQLite file has no socket. A plugin's is
-    /// lost with its process, or when it says its session is.
     pub fn is_lost(&self) -> bool {
         match self {
             Self::Postgres(connection) => connection.is_lost(),
-            Self::MySql(connection) => connection.is_lost(),
             Self::External(connection) => connection.is_lost(),
-            Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::Redis(_) => false,
+            Self::SqlServer(_) | Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) => false,
         }
     }
 
-    /// One round trip on this session, so an idle cut-off between here and the
-    /// server does not close it. Returns at once, sending nothing, when a
-    /// statement holds the session, and is a no-op on an engine with no
-    /// long-lived session to keep (`Target::keeps_alive`). The error is a
-    /// session that did not answer.
-    ///
-    /// `idle` is asked once a session that runs a statement to answer is
-    /// held: one a transaction was opened on since the round was set is left
-    /// alone. MySQL's ping and Redis's are no statement and take no snapshot.
     pub fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
         match self {
             Self::Postgres(connection) => connection.ping(idle),
-            Self::MySql(connection) => connection.ping(),
             Self::SqlServer(connection) => connection.ping(idle),
             Self::Redis(connection) => connection.ping(),
-            Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::DuckDb(_)
-            | Self::Snowflake(_)
-            | Self::ClickHouse(_)
-            | Self::MongoDb(_)
-            | Self::External(_) => Ok(()),
+            Self::Sqlite(_) | Self::ClickHouse(_) | Self::External(_) => Ok(()),
         }
     }
 
-    /// Ask the server to hold this session to reads, or let go of that hold.
-    ///
-    /// Defence in depth, not a privilege boundary: this is a session setting,
-    /// the same user can flip it back with a statement of their own, and it is
-    /// only ever sent from inside dbdelve. A role without write grants is the
-    /// only thing that actually stops a write -- this exists so a bug in
-    /// `sql::gate` (src/sql.rs:1268), the real boundary, is not the only thing
-    /// standing between Read-only and a write reaching the server.
     pub fn set_read_only(&self, read_only: bool) -> Result<(), DbError> {
         match self {
             Self::ClickHouse(connection) => return connection.set_read_only(read_only),
@@ -3185,14 +2430,9 @@ impl Connection {
         }
         let engine = match self {
             Self::Postgres(_) => Engine::Postgres,
-            Self::MySql(connection) => connection.engine(),
             Self::SqlServer(_) => Engine::SqlServer,
             Self::Sqlite(_) => Engine::Sqlite,
-            Self::Turso(_) => Engine::Turso,
-            Self::DuckDb(_) => Engine::DuckDb,
-            Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
-            Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(connection) => connection.speaks(),
         };
@@ -3202,10 +2442,8 @@ impl Connection {
         self.query(statement, &CancelToken::default(), Fetch::default())?;
         // Every session the driver opens or resets from here on takes it
         // before the startup script replays.
-        match self {
-            Self::Postgres(connection) => connection.remember_hold(read_only),
-            Self::MySql(connection) => connection.remember_hold(read_only),
-            _ => {}
+        if let Self::Postgres(connection) = self {
+            connection.remember_hold(read_only);
         }
         Ok(())
     }
@@ -3321,7 +2559,7 @@ pub const MISSING: &str = "missing";
 /// The tag [`QueryResult::cell_types`] holds for `name`, for a snapshot read
 /// back from disk; `None` for a name no engine gives.
 pub fn cell_type(name: &str) -> Option<&'static str> {
-    mongo::cell_type(name).or_else(|| crate::redis_cmd::edit::cell_type(name))
+    crate::redis_cmd::edit::cell_type(name)
 }
 
 /// A cell value, already formatted by the server. `None` is SQL NULL, which is
@@ -3329,20 +2567,16 @@ pub fn cell_type(name: &str) -> Option<&'static str> {
 pub type Cell = Option<String>;
 
 #[derive(Clone, Copy)]
-pub(crate) enum JsonType<'a> {
+pub(crate) enum JsonType {
     Text,
     Boolean,
     Number,
     Raw,
-    Mongo(&'a str),
 }
 
-impl JsonType<'_> {
+impl JsonType {
     pub(crate) fn cell<'a>(self, text: &'a str) -> JsonCell<'a> {
         match self {
-            Self::Mongo(tag) => {
-                return mongo::json_cell(text, tag).map_or(JsonCell::Text(text), JsonCell::Value);
-            }
             Self::Boolean => {
                 if text == "1"
                     || text.eq_ignore_ascii_case("t")
@@ -4069,35 +3303,6 @@ pub enum Stopped {
     Cancelled,
 }
 
-/// The statements a file opens and closes with to write rows past the
-/// foreign keys, on an engine whose schema export turns its checks off
-/// ([`ForeignKeyReplay::ChecksOff`]). The pair saves and restores the
-/// session's own setting, so a session that had checks off is not left with
-/// them on.
-pub fn checks_off(engine: Engine) -> Option<(&'static str, &'static str)> {
-    match engine {
-        Engine::MySql | Engine::MariaDb => Some((
-            "SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0;",
-            "SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;",
-        )),
-        _ => None,
-    }
-}
-
-/// How many of a failed statement's own writes stay applied: the documents an
-/// ordered `insertMany` wrote ahead of the one that failed. Every other engine
-/// undoes the whole statement.
-pub fn applied(engine: Engine, error: &DbError) -> u64 {
-    match engine {
-        Engine::MongoDb => error
-            .message
-            .rsplit_once(mongo::APPLIED)
-            .and_then(|(_, n)| n.strip_suffix('.')?.parse().ok())
-            .unwrap_or(0),
-        _ => 0,
-    }
-}
-
 /// How a user statement's rows are taken: how many are kept, where they go as
 /// they arrive, and whether the statement may be stopped once there are
 /// enough of them.
@@ -4561,12 +3766,6 @@ pub(crate) enum ApplyStage {
     Confirm(usize),
     ReadBack(usize),
     Commit,
-    /// MongoDB: write `step` was sent and nothing came back to say whether it
-    /// applied: the connection failed, or a Cancel or the statement timeout
-    /// stopped it on its way.
-    Unanswered(usize),
-    /// MongoDB: write `step` applied, and its write concern failed.
-    Concern(usize),
 }
 
 /// How a row differs from the row as it was fetched.
@@ -4985,7 +4184,6 @@ fn moved_under(
             }
         }
         match rewrites::probe(engine, &later, &earlier) {
-            rewrites::Probe::Never => {}
             rewrites::Probe::Unknown => return Some(refused()),
             rewrites::Probe::Ask(read) => match send(&read, Sending::Catalog) {
                 Ok(found) if found.rows.is_empty() => {}
@@ -5535,29 +4733,17 @@ fn read_only_statement(engine: Engine, read_only: bool) -> Option<&'static str> 
         (ReadOnlySession::DefaultTransaction, false) => {
             Some("SET default_transaction_read_only = off")
         }
-        (ReadOnlySession::SessionTransaction, true) => Some("SET SESSION TRANSACTION READ ONLY"),
-        (ReadOnlySession::SessionTransaction, false) => Some("SET SESSION TRANSACTION READ WRITE"),
-        // MongoDB and Redis land here too: no session setting holds a client
-        // to reads; the classifier is the boundary there.
         (ReadOnlySession::None, _) => None,
         // Carried by each request's settings, not set on the session.
         (ReadOnlySession::PerRequest, _) => None,
     }
 }
 
-/// The statement that sets this session's time zone, or `None` where the
-/// engine has no session statement for it: ClickHouse sends the zone as a
-/// setting on each request instead, and the rest take none from a profile.
-///
-/// `zone` has passed [`check_time_zone`] -- the form and the restore both ask
-/// it -- and is quoted here as well, so a zone that slipped past still cannot
-/// end the literal.
 fn time_zone_statement(engine: Engine, zone: &str) -> Option<String> {
     let spec = engine.spec();
     let literal = spec.quote_literal(zone);
     match spec.sql.session_time_zone {
         SessionTimeZone::SetTimeZone => Some(format!("SET TIME ZONE {literal}")),
-        SessionTimeZone::TimeZoneVariable => Some(format!("SET time_zone = {literal}")),
         SessionTimeZone::None | SessionTimeZone::RequestSetting => None,
     }
 }
@@ -5761,22 +4947,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_mysql_and_mariadb_commit_an_open_transaction_at_a_begin() {
-        for engine in [Engine::MySql, Engine::MariaDb] {
-            assert!(engine.begin_ends_open_transaction(), "{engine:?}");
-        }
-        for engine in [
-            Engine::Postgres,
-            Engine::Sqlite,
-            Engine::Turso,
-            Engine::DuckDb,
-            Engine::SqlServer,
-        ] {
-            assert!(!engine.begin_ends_open_transaction(), "{engine:?}");
-        }
-    }
-
-    #[test]
     fn only_sqlite_keeps_a_transaction_whose_end_failed_and_not_when_none_was_active() {
         assert!(Engine::Sqlite.failed_end_keeps_transaction("database is locked"));
         assert!(
@@ -5787,15 +4957,7 @@ mod tests {
             !Engine::Sqlite
                 .failed_end_keeps_transaction("cannot rollback - no transaction is active")
         );
-        for engine in [
-            Engine::Postgres,
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::Turso,
-            Engine::DuckDb,
-            Engine::SqlServer,
-            Engine::Snowflake,
-        ] {
+        for engine in [Engine::Postgres, Engine::SqlServer, Engine::ClickHouse] {
             assert!(
                 !engine.failed_end_keeps_transaction("could not commit"),
                 "{engine:?}"
@@ -6236,13 +5398,7 @@ mod tests {
                 engine.verifies_applies(),
                 matches!(
                     engine,
-                    Engine::Sqlite
-                        | Engine::DuckDb
-                        | Engine::Postgres
-                        | Engine::MySql
-                        | Engine::MariaDb
-                        | Engine::SqlServer
-                        | Engine::MongoDb
+                    Engine::Sqlite | Engine::Postgres | Engine::SqlServer
                 ),
                 "{engine:?}"
             );
@@ -6451,35 +5607,16 @@ mod tests {
         };
         assert_eq!(
             listed(
-                Engine::MySql,
-                &["app", "information_schema", "mysql", "orders", "sys"]
-            ),
-            ["app", "orders", "information_schema", "mysql", "sys"]
-        );
-        assert_eq!(
-            listed(
                 Engine::SqlServer,
                 &["master", "model", "msdb", "sales", "tempdb"]
             ),
             ["sales", "master", "model", "msdb", "tempdb"]
-        );
-        assert_eq!(
-            listed(Engine::MongoDb, &["admin", "config", "local", "shop"]),
-            ["shop", "admin", "config", "local"]
         );
         // `postgres` is a database people work in.
         assert_eq!(
             listed(Engine::Postgres, &["app", "postgres", "zeta"]),
             ["app", "postgres", "zeta"]
         );
-        assert_eq!(
-            listed(
-                Engine::Snowflake,
-                &["ANALYTICS", "SNOWFLAKE", "SNOWFLAKE_SAMPLE_DATA"]
-            ),
-            ["ANALYTICS", "SNOWFLAKE_SAMPLE_DATA", "SNOWFLAKE"]
-        );
-        assert!(Engine::MariaDb.is_system_database("performance_schema"));
         assert!(!Engine::Postgres.is_system_database("mysql"));
         assert!(!Engine::Redis.is_system_database("db0"));
     }
@@ -6487,21 +5624,15 @@ mod tests {
     #[test]
     fn every_engine_answers_the_import_questions() {
         use Engine::*;
-        for (engine, yes, skips, begin, new_fields) in [
-            (Postgres, "true", true, Ok("BEGIN"), false),
-            (MySql, "1", true, Ok("BEGIN"), false),
-            (MariaDb, "1", true, Ok("BEGIN"), false),
-            (Sqlite, "1", true, Ok("BEGIN"), false),
-            (Turso, "1", true, Ok("BEGIN"), false),
-            (DuckDb, "true", true, Ok("BEGIN"), false),
-            (SqlServer, "1", false, Ok("BEGIN TRANSACTION"), false),
-            (Snowflake, "true", false, Err(()), false),
-            (MongoDb, "true", false, Err(()), true),
+        for (engine, yes, skips, begin) in [
+            (Postgres, "true", true, Ok("BEGIN")),
+            (Sqlite, "1", true, Ok("BEGIN")),
+            (SqlServer, "1", false, Ok("BEGIN TRANSACTION")),
+            (ClickHouse, "true", false, Err(())),
         ] {
             assert_eq!(engine.boolean_literal(true), yes);
             assert_eq!(engine.skips_duplicates(), skips);
             assert_eq!(engine.all_or_nothing().map_err(|_| ()), begin);
-            assert_eq!(engine.takes_new_fields(), new_fields);
         }
     }
 
@@ -6550,10 +5681,7 @@ mod tests {
         let reset = format!("{} The connection was reset.", mssql::CANCELLED);
         for (engine, words) in [
             (Engine::Postgres, "canceling statement due to user request"),
-            (Engine::MySql, "Query execution was interrupted"),
-            (Engine::MariaDb, "Query execution was interrupted"),
             (Engine::Sqlite, "interrupted"),
-            (Engine::Snowflake, "SQL execution canceled"),
             (Engine::SqlServer, reset.as_str()),
         ] {
             assert!(
@@ -6570,23 +5698,6 @@ mod tests {
             Target::built_in(Engine::SqlServer),
             &error("The statement finished, but Cancel arrived after that.")
         ));
-        assert!(!is_cancel(
-            Target::built_in(Engine::MariaDb),
-            &error("Query execution was interrupted (max_statement_time exceeded)")
-        ));
-    }
-
-    #[test]
-    fn a_partly_applied_insert_many_says_how_many_writes_it_kept() {
-        let error = |message: String| DbError {
-            message,
-            position: None,
-        };
-        let duplicate = "E11000 duplicate key error";
-        let partly = error(format!("{duplicate}{}299.", mongo::APPLIED));
-        assert_eq!(applied(Engine::MongoDb, &partly), 299);
-        assert_eq!(applied(Engine::MongoDb, &error(duplicate.into())), 0);
-        assert_eq!(applied(Engine::Postgres, &partly), 0);
     }
 
     #[test]
@@ -6598,7 +5709,6 @@ mod tests {
             let name = engine.syntax().highlighter();
             assert_ne!(Language::from_str(name), Language::Plain, "{name}");
         }
-        assert_eq!(Engine::MongoDb.syntax(), Syntax::Mongo);
         assert_eq!(Engine::SqlServer.syntax(), Syntax::Sql);
     }
 
@@ -6616,7 +5726,7 @@ mod tests {
     }
 
     #[test]
-    fn new_row_is_withheld_only_from_a_mongo_view() {
+    fn every_built_in_engine_takes_inserts_and_sql_engines_take_imports() {
         // Generic SQL is left out: it has no abilities of its own, since a
         // plugin target forces every write off.
         for engine in Target::tiles(&[]).map(|target| target.engine) {
@@ -6624,9 +5734,8 @@ mod tests {
                 Target::built_in(engine).takes_inserts(RelationKind::Table),
                 "{engine:?}"
             );
-            assert_eq!(
+            assert!(
                 Target::built_in(engine).takes_inserts(RelationKind::View),
-                engine != Engine::MongoDb,
                 "{engine:?}"
             );
             assert_eq!(
@@ -6640,8 +5749,7 @@ mod tests {
     #[test]
     fn an_emptied_new_row_field_is_sent_only_where_the_engine_writes_one() {
         for engine in Target::tiles(&[]).map(|target| target.engine) {
-            let sends = engine.new_row_sends_empty("name");
-            assert_eq!(sends, engine != Engine::MongoDb, "{engine:?}");
+            assert!(engine.new_row_sends_empty("name"), "{engine:?}");
         }
         assert!(Engine::Redis.new_row_sends_empty("value"));
         assert!(Engine::Redis.new_row_sends_empty("member"));
@@ -6744,12 +5852,6 @@ mod tests {
             }
         );
 
-        assert_eq!(
-            ConnectionConfig::from_url("mongodb://db.example.test/dbdelve")
-                .unwrap()
-                .engine(),
-            Engine::MongoDb
-        );
         // Named, not merely rejected: "invalid URL" leaves the user guessing
         // which part of it dbdelve objected to.
         let error = ConnectionConfig::from_url("cassandra://db.example.test/ks").unwrap_err();
@@ -6840,7 +5942,9 @@ mod tests {
                 ..SshTunnel::default()
             })
         })));
-        assert!(stored.needs_reconnect(&ConnectionConfig::MySql(stored.server().unwrap().clone())));
+        assert!(stored.needs_reconnect(&ConnectionConfig::ClickHouse(
+            stored.server().unwrap().clone()
+        )));
         assert!(stored.needs_reconnect(&ConnectionConfig::Sqlite {
             path: "/tmp/dbdelve.db".into(),
             statement_timeout: 0
@@ -6934,7 +6038,9 @@ mod tests {
                 attempt: None,
             })
         })));
-        assert!(stored.retargets(&ConnectionConfig::MySql(stored.server().unwrap().clone())));
+        assert!(stored.retargets(&ConnectionConfig::ClickHouse(
+            stored.server().unwrap().clone()
+        )));
 
         let tunnelled = edited(|server| {
             server.ssh = Some(SshTunnel {
@@ -6957,33 +6063,6 @@ mod tests {
         };
         assert!(!file("/tmp/a.db", 0).retargets(&file("/tmp/a.db", 30)));
         assert!(file("/tmp/a.db", 0).retargets(&file("/tmp/b.db", 0)));
-        assert!(file("/tmp/a.db", 0).retargets(&ConnectionConfig::Turso {
-            path: "/tmp/a.db".into(),
-            statement_timeout: 0
-        }));
-    }
-
-    #[test]
-    fn a_mongo_option_retargets_only_when_it_picks_the_servers() {
-        let with = |options: &str| {
-            ConnectionConfig::MongoDb(MongoConfig {
-                server: ServerConfig {
-                    host: "db.example.test".into(),
-                    database: "app".into(),
-                    ..ServerConfig::default()
-                },
-                srv: false,
-                options: options.into(),
-                login_database: None,
-            })
-        };
-        let stored = with("replicaSet=rs0&connectTimeoutMS=1000");
-
-        assert!(!stored.retargets(&with("connectTimeoutMS=5000&replicaSet=rs0")));
-        assert!(!stored.retargets(&with("replicaSet=rs0&appName=report")));
-        assert!(stored.retargets(&with("replicaSet=rs1&connectTimeoutMS=1000")));
-        assert!(stored.retargets(&with("replicaSet=rs0&authSource=admin")));
-        assert!(stored.retargets(&with("replicaSet=rs0&directConnection=true")));
     }
 
     #[test]
@@ -6993,7 +6072,7 @@ mod tests {
             passphrase: "correct horse".into(),
             ..SshTunnel::default()
         };
-        let config = ConnectionConfig::MySql(ServerConfig {
+        let config = ConnectionConfig::ClickHouse(ServerConfig {
             ssm: None,
             ssh: Some(tunnel),
             ..ServerConfig::default()
@@ -7007,7 +6086,7 @@ mod tests {
     #[test]
     fn an_edit_reconnects_for_a_typed_key_passphrase_but_not_a_blank_one() {
         let tunnelled = |passphrase: &str| {
-            ConnectionConfig::MySql(ServerConfig {
+            ConnectionConfig::ClickHouse(ServerConfig {
                 host: "db.internal".into(),
                 ssm: None,
                 ssh: Some(SshTunnel {
@@ -7026,12 +6105,9 @@ mod tests {
 
     #[test]
     fn only_the_engine_with_an_implicit_transaction_needs_no_brackets() {
-        // Postgres runs one submission as one transaction; the other two commit
-        // each statement on its own and have to be told. `BEGIN` rather than
-        // MySQL's own `START TRANSACTION` because the brackets are read back by
-        // `sql::is_generated_write`, whose grammar knows only the first.
+        // Postgres runs one submission as one transaction; the others commit
+        // each statement on its own and have to be told.
         assert_eq!(Engine::Postgres.transaction_start(), None);
-        assert_eq!(Engine::MySql.transaction_start(), Some("BEGIN"));
         assert_eq!(Engine::Sqlite.transaction_start(), Some("BEGIN"));
         assert_eq!(
             Engine::SqlServer.transaction_start(),
@@ -7052,11 +6128,14 @@ mod tests {
             Engine::Sqlite.quote_identifier("odd\"name"),
             "\"odd\"\"name\""
         );
-        assert_eq!(Engine::MySql.quote_identifier("odd`name"), "`odd``name`");
+        assert_eq!(
+            Engine::ClickHouse.quote_identifier("odd`name"),
+            "`odd``name`"
+        );
 
         for engine in Engine::ALL
             .into_iter()
-            .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
+            .filter(|e| !matches!(e, Engine::SqlServer | Engine::Redis))
         {
             assert_eq!(
                 engine.quote_literal("odd'value"),
@@ -7069,11 +6148,10 @@ mod tests {
         assert_eq!(Engine::Redis.quote_identifier("user:1"), "user:1");
         assert_eq!(Engine::Redis.unquote_identifier("\"a key\""), "a key");
 
-        // Only MySQL reads a backslash as an escape, so only MySQL has to
-        // double one. Getting this wrong is how a trailing backslash turns the
-        // closing quote into an escaped one and swallows the rest of the
-        // statement.
-        assert_eq!(Engine::MySql.quote_literal(r"back\slash"), r"'back\\slash'");
+        assert_eq!(
+            Engine::ClickHouse.quote_literal(r"back\slash"),
+            r"'back\\slash'"
+        );
         assert_eq!(
             Engine::Postgres.quote_literal(r"back\slash"),
             r"'back\slash'"
@@ -7085,42 +6163,13 @@ mod tests {
             "\"odd\"\"schema\".\"table\""
         );
         assert_eq!(
-            Engine::MySql.qualified("dbdelve_dev", "table"),
+            Engine::ClickHouse.qualified("dbdelve_dev", "table"),
             "`dbdelve_dev`.`table`"
         );
     }
 
     #[test]
-    fn snowflake_quotes_the_standard_way_and_doubles_a_backslash() {
-        // A quoted name is read exactly where a bare one is folded to upper
-        // case, so the double quote is what makes the catalog's spelling the
-        // one the server looks up.
-        assert_eq!(
-            Engine::Snowflake.quote_identifier("odd\"name"),
-            "\"odd\"\"name\""
-        );
-        // A backslash is an escape in a Snowflake string, as in MySQL. Left
-        // single, a trailing one swallows the closing quote.
-        assert_eq!(
-            Engine::Snowflake.quote_literal(r"back\slash"),
-            r"'back\\slash'"
-        );
-        assert_eq!(
-            Engine::Snowflake.qualified("PUBLIC", "ORDERS"),
-            "\"PUBLIC\".\"ORDERS\""
-        );
-    }
-
-    #[test]
     fn a_name_is_left_bare_only_in_the_case_its_server_folds_a_bare_one_to() {
-        assert_eq!(
-            Engine::Snowflake.quote_identifier_if_needed("EVENTS"),
-            "EVENTS"
-        );
-        assert_eq!(
-            Engine::Snowflake.quote_identifier_if_needed("events"),
-            "\"events\""
-        );
         assert_eq!(
             Engine::Postgres.quote_identifier_if_needed("events"),
             "events"
@@ -7263,15 +6312,9 @@ mod tests {
         let hi = b"hi\xff\x00";
         for (engine, literal, empty) in [
             (Engine::Postgres, Some(r"E'\\x6869FF00'"), Some(r"E'\\x'")),
-            (Engine::MySql, Some("X'6869FF00'"), Some("X''")),
-            (Engine::MariaDb, Some("X'6869FF00'"), Some("X''")),
             (Engine::Sqlite, Some("X'6869FF00'"), Some("X''")),
-            (Engine::Turso, Some("X'6869FF00'"), Some("X''")),
             (Engine::SqlServer, Some("0x6869FF00"), None),
-            (Engine::DuckDb, None, None),
-            (Engine::Snowflake, None, None),
             (Engine::ClickHouse, None, None),
-            (Engine::MongoDb, None, None),
             (Engine::Redis, None, None),
             (Engine::Generic, None, None),
         ] {
@@ -7299,14 +6342,9 @@ mod tests {
         let dead = b"\xde\xad\xbe\xef".to_vec();
         for (engine, empty, upper, lower) in [
             (Engine::Postgres, "\\x", "\\xDEADBEEF", "\\xdeadbeef"),
-            (Engine::MySql, "0x", "0xDEADBEEF", "0xdeadbeef"),
-            (Engine::MariaDb, "0x", "0xDEADBEEF", "0xdeadbeef"),
             (Engine::SqlServer, "0x", "0xDEADBEEF", "0xdeadbeef"),
             (Engine::Generic, "0x", "0xDEADBEEF", "0xdeadbeef"),
             (Engine::Sqlite, "x''", "x'DEADBEEF'", "x'deadbeef'"),
-            (Engine::Turso, "x''", "x'DEADBEEF'", "x'deadbeef'"),
-            (Engine::DuckDb, "", "DEADBEEF", "deadbeef"),
-            (Engine::Snowflake, "", "DEADBEEF", "deadbeef"),
         ] {
             assert_eq!(engine.bytes_of(empty, 64), Some(Vec::new()), "{engine:?}");
             assert_eq!(engine.bytes_of(upper, 64), Some(dead.clone()), "{engine:?}");
@@ -7325,15 +6363,11 @@ mod tests {
                 );
             }
         }
-        // A plugin writes bytes as any plugin does, whatever dialect it
-        // speaks, bare hex's among them.
-        for engine in [Engine::Postgres, Engine::DuckDb, Engine::Snowflake] {
-            assert_eq!(
-                engine.bytes_of("0x6869", 64),
-                Some(b"hi".to_vec()),
-                "{engine:?}"
-            );
-        }
+        // A plugin writes bytes as any plugin does, whatever dialect it speaks.
+        assert_eq!(
+            Engine::Postgres.bytes_of("0x6869", 64),
+            Some(b"hi".to_vec())
+        );
         assert_eq!(Engine::Sqlite.bytes_of("x'", 64), None);
         // Past the part read, the shape of the whole value still counts.
         let long = "41".repeat(2000);
@@ -7345,28 +6379,6 @@ mod tests {
         );
 
         assert!(Engine::Postgres.shows_bytes_as_hex());
-
-        let mongo = Engine::MongoDb;
-        assert!(!mongo.shows_bytes_as_hex());
-        assert_eq!(
-            mongo.bytes_of("BinData(0, '3q2+7w==')", 64),
-            Some(dead.clone())
-        );
-        assert_eq!(mongo.bytes_of("BinData(5, '')", 64), Some(Vec::new()));
-        assert_eq!(
-            mongo.bytes_of("BinData(0, '3q2+7w==')", 3),
-            Some(dead[..3].to_vec())
-        );
-        for not_bytes in [
-            "BinData(0, '3q2+7w=')",
-            "BinData(0, '3q2+7w=*')",
-            "BinData(x, '3q2+7w==')",
-            "BinData(0, '3q2+7w==",
-            // A UUID is shown as one, not as its bytes.
-            "0e5c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b",
-        ] {
-            assert_eq!(mongo.bytes_of(not_bytes, 64), None, "{not_bytes}");
-        }
     }
 
     #[test]
@@ -7446,23 +6458,6 @@ mod tests {
     }
 
     #[test]
-    fn mariadb_is_its_own_engine_and_a_mysql_profile_stays_mysql() {
-        let config = ConnectionConfig::from_url("mariadb://someone@db.example.test/app").unwrap();
-        assert_eq!(config.engine(), Engine::MariaDb);
-        assert_eq!(Engine::parse("mysql"), Ok(Engine::MySql));
-        assert_eq!(
-            Engine::MariaDb.explain_prefix(ExplainMode::Plan),
-            Some("EXPLAIN ")
-        );
-        assert_eq!(
-            Engine::MariaDb.explain_prefix(ExplainMode::Analyze),
-            Some("ANALYZE ")
-        );
-        assert_eq!(Engine::MariaDb.quote_identifier("a`b"), "`a``b`");
-        assert!(Engine::MariaDb.holds_read_only());
-    }
-
-    #[test]
     fn clickhouse_plans_a_copy_and_has_nothing_to_analyze() {
         assert_eq!(
             Engine::ClickHouse.explain(ExplainMode::Plan, "SELECT 1"),
@@ -7476,29 +6471,6 @@ mod tests {
             Engine::ClickHouse.explain(ExplainMode::Analyze, "SELECT 1"),
             None
         );
-    }
-
-    #[test]
-    fn mongodb_explains_by_suffix_and_the_sql_engines_by_prefix() {
-        for mode in ExplainMode::ALL {
-            assert_eq!(Engine::MongoDb.explain_prefix(mode), Some(""));
-            assert_eq!(Engine::Postgres.explain_suffix(mode), "");
-        }
-        assert_eq!(
-            Engine::MongoDb.explain_suffix(ExplainMode::Plan),
-            r#".explain("queryPlanner")"#
-        );
-        assert_eq!(
-            Engine::MongoDb.explain_suffix(ExplainMode::Analyze),
-            r#".explain("executionStats")"#
-        );
-    }
-
-    #[test]
-    fn snowflake_is_stored_under_its_own_name_and_has_no_url() {
-        assert_eq!(Engine::parse("snowflake"), Ok(Engine::Snowflake));
-        assert_eq!(Engine::Snowflake.as_str(), "snowflake");
-        assert!(ConnectionConfig::from_url("snowflake://account/db").is_err());
     }
 
     #[test]
@@ -7518,16 +6490,6 @@ mod tests {
             Some(Engine::SqlServer)
         );
         assert_eq!(Engine::from_dbms_name("DB2/LINUXX8664"), None);
-    }
-
-    #[test]
-    fn snowflake_offers_no_explain_and_sets_nothing_for_read_only() {
-        for mode in ExplainMode::ALL {
-            assert_eq!(Engine::Snowflake.explain_prefix(mode), None);
-        }
-        // There is no session for a setting to live on.
-        assert_eq!(read_only_statement(Engine::Snowflake, true), None);
-        assert_eq!(read_only_statement(Engine::Snowflake, false), None);
     }
 
     #[test]
@@ -7605,7 +6567,7 @@ mod tests {
         read.sequences = vec!["a".to_string(), "b".to_string()];
         let mut other = schema("other", &[], &[]);
         other.sequences = vec!["n".to_string()];
-        let second = with_sequences(Engine::DuckDb, routines, || {
+        let second = with_sequences(Engine::Postgres, routines, || {
             Ok(Catalog {
                 schemas: vec![read, other],
                 database: None,
@@ -7628,7 +6590,7 @@ mod tests {
             database: None,
             ..Default::default()
         });
-        let second = with_sequences(Engine::DuckDb, routines, || {
+        let second = with_sequences(Engine::Postgres, routines, || {
             Err(plain_error("no sequence catalog".to_string()))
         })
         .expect("the routines survive a failed sequence read");
@@ -7657,14 +6619,7 @@ mod tests {
             executable: "dbdelve-odbc".into(),
         }));
         for engine in Engine::ALL {
-            let lists = matches!(
-                engine,
-                Engine::Postgres
-                    | Engine::SqlServer
-                    | Engine::Snowflake
-                    | Engine::DuckDb
-                    | Engine::MariaDb
-            );
+            let lists = matches!(engine, Engine::Postgres | Engine::SqlServer);
             assert_eq!(
                 Target::built_in(engine).abilities().lists_sequences,
                 lists,
@@ -7764,33 +6719,8 @@ mod tests {
         // Two engines sharing a set is what lets the form keep focus where it
         // was when the chip moves between them.
         assert_eq!(Engine::Postgres.fields(), Fields::Server);
-        assert_eq!(Engine::MySql.fields(), Fields::Server);
+        assert_eq!(Engine::ClickHouse.fields(), Fields::Server);
         assert_eq!(Engine::Sqlite.fields(), Fields::File);
-        assert_eq!(Engine::Snowflake.fields(), Fields::Account);
-    }
-
-    #[test]
-    fn a_snowflake_config_has_no_server_half() {
-        // No password, so nothing for the credential fields or the Keychain
-        // to be asked about.
-        let mut account = SnowflakeConfig {
-            account: "myorg-myaccount".into(),
-            database: "ANALYTICS".into(),
-            statement_timeout: 30,
-            ..Default::default()
-        };
-        let config = ConnectionConfig::Snowflake(account.clone());
-        assert_eq!(config.engine(), Engine::Snowflake);
-        assert!(config.server().is_none());
-        assert_eq!(config.statement_timeout(), 30);
-        assert_eq!(config.endpoint(), "myorg-myaccount.snowflakecomputing.com");
-
-        // A host that was given wins over the one the account implies.
-        account.host = Some("myorg.privatelink.example".into());
-        assert_eq!(
-            ConnectionConfig::Snowflake(account).endpoint(),
-            "myorg.privatelink.example"
-        );
     }
 
     #[test]
@@ -7803,60 +6733,17 @@ mod tests {
     }
 
     #[test]
-    fn a_snowflake_profile_picks_its_schema_and_drops_it_with_the_database() {
-        let mut config = ConnectionConfig::Snowflake(SnowflakeConfig {
-            database: "analytics".into(),
-            ..Default::default()
-        });
-        assert_eq!(config.database_name().as_deref(), Some("ANALYTICS"));
-        assert_eq!(config.schema(), None);
-
-        config.set_schema(Some("Staging".into()));
-        assert_eq!(config.schema(), Some("Staging"));
-        config.set_database("ANALYTICS".into());
-        assert_eq!(config.schema(), Some("Staging"), "the same database");
-
-        config.set_database("lower".into());
-        assert_eq!(config.database(), Some(r#""lower""#));
-        assert_eq!(config.database_name().as_deref(), Some("lower"));
-        assert_eq!(config.schema(), None);
-    }
-
-    #[test]
-    fn a_duckdb_profile_picks_an_attached_database_and_a_schema_in_it() {
-        let mut config = ConnectionConfig::duckdb("/data/dev.duckdb".into(), 0);
-        assert_eq!(config.database(), Some(""));
-        assert_eq!(config.database_name(), None, "the one the file opens as");
-        assert_eq!(config.schema(), None);
-
-        config.set_schema(Some("analytics".into()));
-        assert_eq!(config.schema(), Some("analytics"));
-        config.set_database("other".into());
-        assert_eq!(config.database_name().as_deref(), Some("other"));
-        assert_eq!(config.schema(), None, "a schema of the database left");
-        assert!(Target::built_in(Engine::DuckDb).switches_database());
-        assert!(Target::built_in(Engine::DuckDb).switches_database_in_session());
-        assert!(Target::built_in(Engine::DuckDb).picks_schema());
-        assert!(!Target::built_in(Engine::Postgres).switches_database_in_session());
-    }
-
-    #[test]
     fn only_a_catalog_of_one_database_names_its_objects_by_database() {
         let per_database: Vec<_> = Engine::ALL
             .into_iter()
             .filter(|&engine| Target::built_in(engine).catalog_is_per_database())
             .collect();
-        for engine in [Engine::Postgres, Engine::SqlServer, Engine::DuckDb] {
+        for engine in [Engine::Postgres, Engine::SqlServer] {
             assert!(per_database.contains(&engine), "{engine:?}");
         }
         // Every database is a schema of the catalog already, and a file holds
         // one database whatever it is called.
-        for engine in [
-            Engine::MySql,
-            Engine::MariaDb,
-            Engine::ClickHouse,
-            Engine::Sqlite,
-        ] {
+        for engine in [Engine::ClickHouse, Engine::Sqlite] {
             assert!(!per_database.contains(&engine), "{engine:?}");
         }
     }
@@ -8276,28 +7163,12 @@ mod tests {
     }
 
     #[test]
-    fn only_postgres_and_mysql_hold_read_only() {
-        assert!(Engine::Postgres.holds_read_only());
-        assert!(Engine::MySql.holds_read_only());
-        assert!(!Engine::Sqlite.holds_read_only());
-        assert!(!Engine::Snowflake.holds_read_only());
-    }
-
-    #[test]
-    fn holding_read_only_is_unchanged_for_the_ten() {
+    fn holding_read_only_matches_each_engines_hold() {
         let held = |engine: Engine| engine.holds_read_only();
-        for engine in [Engine::Postgres, Engine::MySql, Engine::MariaDb] {
+        for engine in [Engine::Postgres, Engine::ClickHouse] {
             assert!(held(engine), "{engine:?}");
         }
-        for engine in [
-            Engine::Sqlite,
-            Engine::Turso,
-            Engine::DuckDb,
-            Engine::Snowflake,
-            Engine::SqlServer,
-            Engine::MongoDb,
-            Engine::Redis,
-        ] {
+        for engine in [Engine::Sqlite, Engine::SqlServer, Engine::Redis] {
             assert!(!held(engine), "{engine:?}");
         }
     }
@@ -8351,17 +7222,17 @@ mod tests {
             ),
             None
         );
-        for engine in [Engine::MySql, Engine::MariaDb, Engine::Snowflake] {
-            assert_eq!(
-                cancel_cost(Target::built_in(engine), &error, false, mutation),
-                None,
+        for engine in Engine::ALL.into_iter().filter(|&e| e != Engine::ClickHouse) {
+            assert_ne!(
+                cancel_cost(Target::built_in(engine), &error, false, mutation).as_deref(),
+                Some("The mutation keeps running in the background; KILL MUTATION stops it."),
                 "{engine:?}"
             );
         }
     }
 
     #[test]
-    fn only_sqlite_has_no_read_only_statement() {
+    fn only_postgres_has_a_read_only_statement() {
         assert_eq!(
             read_only_statement(Engine::Postgres, true),
             Some("SET default_transaction_read_only = on")
@@ -8369,14 +7240,6 @@ mod tests {
         assert_eq!(
             read_only_statement(Engine::Postgres, false),
             Some("SET default_transaction_read_only = off")
-        );
-        assert_eq!(
-            read_only_statement(Engine::MySql, true),
-            Some("SET SESSION TRANSACTION READ ONLY")
-        );
-        assert_eq!(
-            read_only_statement(Engine::MySql, false),
-            Some("SET SESSION TRANSACTION READ WRITE")
         );
         assert_eq!(read_only_statement(Engine::Sqlite, true), None);
         assert_eq!(read_only_statement(Engine::Sqlite, false), None);
@@ -8445,7 +7308,7 @@ mod tests {
                 "{engine:?}"
             );
         }
-        for engine in [Engine::ClickHouse, Engine::MongoDb, Engine::Redis] {
+        for engine in [Engine::ClickHouse, Engine::Redis] {
             assert!(!offered.contains(&engine), "{engine:?}");
         }
         assert!(offered.contains(&Engine::Generic));
@@ -8474,7 +7337,6 @@ mod tests {
         for engine in Engine::ALL {
             let expected = match engine {
                 Engine::Postgres => Some("SET TIME ZONE 'Europe/Paris'"),
-                Engine::MySql | Engine::MariaDb => Some("SET time_zone = 'Europe/Paris'"),
                 _ => None,
             };
             assert_eq!(

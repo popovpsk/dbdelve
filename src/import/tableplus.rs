@@ -12,9 +12,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{
-    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
-};
+use super::{Imported, Report, Skipped, client_certificate, port, root_certificate};
 use crate::{
     db::{ConnectionConfig, ServerConfig, SshTunnel, SslMode},
     store,
@@ -228,7 +226,6 @@ fn read_rows(
                 continue;
             }
         };
-        let mut stored_url = None;
         if let Some(server) = imported.config.server_mut()
             && !row.id.is_empty()
         {
@@ -240,17 +237,7 @@ fn read_rows(
                 {
                     Ok(None) => {}
                     Ok(Some(Ok(password))) => {
-                        // TablePlus keeps a pasted connection string, login
-                        // included, where it keeps the password.
-                        if matches!(
-                            row.driver.to_ascii_lowercase().as_str(),
-                            "mongo" | "mongodb"
-                        ) && is_mongo_url(password.trim())
-                        {
-                            stored_url = Some(password.trim().to_string());
-                        } else {
-                            server.password = password;
-                        }
+                        server.password = password;
                     }
                     Ok(Some(Err(_))) | Err(_) => keychain_refused = true,
                 }
@@ -279,43 +266,8 @@ fn read_rows(
                 report.notes.push(UNREADABLE_PASSWORDS.to_string());
             }
         }
-        if let Some(url) = stored_url {
-            match from_connection_string(&url, &row.user, &imported.config) {
-                Ok(config) => imported.config = config,
-                Err(_) => imported.notes.push(
-                    "the saved connection string couldn't be read, so its login was left off"
-                        .into(),
-                ),
-            }
-        }
         report.imported.push(imported);
     }
-}
-
-fn is_mongo_url(text: &str) -> bool {
-    text.starts_with("mongodb://") || text.starts_with("mongodb+srv://")
-}
-
-/// `fields` as a connection string reads, keeping what a URL has no place for
-/// (the tunnel), the database where it names none, and the row's TLS where it
-/// names none (a seed list that says nothing about TLS reads as the default).
-fn from_connection_string(
-    url: &str,
-    user: &str,
-    fields: &ConnectionConfig,
-) -> Result<ConnectionConfig, String> {
-    let mut from_url = mongo_url(url, user, "")?;
-    if let (Some(url), Some(fields)) = (from_url.server_mut(), fields.server()) {
-        url.ssh = fields.ssh.clone();
-        if url.database.is_empty() {
-            url.database = fields.database.clone();
-        }
-        if url.sslmode == SslMode::default() {
-            url.sslmode = fields.sslmode;
-            url.root_certificate = fields.root_certificate.clone();
-        }
-    }
-    Ok(from_url)
 }
 
 /// The engine, and what each index of TablePlus's TLS dropdown for the driver
@@ -336,17 +288,6 @@ const POSTGRES_TLS: &[SslMode] = &[
     SslMode::VerifyCa,
     SslMode::VerifyFull,
 ];
-const MYSQL_TLS: &[SslMode] = &[
-    SslMode::Prefer,
-    SslMode::Disable,
-    SslMode::Require,
-    SslMode::VerifyCa,
-    SslMode::VerifyFull,
-];
-const MARIADB_TLS: &[SslMode] = &[SslMode::Prefer, SslMode::Require, SslMode::VerifyFull];
-// From TablePro's TablePlus importer (TablePlusFormValues.swift), which maps
-// the dropdown as disabled, verifyIdentity, required.
-const MONGO_TLS: &[SslMode] = &[SslMode::Disable, SslMode::VerifyFull, SslMode::Require];
 
 fn target(driver: &str) -> Result<Target, String> {
     let lowered = driver.to_ascii_lowercase();
@@ -354,16 +295,12 @@ fn target(driver: &str) -> Result<Target, String> {
         "postgresql" | "cockroach" | "greenplum" | "redshift" => {
             Ok(Target::Server(ConnectionConfig::postgres, POSTGRES_TLS))
         }
-        "mysql" => Ok(Target::Server(ConnectionConfig::MySql, MYSQL_TLS)),
-        "mariadb" => Ok(Target::Server(ConnectionConfig::MariaDb, MARIADB_TLS)),
-        "mongo" | "mongodb" => Ok(Target::Server(mongo, MONGO_TLS)),
         "sqlite" => Ok(Target::File),
         // Only the first entry of its dropdown is known, as for SQL Server.
         "clickhouse" => Ok(Target::Server(
             ConnectionConfig::ClickHouse,
             &[SslMode::Prefer],
         )),
-        "snowflake" => Err("DBDelve's Snowflake signs in with a key file only".into()),
         // Only the first entry of its dropdown is known, so any other comes in
         // as verify-full rather than as something it may be stronger than.
         _ if lowered.contains("sqlserver") || lowered.contains("sql server") => Ok(Target::Server(
@@ -404,17 +341,6 @@ fn import(name: String, row: &Row) -> Result<Imported, String> {
             let target = config.target();
             if let Some(server) = config.server_mut() {
                 client_certificate(target, server, certificate, key, &mut notes);
-            }
-            if matches!(config, ConnectionConfig::MongoDb(_)) {
-                // A host that is a connection string says more than the
-                // fields beside it, TLS included, so it is read as one. Only
-                // the tunnel is kept from the fields: a URL has no place for it.
-                if is_mongo_url(&row.host) {
-                    config = from_connection_string(&row.host, &row.user, &config)?;
-                }
-                if !row.other_options.is_empty() {
-                    notes.push("other options left off: their format isn't known".into());
-                }
             }
             config
         }
@@ -588,209 +514,6 @@ mod tests {
         (identity, imported.notes.clone())
     }
 
-    /// A MongoDB row as TablePlus wrote it, trimmed to what is read.
-    fn mongo_row(extra: Value) -> Value {
-        let mut base = row(
-            "Mongo",
-            json!({
-                "DatabaseHost": "127.0.0.1", "DatabasePort": "57017", "DatabaseName": "app",
-                "DatabaseUser": "", "tLSMode": 0, "TlsKeyName": "Certificate Key,Certificate Authority",
-                "TlsKeyPaths": ["", ""], "OtherOptions": [],
-            }),
-        );
-        for (key, value) in extra.as_object().expect("an object") {
-            base[key] = value.clone();
-        }
-        base
-    }
-
-    #[test]
-    fn a_mongo_row_becomes_a_mongodb_profile() {
-        let imported = import(
-            "m".into(),
-            &Row::deserialize(&mongo_row(json!({}))).unwrap(),
-        )
-        .unwrap();
-        let ConnectionConfig::MongoDb(config) = &imported.config else {
-            panic!("{:?}", imported.config)
-        };
-        assert_eq!(imported.config.engine(), Engine::MongoDb);
-        assert_eq!(
-            (config.server.host.as_str(), config.server.port),
-            ("127.0.0.1", Some(57017))
-        );
-        assert_eq!(config.server.database, "app");
-        assert_eq!(config.server.sslmode, SslMode::Disable);
-        assert!(!config.srv && config.options.is_empty());
-        assert!(imported.notes.is_empty(), "{:?}", imported.notes);
-    }
-
-    #[test]
-    fn mongo_reads_its_ca_from_its_own_slot_and_never_sends_a_client_certificate() {
-        let imported = import(
-            "m".into(),
-            &Row::deserialize(&mongo_row(json!({
-                "tLSMode": 9, "TlsKeyPaths": ["/c/client.pem", "/c/ca.pem"],
-            })))
-            .unwrap(),
-        )
-        .unwrap();
-        let server = server(&imported);
-        assert_eq!(server.sslmode, SslMode::VerifyFull);
-        assert_eq!(server.root_certificate.as_deref(), Some("/c/ca.pem"));
-        assert!(
-            imported
-                .notes
-                .contains(&"client certificate left off: DBDelve doesn't send one".to_string())
-        );
-    }
-
-    #[test]
-    fn a_mongo_host_that_is_a_connection_string_is_read_as_one() {
-        let imported = import(
-            "m".into(),
-            &Row::deserialize(&mongo_row(json!({
-                "DatabaseHost": "mongodb+srv://cluster0.example.mongodb.net/app?authSource=admin",
-                "DatabaseUser": "alice", "isOverSSH": true, "ServerAddress": "bastion",
-                "ServerPasswordMode": 2,
-            })))
-            .unwrap(),
-        )
-        .unwrap();
-        let ConnectionConfig::MongoDb(config) = &imported.config else {
-            panic!()
-        };
-        assert!(config.srv);
-        assert_eq!(config.server.host, "cluster0.example.mongodb.net");
-        assert_eq!(config.server.user, "alice");
-        assert_eq!(config.server.sslmode, SslMode::VerifyFull);
-        assert_eq!(config.options, "authSource=admin");
-        assert_eq!(
-            config.server.ssh.as_ref().map(|ssh| ssh.host.as_str()),
-            Some("bastion")
-        );
-    }
-
-    #[test]
-    fn mongo_options_whose_format_is_unknown_are_said_and_a_sql_row_is_not_asked() {
-        let mongo = import(
-            "m".into(),
-            &Row::deserialize(&mongo_row(json!({ "OtherOptions": [{ "k": "v" }] }))).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            mongo.notes,
-            ["other options left off: their format isn't known"]
-        );
-        assert!(
-            imported("PostgreSQL", json!({ "OtherOptions": [1] }))
-                .unwrap()
-                .notes
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_mongo_password_comes_from_the_keychain_like_any_other() {
-        let report = read(
-            vec![named(
-                "m",
-                "m",
-                mongo_row(json!({ "Driver": "Mongo", "DatabasePasswordMode": 0 })),
-            )],
-            |account| {
-                assert_eq!(account, "m_database");
-                Ok(Some(b"s3cret".to_vec()))
-            },
-        );
-        assert_eq!(server(&report.imported[0]).password, "s3cret");
-    }
-
-    fn mongo_with_secret(secret: &str, extra: Value) -> Imported {
-        let secret = secret.to_string();
-        read(vec![named("m", "m", mongo_row(extra))], move |_| {
-            Ok(Some(secret.clone().into_bytes()))
-        })
-        .imported
-        .remove(0)
-    }
-
-    fn mongo_config(imported: &Imported) -> &crate::db::MongoConfig {
-        let ConnectionConfig::MongoDb(config) = &imported.config else {
-            panic!("{:?}", imported.config)
-        };
-        config
-    }
-
-    #[test]
-    fn a_connection_string_kept_as_the_password_supplies_the_login() {
-        let imported = mongo_with_secret(
-            "mongodb://dbdelve:s3cret@127.0.0.1:57017/dbdelve_dev?authSource=admin",
-            json!({ "DatabasePasswordMode": 0, "DatabaseName": "dbdelve_dev" }),
-        );
-        let config = mongo_config(&imported);
-        assert_eq!(config.server.user, "dbdelve");
-        assert_eq!(config.server.password, "s3cret");
-        assert_eq!(config.options, "authSource=admin");
-        assert_eq!(config.server.sslmode, SslMode::Disable);
-        assert_eq!(config.server.database, "dbdelve_dev");
-        assert!(imported.notes.is_empty(), "{:?}", imported.notes);
-    }
-
-    #[test]
-    fn a_srv_connection_string_kept_as_the_password_sets_srv() {
-        let imported = mongo_with_secret(
-            "mongodb+srv://u:p@cluster0.example.mongodb.net/app",
-            json!({ "DatabasePasswordMode": 0 }),
-        );
-        assert!(mongo_config(&imported).srv);
-    }
-
-    #[test]
-    fn a_stored_connection_string_without_a_database_keeps_the_rows() {
-        let imported = mongo_with_secret(
-            "mongodb://u:p@127.0.0.1:57017",
-            json!({ "DatabasePasswordMode": 0, "DatabaseName": "kept" }),
-        );
-        assert_eq!(mongo_config(&imported).server.database, "kept");
-        assert_eq!(mongo_config(&imported).server.user, "u");
-    }
-
-    #[test]
-    fn an_unreadable_stored_connection_string_is_said_and_the_row_kept() {
-        let imported = mongo_with_secret("mongodb://[broken", json!({ "DatabasePasswordMode": 0 }));
-        let config = mongo_config(&imported);
-        assert_eq!(config.server.host, "127.0.0.1");
-        assert_eq!(config.server.password, "");
-        assert_eq!(
-            imported.notes,
-            ["the saved connection string couldn't be read, so its login was left off"]
-        );
-    }
-
-    #[test]
-    fn a_plain_password_kept_for_mongo_stays_one() {
-        let imported = mongo_with_secret("hunter2", json!({ "DatabasePasswordMode": 0 }));
-        assert_eq!(mongo_config(&imported).server.password, "hunter2");
-        assert!(imported.notes.is_empty());
-    }
-
-    #[test]
-    fn mongo_tls_indexes_map_to_disable_verify_full_and_require() {
-        for (index, expected) in [
-            (0, SslMode::Disable),
-            (1, SslMode::VerifyFull),
-            (2, SslMode::Require),
-        ] {
-            let imported = import(
-                "m".into(),
-                &Row::deserialize(&mongo_row(json!({ "tLSMode": index }))).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(server(&imported).sslmode, expected);
-        }
-    }
-
     #[test]
     fn a_key_kept_in_the_keychain_is_written_whether_pem_or_base64() {
         assert_eq!(
@@ -892,16 +615,10 @@ mod tests {
         ] {
             assert_eq!(engine(driver), Ok(Engine::Postgres), "{driver}");
         }
-        assert_eq!(engine("MySQL"), Ok(Engine::MySql));
-        assert_eq!(engine("MariaDB"), Ok(Engine::MariaDb));
         assert_eq!(engine("sqlite"), Ok(Engine::Sqlite));
         for driver in ["MicrosoftSQLServer", "SQLServer", "Microsoft SQL Server"] {
             assert_eq!(engine(driver), Ok(Engine::SqlServer), "{driver}");
         }
-        assert_eq!(
-            engine("Snowflake"),
-            Err("DBDelve's Snowflake signs in with a key file only".into())
-        );
         assert_eq!(engine("Oracle"), Err("Oracle isn't supported".into()));
         assert_eq!(engine("ClickHouse"), Ok(Engine::ClickHouse));
         assert_eq!(engine("Vertica"), Err("Vertica isn't supported".into()));
@@ -943,22 +660,11 @@ mod tests {
         );
         assert_eq!(modes("Redshift", 6), modes("PostgreSQL", 6));
         assert_eq!(
-            modes("MySQL", 5),
-            [Prefer, Disable, Require, VerifyCa, VerifyFull]
-        );
-        assert_eq!(modes("MariaDB", 3), [Prefer, Require, VerifyFull]);
-        assert_eq!(
             modes("MicrosoftSQLServer", 2),
             [SslMode::default(), VerifyFull]
         );
 
-        for (driver, index) in [
-            ("PostgreSQL", 6),
-            ("MySQL", 5),
-            ("MariaDB", 3),
-            ("MySQL", -1),
-            ("MicrosoftSQLServer", 1),
-        ] {
+        for (driver, index) in [("PostgreSQL", 6), ("MicrosoftSQLServer", 1)] {
             let imported = imported(driver, json!({ "tLSMode": index })).unwrap();
             assert_eq!(server(&imported).sslmode, VerifyFull, "{driver} {index}");
             assert_eq!(
@@ -1018,7 +724,7 @@ mod tests {
             )
         );
         assert_eq!(
-            client("MySQL", 2),
+            client("MicrosoftSQLServer", 0),
             (
                 None,
                 None,

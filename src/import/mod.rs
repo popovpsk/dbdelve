@@ -11,7 +11,7 @@ mod tableplus;
 use serde::Deserialize;
 
 use crate::{
-    db::{ConnectionConfig, Engine, MongoConfig, ServerConfig, SslMode, Target},
+    db::{ConnectionConfig, ServerConfig, SslMode, Target},
     theme::ConnectionColor,
 };
 
@@ -74,35 +74,6 @@ impl Source {
     }
 }
 
-/// A MongoDB profile from what a client keeps for a server engine. Neither
-/// client has a field for the options a connection string carries, so none come
-/// with it, and a `mongodb+srv` name only comes in through [`mongo_url`].
-pub(super) fn mongo(server: ServerConfig) -> ConnectionConfig {
-    ConnectionConfig::MongoDb(MongoConfig {
-        server,
-        ..MongoConfig::default()
-    })
-}
-
-/// A connection string a client stored where it keeps a host or a URL, with
-/// the login it kept elsewhere put in where the string has none.
-pub(super) fn mongo_url(url: &str, user: &str, password: &str) -> Result<ConnectionConfig, String> {
-    let url = url.strip_prefix("jdbc:").unwrap_or(url);
-    let mut config = ConnectionConfig::from_url(url)?;
-    if config.engine() != Engine::MongoDb {
-        return Err("its URL isn't a MongoDB one".into());
-    }
-    if let Some(server) = config.server_mut() {
-        if server.user.is_empty() {
-            server.user = user.to_string();
-        }
-        if server.password.is_empty() {
-            server.password = password.to_string();
-        }
-    }
-    Ok(config)
-}
-
 /// Blank is the default port. Anything else that isn't one is left blank too,
 /// and said.
 pub(super) fn port(label: &str, value: Option<String>, notes: &mut Vec<String>) -> Option<u16> {
@@ -146,14 +117,8 @@ pub(crate) fn already_have<'a>(
     candidate: &ConnectionConfig,
 ) -> bool {
     let engine = candidate.engine();
-    // A MariaDB connection imported before MariaDB had its own engine was
-    // stored as MySQL, and re-importing it must not add a second copy.
-    let family = |engine: Engine| match engine {
-        Engine::MariaDb => Engine::MySql,
-        other => other,
-    };
     existing.into_iter().any(|config| {
-        family(config.engine()) == family(engine)
+        config.engine() == engine
             // A service can say a different port, so a host alone is not the same place.
             && config.service() == candidate.service()
             && match (config.server(), candidate.server()) {
@@ -316,23 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn already_have_treats_mysql_and_mariadb_as_one_family() {
-        let server = || ServerConfig {
-            host: "h".into(),
-            user: "u".into(),
-            ..ServerConfig::default()
-        };
-        assert!(already_have(
-            &[ConnectionConfig::MySql(server())],
-            &ConnectionConfig::MariaDb(server())
-        ));
-        assert!(!already_have(
-            &[ConnectionConfig::postgres(server())],
-            &ConnectionConfig::MariaDb(server())
-        ));
-    }
-
-    #[test]
     fn already_have_matches_engine_host_port_database_and_user() {
         let existing = [
             postgres("db.example.com", Some(5432), "app", "alice"),
@@ -392,7 +340,10 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(!already_have(&existing, &ConnectionConfig::MySql(server)));
+        assert!(!already_have(
+            &existing,
+            &ConnectionConfig::ClickHouse(server)
+        ));
         assert!(!already_have(
             &existing,
             &ConnectionConfig::Sqlite {

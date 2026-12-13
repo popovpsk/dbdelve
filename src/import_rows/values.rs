@@ -2,10 +2,61 @@
 //! rewritten to ISO 8601, a number, or a boolean. Pure functions over a
 //! [`Cell`]; nothing here touches a database.
 
-use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use time::parsing::Parsed;
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 use super::{Cell, EmptyField, Json, Options};
 use crate::db::Engine;
+
+const ISO_8601: &[BorrowedFormatItem] = format_description!(
+    version = 2,
+    "[year]-[month]-[day][optional [[first [T][t][ ]][hour]:[minute]\
+     [optional [:[second][optional [.[subsecond]]]]]\
+     [optional [[first [Z][z][[offset_hour sign:mandatory][optional [[optional [:]][offset_minute]]]]]]]]]"
+);
+
+fn iso_millis(text: &str) -> Option<(i64, bool)> {
+    let (at, offset, timed) = iso_parts(text)?;
+    let nanos = at
+        .assume_offset(offset.unwrap_or(UtcOffset::UTC))
+        .unix_timestamp_nanos();
+    let millis = i64::try_from(nanos.div_euclid(1_000_000)).ok()?;
+    Some((millis, timed && offset.is_none()))
+}
+
+fn iso_parts(text: &str) -> Option<(PrimitiveDateTime, Option<UtcOffset>, bool)> {
+    let mut parsed = Parsed::new();
+    if !parsed
+        .parse_items(text.as_bytes(), ISO_8601)
+        .ok()?
+        .is_empty()
+    {
+        return None;
+    }
+    let date = Date::try_from(parsed).ok()?;
+    let time = match parsed.hour_24() {
+        Some(hour) => Time::from_hms_nano(
+            hour,
+            parsed.minute()?,
+            parsed.second().unwrap_or(0),
+            parsed.subsecond().unwrap_or(0),
+        )
+        .ok()?,
+        None => Time::MIDNIGHT,
+    };
+    let offset = match parsed.offset_hour() {
+        Some(_) => Some(UtcOffset::try_from(parsed).ok()?),
+        None if text.ends_with(['Z', 'z']) => Some(UtcOffset::UTC),
+        None => None,
+    };
+    Some((
+        PrimitiveDateTime::new(date, time),
+        offset,
+        parsed.hour_24().is_some(),
+    ))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Order {
@@ -352,8 +403,8 @@ fn date(
     };
     let parsed = match format {
         DateFormat::Iso => {
-            let (at, offset, _) = crate::mql::iso_parts(trimmed).ok_or_else(not)?;
-            let (millis, _) = crate::mql::iso_millis(trimmed).ok_or_else(not)?;
+            let (at, offset, _) = iso_parts(trimmed).ok_or_else(not)?;
+            let (millis, _) = iso_millis(trimmed).ok_or_else(not)?;
             match (offset, zone_aware) {
                 (Some(offset), Some(false)) if !offset.is_utc() => {
                     return Err(format!(
@@ -759,14 +810,14 @@ mod tests {
     }
 
     #[test]
-    fn mariadb_takes_a_timestamp_as_utc_wall_clock_since_it_refuses_an_offset() {
+    fn clickhouse_takes_a_timestamp_as_utc_wall_clock_since_it_refuses_an_offset() {
         let at = |input: &str, format| {
             value(
                 &text(input, false),
                 &Rule::Date(format),
                 &opts(),
                 Some("timestamp"),
-                Engine::MariaDb,
+                Engine::ClickHouse,
             )
             .map(|v| match v {
                 Some(Value::Date { text, .. }) => text,

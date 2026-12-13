@@ -1516,8 +1516,6 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
 mod schema;
 mod schema_dialog;
 
-#[cfg(test)]
-pub(crate) use schema_dialog::Loading;
 pub(crate) use schema_dialog::SchemaExportDialog;
 
 #[cfg(test)]
@@ -1721,7 +1719,7 @@ mod tests {
             write_replacing(&path, |out| {
                 let sink = Sink {
                     format: ExportFormat::Csv,
-                    engine: Engine::MongoDb,
+                    engine: Engine::Redis,
                     target: &InsertTarget::default(),
                     path: &path,
                     out: Some(out),
@@ -1850,19 +1848,14 @@ mod tests {
 
     #[test]
     fn a_nul_in_a_files_text_runs_back_where_sql_is_sqlites() {
-        for (engine, name) in [(Engine::Sqlite, "sqlite-nul"), (Engine::Turso, "turso-nul")] {
+        let (engine, name) = (Engine::Sqlite, "sqlite-nul");
+        {
             let directory = scratch(name);
             let path = directory.join("rows.db").display().to_string();
             std::fs::write(&path, b"").unwrap();
-            let connection = Connection::open(match engine {
-                Engine::Turso => ConnectionConfig::Turso {
-                    path,
-                    statement_timeout: 0,
-                },
-                _ => ConnectionConfig::Sqlite {
-                    path,
-                    statement_timeout: 0,
-                },
+            let connection = Connection::open(ConnectionConfig::Sqlite {
+                path,
+                statement_timeout: 0,
             })
             .unwrap();
             let cancel = CancelToken::default();

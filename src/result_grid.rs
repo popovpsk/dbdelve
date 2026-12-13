@@ -2256,10 +2256,6 @@ impl ResultGrid {
         self.result.has_grid()
     }
 
-    pub(crate) fn json_copy_warning(&self) -> Option<&'static str> {
-        self.engine.json_copy_warning(&self.result)
-    }
-
     /// The fetched rows in the grid's current order, including hidden columns.
     #[cfg(test)]
     pub(crate) fn json_rows(&self) -> String {
@@ -2504,7 +2500,7 @@ pub(crate) struct JsonPreview {
 pub(crate) const JSON_PREVIEW_BYTES: usize = 1 << 20;
 
 impl JsonRows {
-    fn columns(&self) -> Vec<(String, db::JsonType<'_>)> {
+    fn columns(&self) -> Vec<(String, db::JsonType)> {
         let columns = &self.result.columns;
         export::json_keys(columns)
             .into_iter()
@@ -2624,7 +2620,7 @@ impl std::io::Write for Bounded {
 
 struct JsonRow<'a> {
     rows: &'a JsonRows,
-    columns: &'a [(String, db::JsonType<'a>)],
+    columns: &'a [(String, db::JsonType)],
     row: usize,
 }
 
@@ -4034,14 +4030,11 @@ impl ResultGrid {
             [types] if types.len() == fetched.len() => Some(types),
             _ => return false,
         };
-        let documents = self.engine.syntax() == db::Syntax::Mongo;
         let mut cells: Vec<db::Cell> = Vec::with_capacity(self.result.columns.len());
         let mut types = Vec::new();
-        for (col, column) in self.result.columns.iter().enumerate() {
-            let name = match edit.columns.get(col) {
-                Some(Some(name)) => name,
-                _ if documents => &column.name,
-                _ => return false,
+        for col in 0..self.result.columns.len() {
+            let Some(Some(name)) = edit.columns.get(col) else {
+                return false;
             };
             let mut found = read
                 .columns
@@ -4051,22 +4044,9 @@ impl ResultGrid {
             match (found.next(), found.next()) {
                 (Some((at, _)), None) => {
                     if let Some(read_types) = read_types {
-                        if documents && read_types[at] == db::MISSING && edit.keys.contains(&col) {
-                            return false;
-                        }
                         types.push(read_types[at]);
                     }
                     cells.push(fetched.get(at).map(str::to_owned));
-                }
-                (None, None)
-                    if documents
-                        && read_types.is_some()
-                        && self.result.missing(row, col)
-                        && !edit.keys.contains(&col)
-                        && !sent.iter().any(|(sent, _)| *sent == col) =>
-                {
-                    cells.push(None);
-                    types.push(db::MISSING);
                 }
                 _ => return false,
             }
@@ -4268,16 +4248,9 @@ impl ResultGrid {
         marked.chain(updated).chain(added).collect()
     }
 
-    /// The identity of each statement of the draft's batch, in the order
-    /// [`Self::draft_order`] gives them, taken now so it still names the row
-    /// after a sort in memory has moved it.
-    #[cfg(test)]
-    pub(crate) fn draft_identities(&self) -> Vec<StepRow> {
-        self.identities_of(self.draft_order())
-    }
-
-    /// [`Self::draft_identities`] for an order already taken, so a caller that
-    /// holds one does not build it twice.
+    /// The identity of each statement of the draft's batch for an order already
+    /// taken, taken now so it still names the row after a sort in memory has
+    /// moved it.
     pub(crate) fn identities_of(&self, order: Vec<DraftRow>) -> Vec<StepRow> {
         order
             .into_iter()
@@ -4399,16 +4372,11 @@ impl ResultGrid {
         let Some(edit) = &self.result.edit else {
             return Vec::new();
         };
-        let documents = self.engine.syntax() == db::Syntax::Mongo;
         edit.columns
             .iter()
             .enumerate()
             .filter_map(|(col, name)| {
-                let column = match name {
-                    Some(name) => name.clone(),
-                    None if documents => self.result.columns.get(col)?.name.clone(),
-                    None => return None,
-                };
+                let column = name.clone()?;
                 Some(db::FetchedCell {
                     column,
                     text: self.cell(row, col).map(str::to_owned),
@@ -6192,132 +6160,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_document_cursor_still_has_a_json_result() {
-        let grid = ResultGrid::new(QueryResult::default(), Mode::ReadOnly)
-            .with_engine(db::Engine::MongoDb);
-        assert!(!grid.has_json_rows());
-        let grid = ResultGrid::new(
-            QueryResult {
-                empty_document_rows: true,
-                ..QueryResult::default()
-            },
-            Mode::ReadOnly,
-        )
-        .with_engine(db::Engine::MongoDb);
-        assert!(grid.has_json_rows());
-        assert_eq!(grid.json_rows(), "[]");
-    }
-
-    #[test]
-    fn a_restored_document_keeps_its_json_copy_warning_and_type_wrappers() {
-        for (checked, warn) in [(Some(true), true), (Some(false), false), (None, true)] {
-            let grid = ResultGrid::new(
-                QueryResult {
-                    columns: vec![typed("n", "object")],
-                    rows: vec![db::Row::new([Some(r#"{"a":{"$numberLong":"7"}}"#)]).unwrap()],
-                    cell_types: vec![vec!["object"]],
-                    ambiguous_json: checked,
-                    ..Default::default()
-                },
-                Mode::ReadOnly,
-            )
-            .with_engine(db::Engine::MongoDb);
-            let saved = serde_json::to_string(&grid.stored()).unwrap();
-            let restored =
-                ResultGrid::restored(&serde_json::from_str(&saved).unwrap(), Mode::ReadOnly)
-                    .with_engine(db::Engine::MongoDb);
-            assert_eq!(restored.json_copy_warning().is_some(), warn);
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&restored.json_rows()).unwrap(),
-                serde_json::json!([{"n": {"a": {"$numberLong":"7"}}}])
-            );
-        }
-    }
-
-    #[test]
-    fn a_document_read_back_keeps_json_copy_warnings_conservative() {
-        for (before, read, after, warn) in [
-            (Some(false), Some(true), Some(true), true),
-            (Some(true), Some(false), Some(true), true),
-            (None, Some(true), Some(true), true),
-            (None, Some(false), None, true),
-            (Some(false), None, None, true),
-            (Some(false), Some(false), Some(false), false),
-        ] {
-            let columns = vec![typed("_id", "int"), typed("payload", "object")];
-            let payload = |checked| {
-                if checked == Some(true) {
-                    r#"{"a":{"$numberLong":"7"}}"#
-                } else {
-                    "{}"
-                }
-            };
-            let mut grid = ResultGrid::new(
-                QueryResult {
-                    columns: columns.clone(),
-                    rows: vec![
-                        db::Row::new([Some("1"), Some("{}")]).unwrap(),
-                        db::Row::new([Some("2"), Some(payload(before))]).unwrap(),
-                    ],
-                    cell_types: vec![vec!["int", "object"]; 2],
-                    edit: Some(EditTarget {
-                        columns: vec![Some("_id".into()), Some("payload".into())],
-                        keys: vec![0],
-                        ..Default::default()
-                    }),
-                    ambiguous_json: before,
-                    ..Default::default()
-                },
-                Mode::ReadWrite,
-            )
-            .with_engine(db::Engine::MongoDb);
-            let reread = QueryResult {
-                columns,
-                rows: vec![db::Row::new([Some("1"), Some(payload(read))]).unwrap()],
-                cell_types: vec![vec!["int", "object"]],
-                ambiguous_json: read,
-                ..Default::default()
-            };
-
-            assert!(grid.place_read_back(0, &reread, &[]));
-            assert_eq!(grid.result.ambiguous_json, after, "{before:?}, {read:?}");
-            assert_eq!(grid.json_copy_warning().is_some(), warn);
-        }
-    }
-
-    #[test]
-    fn json_rows_keep_each_documents_types_and_skip_absent_fields() {
-        let grid = ResultGrid::new(
-            QueryResult {
-                columns: ["_id", "payload", "extra"].map(column).into(),
-                rows: vec![
-                    db::Row::new([
-                        Some("0123456789abcdef01234567"),
-                        Some(r#"{"a":[1,true]}"#),
-                        None,
-                    ])
-                    .unwrap(),
-                    db::Row::new([Some("7"), Some(r#"{"a":[1,true]}"#), None]).unwrap(),
-                ],
-                cell_types: vec![
-                    vec!["objectId", "object", db::MISSING],
-                    vec!["long", "string", "null"],
-                ],
-                ..Default::default()
-            },
-            Mode::ReadOnly,
-        )
-        .with_engine(db::Engine::MongoDb);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
-            serde_json::json!([
-                {"_id": {"$oid": "0123456789abcdef01234567"}, "payload": {"a": [1, true]}},
-                {"_id": {"$numberLong":"7"}, "payload": r#"{"a":[1,true]}"#, "extra": null}
-            ])
-        );
-    }
-
-    #[test]
     fn json_rows_keep_sql_column_order_duplicate_names_and_exact_numbers() {
         let grid = ResultGrid::new(
             QueryResult {
@@ -6478,18 +6320,17 @@ mod tests {
         let preview = grid.json_snapshot().preview(budget);
         assert_eq!((preview.text.as_str(), preview.shown), ("[]", 0));
 
-        // A document whose nesting each pretty-printed level indents further.
+        // A JSON array whose nesting each pretty-printed level indents further.
         let nested = format!("{}1{}", "[".repeat(16), "]".repeat(16));
         let grid = ResultGrid::new(
             QueryResult {
-                columns: vec![column("a")],
+                columns: vec![typed("a", "jsonb")],
                 rows: rows(vec![vec![Some(nested.clone())], vec![Some("[]".into())]]),
-                cell_types: vec![vec!["array"], vec!["array"]],
                 ..Default::default()
             },
             Mode::ReadOnly,
         )
-        .with_engine(db::Engine::MongoDb);
+        .with_engine(db::Engine::Postgres);
         let all = grid.json_rows();
         let first_row = all.find("},").unwrap() + 1;
         let cut = grid.json_snapshot().preview(first_row + 1);
@@ -6513,7 +6354,7 @@ mod tests {
             },
             Mode::ReadOnly,
         )
-        .with_engine(db::Engine::MongoDb);
+        .with_engine(db::Engine::Postgres);
         let empty = grid.json_snapshot().preview(53);
         assert_eq!((empty.shown, empty.total), (8, 1_000));
         assert!(empty.text.len() <= 53);
@@ -7426,130 +7267,6 @@ mod tests {
     }
 
     #[test]
-    fn a_document_read_back_puts_an_explicit_null_in_json() {
-        let mut grid = ResultGrid::new(
-            QueryResult {
-                columns: ["_id", "a", "b", "c"].map(column).into(),
-                rows: vec![
-                    db::Row::new([Some("1"), Some("7"), None, None]).unwrap(),
-                    db::Row::new([Some("2"), Some("7"), Some("8"), Some("9")]).unwrap(),
-                ],
-                cell_types: vec![
-                    vec!["int", "long", db::MISSING, db::MISSING],
-                    vec!["int", "string", "int", "int"],
-                ],
-                edit: Some(EditTarget {
-                    columns: ["_id", "a", "b", "c"].map(|name| Some(name.into())).into(),
-                    keys: vec![0],
-                    ..Default::default()
-                }),
-                ambiguous_json: Some(false),
-                ..Default::default()
-            },
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-        let json = |grid: &ResultGrid| {
-            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap()
-        };
-        assert!(grid.set_pending(0, 2, NewValue::Null));
-        assert!(grid.set_pending(1, 1, value("edited")));
-        grid.set_send_failure(1, "Row changed".into());
-        let revision = grid.fetched_revision();
-        let before = serde_json::json!([
-            {"_id": 1, "a": {"$numberLong": "7"}},
-            {"_id": 2, "a": "7", "b": 8, "c": 9}
-        ]);
-        assert_eq!(grid.cell_type(0, 2), Some(db::MISSING));
-        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
-        assert_eq!(json(&grid), before);
-
-        let sent = [(2, NewValue::Null)];
-        let read = QueryResult {
-            columns: ["_id", "a", "b"].map(column).into(),
-            rows: vec![db::Row::new([Some("1"), Some("7"), None]).unwrap()],
-            cell_types: vec![vec!["int", "long", "null"]],
-            ambiguous_json: Some(false),
-            ..Default::default()
-        };
-        let tags: &[_] = &["int", "long", "null"];
-        for (names, types) in [
-            (["x", "a", "b"], Some(tags)),
-            (["_id", "x", "b"], Some(tags)),
-            (["_id", "a", "x"], Some(tags)),
-            (["_id", "a", "a"], Some(tags)),
-            (["_id", "a", "b"], Some(&[db::MISSING, "long", "null"])),
-            (["_id", "a", "b"], Some(&tags[..2])),
-            (["_id", "a", "b"], None),
-        ] {
-            let rejected = QueryResult {
-                columns: names.map(column).into(),
-                cell_types: types.into_iter().map(|tags| tags.to_vec()).collect(),
-                ambiguous_json: Some(true),
-                ..read.clone()
-            };
-            assert!(
-                !grid.place_read_back(0, &rejected, &sent),
-                "{names:?}, {types:?}"
-            );
-            assert_eq!(json(&grid), before);
-            assert_eq!(grid.fetched_revision(), revision);
-            assert_eq!(grid.result.ambiguous_json, Some(false));
-        }
-        assert!(grid.place_read_back(0, &read, &sent));
-
-        assert_eq!(
-            json(&grid),
-            serde_json::json!([
-                {"_id": 1, "a": {"$numberLong": "7"}, "b": null},
-                {"_id": 2, "a": "7", "b": 8, "c": 9}
-            ])
-        );
-        assert_eq!(grid.cell_type(0, 2), Some("null"));
-        assert_eq!(grid.cell_type(0, 3), Some(db::MISSING));
-        assert_eq!(grid.pending_value(0, 2), Some(&NewValue::Null));
-        assert_eq!(grid.pending_value(1, 1), Some(&value("edited")));
-        assert_eq!(grid.send_failure(), Some((1, "Row changed")));
-        assert_eq!(grid.fetched_revision(), (revision.0, revision.1 + 1));
-    }
-
-    #[test]
-    fn a_typed_read_back_can_land_in_a_grid_without_cell_types() {
-        let mut grid = ResultGrid::new(
-            QueryResult {
-                columns: vec![typed("_id", "int"), typed("payload", "string")],
-                rows: vec![
-                    db::Row::new([Some("1"), Some("7")]).unwrap(),
-                    db::Row::new([Some("2"), Some("8")]).unwrap(),
-                ],
-                edit: Some(EditTarget {
-                    columns: vec![Some("_id".into()), Some("payload".into())],
-                    keys: vec![0],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-        let read = QueryResult {
-            columns: ["_id", "payload"].map(column).into(),
-            rows: vec![db::Row::new([Some("2"), Some("9")]).unwrap()],
-            cell_types: vec![vec!["int", "long"]],
-            ..Default::default()
-        };
-        assert!(grid.place_read_back(1, &read, &[(1, value("9"))]));
-
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&grid.json_rows()).unwrap(),
-            serde_json::json!([
-                {"_id": 1, "payload": "7"},
-                {"_id": 2, "payload": {"$numberLong": "9"}}
-            ])
-        );
-    }
-
-    #[test]
     fn a_read_back_missing_a_shown_column_or_not_one_row_is_not_placed() {
         let mut grid = editable_grid();
         let before = grid.result.rows.clone();
@@ -7746,179 +7463,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_field_is_not_a_null_and_stays_one_across_a_snapshot() {
-        let grid = ResultGrid::new(
-            QueryResult {
-                columns: vec![column("email"), column("phone")],
-                rows: rows(vec![vec![None, None]]),
-                cell_types: vec![vec![db::MISSING, "null"]],
-                ..QueryResult::default()
-            },
-            Mode::ReadWrite,
-        );
-        assert!(grid.missing(0, 0));
-        assert!(!grid.missing(0, 1));
-
-        let restored = ResultGrid::restored(&grid.stored(), Mode::ReadWrite);
-        assert!(restored.missing(0, 0));
-        assert!(!restored.missing(0, 1));
-
-        let mut unknown = grid.stored();
-        unknown.cell_types[0][1] = "a type from elsewhere".into();
-        assert!(
-            ResultGrid::restored(&unknown, Mode::ReadWrite)
-                .result
-                .cell_types
-                .is_empty()
-        );
-    }
-
-    /// The integer `1` and the string `"1"` draw alike and are two documents:
-    /// one applied leaves the other's edit in the draft.
-    #[test]
-    fn an_applied_document_is_told_from_one_whose_key_draws_alike() {
-        let mut grid = ResultGrid::new(
-            QueryResult {
-                columns: vec![typed("_id", "mixed"), typed("name", "string")],
-                rows: rows(vec![
-                    vec![Some("1".into()), Some("int".into())],
-                    vec![Some("1".into()), Some("text".into())],
-                ]),
-                cell_types: vec![vec!["int", "string"], vec!["string", "string"]],
-                edit: Some(EditTarget {
-                    schema: "dbdelve_dev".into(),
-                    table: "accounts".into(),
-                    columns: vec![Some("_id".into()), Some("name".into())],
-                    keys: vec![0],
-                    ..Default::default()
-                }),
-                ..QueryResult::default()
-            },
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-        assert!(grid.set_pending(0, 1, NewValue::Value("Ada".into())));
-        assert!(grid.set_pending(1, 1, NewValue::Value("Cy".into())));
-        let identities = grid.draft_identities();
-        assert_eq!(identities.len(), 2);
-        assert_ne!(identities[0], identities[1]);
-
-        grid.drop_applied(&identities[..1]);
-        assert!(grid.pending_cells(0).is_empty());
-        assert!(
-            !grid.pending_cells(1).is_empty(),
-            "the other document's edit stays"
-        );
-    }
-
-    #[test]
-    fn applied_rows_leave_a_mongo_draft_by_identity() {
-        let id = |n: u8| format!("ObjectId('65a4f1c0ffffffffffffff{n:02x}')");
-        let mut grid = ResultGrid::new(
-            QueryResult {
-                columns: vec![typed("_id", "objectId"), typed("name", "string")],
-                rows: rows(
-                    (1..=6u8)
-                        .map(|n| vec![Some(id(n)), Some(format!("name {}", 7 - n))])
-                        .collect(),
-                ),
-                cell_types: vec![vec!["objectId", "string"]; 6],
-                edit: Some(EditTarget {
-                    schema: "dbdelve_dev".into(),
-                    table: "accounts".into(),
-                    columns: vec![Some("_id".into()), Some("name".into())],
-                    keys: vec![0],
-                    ..Default::default()
-                }),
-                ..QueryResult::default()
-            },
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-
-        // Two marks, two edited documents, two added rows.
-        assert!(grid.toggle_marks(&[0, 1]));
-        assert!(grid.set_pending(2, 1, NewValue::Value("Three".into())));
-        assert!(grid.set_pending(3, 1, NewValue::Value("Four".into())));
-        for name in ["A", "B"] {
-            let added = grid.add_row().expect("a collection takes an added row");
-            assert!(grid.set_pending(added, 1, NewValue::Value(name.into())));
-        }
-        let identities = grid.draft_identities();
-        assert_eq!(identities.len(), 6, "{identities:?}");
-
-        // The fetched rows move while the apply is out.
-        grid.sort_in_memory(vec![(1, true)]);
-        let at = |grid: &ResultGrid, n: u8| {
-            (0..grid.fetched_rows())
-                .find(|&row| grid.cell(row, 0) == Some(id(n).as_str()))
-                .expect("the document is still in the grid")
-        };
-        assert_ne!(at(&grid, 1), 0, "the sort moved the first document");
-
-        // The first mark, the first edited document and the first added row
-        // applied.
-        let applied = [
-            identities[0].clone(),
-            identities[2].clone(),
-            identities[4].clone(),
-        ];
-        assert_eq!(applied[2], StepRow::Added(0));
-        grid.drop_applied(&applied);
-
-        assert!(!grid.is_marked(at(&grid, 1)));
-        assert!(grid.is_marked(at(&grid, 2)));
-        assert!(grid.pending_cells(at(&grid, 3)).is_empty());
-        assert!(!grid.pending_cells(at(&grid, 4)).is_empty());
-        assert_eq!(grid.added_count(), 1);
-        assert_eq!(
-            grid.pending_value(grid.fetched_rows(), 1),
-            Some(&NewValue::Value("B".into())),
-            "the second added row is the one left"
-        );
-
-        // A second Apply writes only what did not apply.
-        let batch = crate::sql::draft_batch(
-            db::Engine::MongoDb,
-            &grid.draft_deletes(),
-            &grid.pending_updates(),
-            &grid.draft_inserts().expect("the added row holds a value"),
-        )
-        .expect("the rest of the draft is written");
-        let statements = crate::sql::generated_writes(db::Engine::MongoDb, &batch)
-            .expect("the batch is one the gate reads");
-        assert_eq!(statements.len(), 3, "{statements:?}");
-        assert!(statements[0].contains("deleteOne") && statements[0].contains("ff02"));
-        assert!(statements[1].contains("updateOne") && statements[1].contains("ff04"));
-        assert!(statements[2].contains("insertOne") && statements[2].contains("\"B\""));
-
-        // An identity no row has changes nothing.
-        grid.drop_applied(&[StepRow::Fetched(
-            vec![("_id".into(), "nobody".into())],
-            vec![Some("objectId".into())],
-        )]);
-        assert_eq!(
-            grid.pending_count(),
-            3,
-            "a mark, an edited cell and an added row"
-        );
-    }
-
-    #[test]
     fn a_typed_cell_carries_its_own_type_to_the_write() {
         let mut grid = ResultGrid::new(
             QueryResult {
                 columns: vec![typed("_id", "mixed"), typed("value", "mixed")],
                 rows: rows(vec![
-                    vec![Some("ObjectId('65a4f1c0ffffffffffffffff')".into()), None],
-                    vec![Some("2".into()), Some("BinData(0, 'AP8=')".into())],
+                    vec![Some("1".into()), None],
                     vec![Some("3".into()), Some("42".into())],
                 ]),
-                cell_types: vec![
-                    vec!["objectId", db::MISSING],
-                    vec!["int", "binData"],
-                    vec!["int", "long"],
-                ],
+                cell_types: vec![vec!["int", db::MISSING], vec!["int", "long"]],
                 edit: Some(EditTarget {
                     schema: "dbdelve_dev".into(),
                     table: "mixed_shapes".into(),
@@ -7930,14 +7483,11 @@ mod tests {
             },
             Mode::ReadWrite,
         )
-        .with_engine(db::Engine::MongoDb);
+        .with_engine(db::Engine::Postgres);
 
-        // A binary cell is read-only even where its column is not all binary.
-        assert!(!grid.editable(1, 1));
-        assert!(grid.editable(2, 1));
-        // Nulling a field the document does not have adds it.
+        assert!(grid.editable(1, 1));
         assert!(grid.set_pending(0, 1, NewValue::Null));
-        assert!(grid.set_pending(2, 1, NewValue::Value("43".into())));
+        assert!(grid.set_pending(1, 1, NewValue::Value("43".into())));
         let types: Vec<Vec<(String, String)>> = grid
             .pending_updates()
             .into_iter()
@@ -7946,7 +7496,7 @@ mod tests {
         assert_eq!(
             types,
             [
-                [("_id", "objectId"), ("value", db::MISSING)],
+                [("_id", "int"), ("value", db::MISSING)],
                 [("_id", "int"), ("value", "long")],
             ]
             .map(|row| row
@@ -8504,16 +8054,7 @@ mod tests {
                 r"\x4869",
                 r"E'\\x4869'",
             ),
-            (
-                db::Engine::MySql,
-                "varbinary(8)",
-                "0x6869",
-                "0x4869",
-                "X'4869'",
-            ),
-            (db::Engine::MariaDb, "blob", "0x6869", "0x4869", "X'4869'"),
             (db::Engine::Sqlite, "blob", "x'6869'", "x'4869'", "X'4869'"),
-            (db::Engine::Turso, "blob", "x'6869'", "x'4869'", "X'4869'"),
             (
                 db::Engine::SqlServer,
                 "varbinary",
@@ -8623,12 +8164,7 @@ mod tests {
         assert!(!every.editable(0, 1));
 
         // Where nothing writes bytes back, they stay as they are.
-        for engine in [
-            db::Engine::DuckDb,
-            db::Engine::Snowflake,
-            db::Engine::ClickHouse,
-            db::Engine::Generic,
-        ] {
+        for engine in [db::Engine::ClickHouse, db::Engine::Generic] {
             let grid = bytes_grid(engine, "blob", &["6869"], vec![0]);
             assert!(!grid.editable(0, 1), "{engine:?}");
             assert_eq!(
@@ -8640,41 +8176,6 @@ mod tests {
         let mut grid = bytes_grid(db::Engine::Postgres, "bytea", &[r"\x6869"], vec![0]);
         grid.edits_bytes = false;
         assert!(!grid.editable(0, 1) && !grid.set_pending(0, 1, value(r"\x4869")));
-    }
-
-    #[test]
-    fn a_document_field_parses_only_the_cells_that_hold_bytes() {
-        let mut grid = ResultGrid::new(
-            QueryResult {
-                columns: vec![column("_id"), column("blob")],
-                rows: rows(vec![
-                    vec![Some("1".into()), Some("BinData(0, '3q2+7w==')".into())],
-                    vec![Some("2".into()), Some("plain".into())],
-                    vec![
-                        Some("3".into()),
-                        Some("0e5c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b".into()),
-                    ],
-                ]),
-                cell_types: vec![
-                    vec!["int", "binData"],
-                    vec!["int", "string"],
-                    vec!["int", "binData"],
-                ],
-                ..QueryResult::default()
-            },
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-        assert!(grid.holds_bytes(1));
-        assert_eq!(grid.binary_form(1), None, "drawn as the shell spells it");
-
-        grid.set_binary_form(1, BinaryForm::Hex);
-        assert_eq!(grid.painted(0, 1), Some(("DEADBEEF".into(), false)));
-        assert_eq!(grid.painted(1, 1), Some(("plain".into(), false)));
-        assert_eq!(
-            grid.painted(2, 1),
-            Some(("0e5c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b".into(), true))
-        );
     }
 
     #[test]
@@ -11156,15 +10657,6 @@ mod tests {
         assert_eq!(grid.add_row(), Some(1));
         assert!(grid.editable(1, 0), "BY DEFAULT takes a value");
         assert!(!grid.editable(1, 1), "GENERATED ALWAYS does not");
-
-        let mysql = generated(
-            db::Engine::MySql,
-            &[
-                definition("id", "AUTO_INCREMENT"),
-                definition("body", "'none'"),
-            ],
-        );
-        assert_eq!(mysql, ["id"]);
     }
 
     #[test]
@@ -11534,13 +11026,9 @@ mod tests {
         assert!(!grid.toggle_marks(&[]), "nothing picked changes nothing");
     }
 
-    /// A document's fields that cannot be written (an operator-like or dotted
-    /// name, the empty name) are still part of it, and the re-read holds them:
-    /// left out of the fetched cells, the document would never compare whole.
-    /// A SQL result's column that is not the target's stays out.
     #[test]
-    fn a_documents_fetched_cells_hold_the_fields_it_cannot_write() {
-        let result = |engine_columns: Vec<Option<String>>| QueryResult {
+    fn a_sql_results_computed_columns_stay_out_of_fetched_cells() {
+        let result = QueryResult {
             columns: vec![
                 typed("_id", "int"),
                 typed("$set", "string"),
@@ -11555,29 +11043,18 @@ mod tests {
             edit: Some(EditTarget {
                 schema: "dbdelve_dev".into(),
                 table: "accounts".into(),
-                columns: engine_columns,
+                columns: vec![Some("_id".into()), None, None],
                 keys: vec![0],
                 ..Default::default()
             }),
             ..QueryResult::default()
         };
-        let names = |grid: &ResultGrid| -> Vec<String> {
-            grid.fetched_cells(0)
-                .into_iter()
-                .map(|cell| cell.column)
-                .collect()
-        };
-        let document = ResultGrid::new(
-            result(vec![Some("_id".into()), None, None]),
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::MongoDb);
-        assert_eq!(names(&document), ["_id", "$set", "a.b"]);
-        let table = ResultGrid::new(
-            result(vec![Some("_id".into()), None, None]),
-            Mode::ReadWrite,
-        )
-        .with_engine(db::Engine::Sqlite);
-        assert_eq!(names(&table), ["_id"]);
+        let table = ResultGrid::new(result, Mode::ReadWrite).with_engine(db::Engine::Sqlite);
+        let names: Vec<String> = table
+            .fetched_cells(0)
+            .into_iter()
+            .map(|cell| cell.column)
+            .collect();
+        assert_eq!(names, ["_id"]);
     }
 }
