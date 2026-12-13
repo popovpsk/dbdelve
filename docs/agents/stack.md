@@ -73,7 +73,7 @@ bridge process loads a driver manager or a vendor driver.
 **Build profiles are deliberate.** `[profile.dev.package."*"] opt-level = 3`
 builds dependencies optimized, because GPUI lays out and shapes text on the CPU
 every frame; deleting it makes the grid crawl. `[profile.release]` sets
-`lto = "thin"` and `codegen-units = 1`.
+`lto = "thin"` and `codegen-units = 16`.
 
 **`default-features = false` on `ureq` states what its defaults happen to be.**
 `rustls` there is rustls *on ring* with `webpki-roots`, both already in the
