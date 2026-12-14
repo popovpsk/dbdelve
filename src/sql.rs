@@ -1598,6 +1598,8 @@ pub fn is_generated_select(engine: Engine, sql: &str) -> bool {
             .any(|node| node.kind() == "select")
         && !forbidden(root)
         && !deletes_anything(root)
+        && !writes_anything(root)
+        && !commented(root, sql)
 }
 
 /// The statements to check, seeing through the transaction that brackets a
@@ -1726,6 +1728,16 @@ fn deletes_anything(node: tree_sitter::Node) -> bool {
     let mut cursor = node.walk();
     matches!(node.kind(), "delete" | "keyword_delete")
         || node.children(&mut cursor).any(deletes_anything)
+}
+
+/// Any `INSERT`, `UPDATE` or `SELECT … INTO` anywhere in the tree, including
+/// inside a CTE (`WITH x AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM x`).
+fn writes_anything(node: tree_sitter::Node) -> bool {
+    let mut cursor = node.walk();
+    matches!(
+        node.kind(),
+        "insert" | "keyword_insert" | "update" | "keyword_update" | "keyword_into"
+    ) || node.children(&mut cursor).any(writes_anything)
 }
 
 /// The columns a single-row `DELETE`'s `WHERE` names, read out of the parse
@@ -3737,14 +3749,29 @@ const HOLD_IGNORING_CALLS: &[&str] = &[
     "pg_promote",
     "pg_switch_wal",
     "pg_create_restore_point",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_stat_file",
     "pg_file_write",
     "pg_file_rename",
     "pg_file_unlink",
+    "pg_stat_reset",
+    "pg_stat_reset_shared",
+    "pg_stat_reset_single_table_counters",
+    "pg_stat_reset_single_function_counters",
+    "pg_stat_reset_slru",
+    "pg_stat_reset_replication_slot",
+    "pg_log_backend_memory_contexts",
     "lo_import",
     "lo_export",
     "dblink",
     "dblink_exec",
     "dblink_send_query",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_disconnect",
+    "dblink_open",
 ];
 
 /// The settings that hold a session to reads: Postgres's
@@ -7712,6 +7739,10 @@ mod tests {
         // path, and this is what fails if the SELECT gate is not updated too.
         for sql in [
             r#"WITH x AS (DELETE FROM "t" RETURNING *) SELECT * FROM x LIMIT 1000"#,
+            r#"WITH x AS (UPDATE "t" SET "a" = 1 RETURNING *) SELECT * FROM x LIMIT 1000"#,
+            r#"WITH x AS (INSERT INTO "t" VALUES (1) RETURNING *) SELECT * FROM x LIMIT 1000"#,
+            r#"SELECT * INTO "copy" FROM "t""#,
+            r#"SELECT * FROM "t" WHERE "id" = 1 -- LIMIT 1000"#,
             r#"WITH x AS (SELECT 1 AS a) SELECT * FROM x WHERE a IN (SELECT 1); DROP TABLE "t""#,
         ] {
             assert!(

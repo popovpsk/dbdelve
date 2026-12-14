@@ -7,7 +7,6 @@ legacy Postgres(
             ),
             database: "app",
             user: "ada",
-            password: "",
             password_command: None,
             sslmode: Prefer,
             root_certificate: None,
@@ -22,6 +21,7 @@ legacy Postgres(
                 application_name: None,
                 connect_timeout: None,
             },
+            ..
         },
         service: None,
     },
@@ -35,7 +35,6 @@ pg Postgres(
             ),
             database: "orders",
             user: "ada",
-            password: "",
             password_command: None,
             sslmode: VerifyFull,
             root_certificate: Some(
@@ -67,6 +66,7 @@ pg Postgres(
                 application_name: None,
                 connect_timeout: None,
             },
+            ..
         },
         service: None,
     },
@@ -78,7 +78,6 @@ alias Postgres(
             port: None,
             database: "postgres",
             user: "postgres",
-            password: "",
             password_command: None,
             sslmode: Prefer,
             root_certificate: None,
@@ -93,6 +92,7 @@ alias Postgres(
                 application_name: None,
                 connect_timeout: None,
             },
+            ..
         },
         service: Some(
             "reports",
@@ -111,7 +111,6 @@ mssql SqlServer(
         ),
         database: "dbdelve_dev",
         user: "sa",
-        password: "",
         password_command: None,
         sslmode: VerifyCa,
         root_certificate: Some(
@@ -130,6 +129,7 @@ mssql SqlServer(
             application_name: None,
             connect_timeout: None,
         },
+        ..
     },
 )
 redis Redis(
@@ -140,7 +140,6 @@ redis Redis(
         ),
         database: "2",
         user: "default",
-        password: "",
         password_command: None,
         sslmode: Disable,
         root_certificate: None,
@@ -155,6 +154,7 @@ redis Redis(
             application_name: None,
             connect_timeout: None,
         },
+        ..
     },
 )
 clk ClickHouse(
@@ -165,7 +165,6 @@ clk ClickHouse(
         ),
         database: "analytics",
         user: "ada",
-        password: "",
         password_command: None,
         sslmode: VerifyFull,
         root_certificate: Some(
@@ -191,6 +190,7 @@ clk ClickHouse(
             application_name: None,
             connect_timeout: None,
         },
+        ..
     },
 )
 proxied ClickHouse(
@@ -201,7 +201,6 @@ proxied ClickHouse(
         ),
         database: "app",
         user: "app",
-        password: "",
         password_command: None,
         sslmode: Prefer,
         root_certificate: None,
@@ -224,5 +223,6 @@ proxied ClickHouse(
             application_name: None,
             connect_timeout: None,
         },
+        ..
     },
 )

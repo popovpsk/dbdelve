@@ -317,13 +317,28 @@ impl Workspace {
         // `prefer` is exactly what it was connecting as. A mode this build
         // cannot read is the other case, and it fails closed: whatever was
         // asked for, it was not something weaker than the strictest rung.
-        let (sslmode, unreadable_mode) = match stored.sslmode.as_deref() {
+        let (mut sslmode, mut unreadable_mode) = match stored.sslmode.as_deref() {
             None => (SslMode::default(), None),
             Some(stored) => match SslMode::parse(stored) {
                 Ok(mode) => (mode, None),
                 Err(message) => (SslMode::VerifyFull, Some(message)),
             },
         };
+        if unreadable_mode.is_none()
+            && stored.service.is_none()
+            && stored
+                .root_certificate
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+        {
+            match sslmode.with_root_certificate(true) {
+                Ok(mode) => sslmode = mode,
+                Err(message) => {
+                    sslmode = SslMode::VerifyCa;
+                    unreadable_mode = Some(message);
+                }
+            }
+        }
         let (config, unreadable_engine) = match restored_config(&stored, sslmode) {
             Ok(restored) => restored,
             Err(_) => {

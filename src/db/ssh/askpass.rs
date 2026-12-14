@@ -182,7 +182,11 @@ fn ask(address: &str, token: &str, prompt: &str) -> Option<String> {
     if !prompt.starts_with(KEY_PROMPT) {
         return None;
     }
-    let mut stream = TcpStream::connect_timeout(&address.parse().ok()?, ANSWERED_WITHIN).ok()?;
+    let address: SocketAddr = address.parse().ok()?;
+    if !address.ip().is_loopback() {
+        return None;
+    }
+    let mut stream = TcpStream::connect_timeout(&address, ANSWERED_WITHIN).ok()?;
     stream.set_read_timeout(Some(ANSWERED_WITHIN)).ok()?;
     stream.write_all(token.as_bytes()).ok()?;
     stream.shutdown(Shutdown::Write).ok()?;
@@ -248,6 +252,7 @@ mod tests {
             Some("correct horse")
         );
         assert!(askpass.answered());
+        assert_eq!(ask("192.0.2.1:22", &askpass.token, PROMPT), None);
         // ssh asks again after a passphrase that did not decrypt the key.
         assert_eq!(
             ask(&address, &askpass.token, PROMPT).as_deref(),

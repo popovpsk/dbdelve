@@ -223,7 +223,7 @@ fn bare_for_sh(before: &str) -> bool {
             (Quote::Double, '"') => quote = Quote::None,
             (Quote::None, '`' | '#') | (Quote::Double, '`') => return false,
             (Quote::None, '<') if next == Some('<') => return false,
-            (Quote::None, '$') if next == Some('\'') => return false,
+            (Quote::None, '$') if matches!(next, Some('\'' | '{')) => return false,
             (Quote::Double, '$') if matches!(next, Some('(' | '{')) => return false,
             _ => {}
         }
@@ -232,12 +232,14 @@ fn bare_for_sh(before: &str) -> bool {
 }
 
 /// cmd's own rules: a double quote opens or closes, and outside quotes a
-/// caret escapes the next character.
+/// caret escapes the next character. A `%` before the placeholder expands at
+/// run time before quote parsing and could flip the quote state.
 fn bare_for_cmd(before: &str) -> bool {
     let mut quoted = false;
     let mut escaped = false;
     for char in before.chars() {
         match char {
+            '%' => return false,
             _ if escaped => escaped = false,
             '"' => quoted = !quoted,
             '^' if !quoted => escaped = true,
@@ -477,8 +479,10 @@ fn shell(line: &str) -> Command {
 #[cfg(windows)]
 fn shell(line: &str) -> Command {
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
 
-    let mut command = Command::new("cmd");
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut command = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
     // `/S` has cmd strip exactly the outer quotes and keep every other, and
     // `/D` skips AutoRun, whose output would be read as the password. Raw,
     // since std quotes for a program's argument parser, which cmd is not.
@@ -592,6 +596,7 @@ mod tests {
             r#"printf "$(echo " "#,
             "printf %s $",
             "printf %s $'a\\' ' ",
+            "printf %s ${FOO:-",
             "cat <<EOF\n'",
             "# it's\nprintf %s '",
         ] {
@@ -604,7 +609,7 @@ mod tests {
         for admitted in ["token --user ", r#"token "a b" "#, r#"token ^" "#] {
             assert!(bare_for_cmd(admitted), "{admitted}");
         }
-        for refused in [r#"token ""#, r#"token "a b"#, "token ^"] {
+        for refused in [r#"token ""#, r#"token "a b"#, "token ^", "token %VAR% "] {
             assert!(!bare_for_cmd(refused), "{refused}");
         }
     }

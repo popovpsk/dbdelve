@@ -180,7 +180,7 @@ pub(crate) fn kind_of(error: &keyring::Error) -> &'static str {
 /// [`kind_of`], and for a failure of the platform's own its message too, which
 /// is what tells a denied prompt from a locked keychain. That message comes
 /// from the platform's status code, not from the item.
-fn described(error: &keyring::Error) -> String {
+pub(crate) fn described(error: &keyring::Error) -> String {
     match error {
         keyring::Error::PlatformFailure(inner) | keyring::Error::NoStorageAccess(inner) => {
             format!("{}: {inner}", kind_of(error))
@@ -234,11 +234,21 @@ const VAULT_VERSION: u32 = 2;
 
 /// Every secret a build keeps, by profile id. Strict, as a vault read as
 /// empty or short would be written back that way at the next save.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vault {
     version: u32,
     profiles: BTreeMap<String, Saved>,
+}
+
+/// By hand, so no secret reaches a log line or panic message.
+impl std::fmt::Debug for Vault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vault")
+            .field("version", &self.version)
+            .field("profiles", &self.profiles.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Only the version, read before the rest, as a newer vault's fields are
@@ -248,7 +258,7 @@ struct Version {
     version: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +268,17 @@ struct Saved {
     /// New in version 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_password: Option<String>,
+}
+
+/// By hand, so no secret reaches a log line or panic message.
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Saved")
+            .field("has_password", &self.password.is_some())
+            .field("has_ssh_passphrase", &self.ssh_passphrase.is_some())
+            .field("has_proxy_password", &self.proxy_password.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Saved {
@@ -1237,5 +1258,20 @@ mod tests {
                 .as_deref(),
             Some("dev")
         );
+    }
+
+    #[test]
+    fn vault_and_saved_debug_omit_secrets() {
+        let saved = Saved {
+            password: Some("db-secret".into()),
+            ssh_passphrase: Some("ssh-secret".into()),
+            proxy_password: Some("proxy-secret".into()),
+        };
+        let mut vault = Vault::default();
+        vault.profiles.insert("p".into(), saved.clone());
+        let formatted = format!("{saved:?} {vault:?}");
+        for secret in ["db-secret", "ssh-secret", "proxy-secret"] {
+            assert!(!formatted.contains(secret), "{formatted}");
+        }
     }
 }

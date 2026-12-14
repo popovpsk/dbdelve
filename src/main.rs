@@ -177,6 +177,8 @@ fn connection_config_from(
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty())
     };
+    let root_certificate = path("PGSSLROOTCERT");
+    let sslmode = sslmode.with_root_certificate(root_certificate.is_some())?;
 
     let port = port
         .map(|port| {
@@ -196,7 +198,7 @@ fn connection_config_from(
         password: variable("PGPASSWORD").unwrap_or_default(),
         password_command: None,
         sslmode,
-        root_certificate: path("PGSSLROOTCERT"),
+        root_certificate,
         client_certificate: path("PGSSLCERT"),
         client_key: path("PGSSLKEY"),
         // No `PG*` variable means it, and dbdelve is not inventing one.

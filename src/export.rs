@@ -234,16 +234,25 @@ fn insert_literal(engine: Engine, cell: Option<&str>, column: &Column, one_line:
 /// Whether `value` is already a bare binary literal -- SQL Server and
 /// MySQL's `0xAB`, SQLite's `x'AB'` -- and not the text either would be if
 /// quoted as a string, which is what running the `INSERT` as text would
-/// store.
+/// store. The payload itself must be even-length hex digits, because SQLite
+/// lets a `BLOB` column hold arbitrary text that merely starts with `0x` or
+/// `x'…'`.
 fn is_bare_binary_literal(value: &str) -> bool {
-    value
-        .get(..2)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"))
-        || (value
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x'"))
-            && value.len() > 2
-            && value.ends_with('\''))
+    let hex = if let Some(rest) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        rest
+    } else if let Some(rest) = value
+        .strip_prefix("x'")
+        .or_else(|| value.strip_prefix("X'"))
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        rest
+    } else {
+        return false;
+    };
+    hex.len().is_multiple_of(2) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Bumped whenever [`CopiedRows`] changes shape. A paste reads only the
@@ -484,11 +493,14 @@ impl Spool {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
                 Ok(file) => {
                     return Ok(Self {
                         path,
@@ -1137,6 +1149,16 @@ mod tests {
         };
 
         assert_eq!(literal(Engine::SqlServer, "0x", "varbinary"), "0x");
+        assert_eq!(literal(Engine::Sqlite, "x''", "blob"), "x''");
+        assert_eq!(
+            literal(Engine::Sqlite, "0x1); DROP TABLE t; --", "blob"),
+            "'0x1); DROP TABLE t; --'"
+        );
+        assert_eq!(
+            literal(Engine::Sqlite, "x'not hex'", "blob"),
+            "'x''not hex'''"
+        );
+        assert_eq!(literal(Engine::Sqlite, "0xABC", "blob"), "'0xABC'");
     }
 
     #[test]

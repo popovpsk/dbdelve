@@ -639,6 +639,9 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
                 .into(),
         );
     }
+    if service.is_none() {
+        sslmode = sslmode.with_root_certificate(root_certificate.is_some())?;
+    }
     let host = match parsed.get_hosts() {
         [Host::Tcp(host)] => host.clone(),
         [] if service.is_some() => String::new(),

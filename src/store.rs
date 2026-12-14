@@ -1448,7 +1448,7 @@ pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
         }
         match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(failed(error.to_string())),
+            Err(error) => Err(failed(secrets::described(&error))),
         }
     })
 }
@@ -1525,7 +1525,8 @@ fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String>
             Err(format!("The keychain {what} is not valid text."))
         }
         Err(error) => Err(format!(
-            "Could not read the {what} from the keychain: {error}"
+            "Could not read the {what} from the keychain: {}",
+            secrets::described(&error)
         )),
     }
 }
@@ -1542,7 +1543,7 @@ fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), Strin
     } else {
         keychain_entry(kind, &variant, profile_id)?
             .set_password(secret)
-            .map_err(|error| error.to_string())
+            .map_err(|error| secrets::described(&error))
     };
     saved.map_err(|error| {
         format!(
@@ -1557,8 +1558,12 @@ fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), Strin
 /// variant name, which is what keeps a dev build's passwords apart from a
 /// release build's. macOS keeps them in [`secrets::Vaults`].
 fn keychain_entry(kind: Secret, variant: &str, profile_id: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(&kind.item_service(variant), profile_id)
-        .map_err(|error| format!("Could not reach the keychain: {error}"))
+    keyring::Entry::new(&kind.item_service(variant), profile_id).map_err(|error| {
+        format!(
+            "Could not reach the keychain: {}",
+            secrets::described(&error)
+        )
+    })
 }
 
 pub fn saved_queries(profile_id: &str) -> Vec<String> {
@@ -1804,17 +1809,22 @@ impl HistoryEntry {
 /// would make every run a rewrite of the file.
 pub fn append_history(profile_id: &str, entry: &HistoryEntry) -> Result<(), String> {
     let directory = query_directory(profile_id)?;
-    fs::create_dir_all(&directory)
+    create_private_dir(&directory)
         .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
     let path = directory.join(HISTORY_FILE);
     let line = serde_json::to_string(entry)
         .map_err(|error| format!("Could not encode the statement: {error}"))?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-    secure(&path)?;
+    secure_file(&file, &path)?;
     writeln!(file, "{line}")
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     compact_history(&path);
@@ -2415,7 +2425,7 @@ fn write_file_with(
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        create_private_dir(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2440,7 +2450,11 @@ fn write_file_with(
     let written = file
         .write_all(contents.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", temporary.display()))
-        .and_then(|()| secure(&temporary))
+        .and_then(|()| secure_file(&file, &temporary))
+        .and_then(|()| {
+            file.sync_all()
+                .map_err(|error| format!("Could not flush {}: {error}", temporary.display()))
+        })
         .and_then(|()| {
             drop(file);
             install(&temporary, path)
@@ -2571,6 +2585,19 @@ pub(crate) fn ssh_key_directory() -> Result<PathBuf, String> {
     Ok(dbdelve_directory()?.join("ssh-keys"))
 }
 
+/// Creates a DBDelve-owned directory readable only by this user on Unix
+/// (`0700`), so other local users cannot list query/grid/log filenames.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 /// Connection settings live in these files -- host, port, user, database --
 /// so `0600` holds regardless of whether `path` is being created or replaced.
 /// `OpenOptions::mode` only sets this at creation, which is not enough for a
@@ -2578,16 +2605,16 @@ pub(crate) fn ssh_key_directory() -> Result<PathBuf, String> {
 ///
 /// Windows has no mode bits. The file is created under the user's roaming
 /// profile, and that directory's ACL is what keeps other users out.
-fn secure(path: &Path) -> Result<(), String> {
+fn secure_file(file: &fs::File, path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("Could not set permissions on {}: {error}", path.display()))
     }
     #[cfg(windows)]
     {
-        let _ = path;
+        let _ = (file, path);
         Ok(())
     }
 }

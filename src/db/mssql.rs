@@ -2048,10 +2048,17 @@ async fn login(
             let tcp = TcpStream::from_std(tcp)?;
             let mut client = match Client::connect(config, tcp.compat_write()).await {
                 // Not through a tunnel, which reaches only the server it was
-                // opened to; the error names where the login was sent.
+                // opened to; the error names where the login was sent. Also
+                // refuse a remote server redirecting the login to a local port.
                 Err(tiberius::error::Error::Routing { host, port })
                     if !redirected && dial.is_none() =>
                 {
+                    if !is_local_host(&server.host) && is_local_host(&host) {
+                        return Err(tiberius::error::Error::Io {
+                            kind: std::io::ErrorKind::PermissionDenied,
+                            message: "Refused TDS routing redirect to a local address.".into(),
+                        });
+                    }
                     redirected = true;
                     server.host = host;
                     server.port = Some(port);
@@ -2078,6 +2085,16 @@ async fn login(
             server.endpoint()
         ),
     })?
+}
+
+fn is_local_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.ends_with(".localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 /// What one submission returned: its first result set, with any others behind

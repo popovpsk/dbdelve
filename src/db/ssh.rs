@@ -652,6 +652,17 @@ fn ssh_args(
 
 /// What every session of ours passes ssh, around `session`'s own options, up
 /// to and including the host.
+fn unsafe_ssh_token(value: &str) -> bool {
+    value.chars().any(|char| {
+        char.is_whitespace()
+            || char.is_control()
+            || matches!(
+                char,
+                '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\'' | '"' | '\\' | '(' | ')'
+            )
+    })
+}
+
 fn session_args(
     ssh: &SshTunnel,
     session: impl IntoIterator<Item = String>,
@@ -661,6 +672,18 @@ fn session_args(
             "SSH host {} starts with '-', which ssh would read as an option.",
             ssh.host
         )));
+    }
+    // OpenSSH < 9.6 expands `%h`/`%r` into ProxyCommand/LocalCommand without
+    // rejecting shell metacharacters (CVE-2023-51385).
+    if unsafe_ssh_token(&ssh.host) {
+        return Err(plain_error(
+            "SSH host contains whitespace or shell metacharacters.".into(),
+        ));
+    }
+    if unsafe_ssh_token(&ssh.user) {
+        return Err(plain_error(
+            "SSH username contains whitespace or shell metacharacters.".into(),
+        ));
     }
     let identity = ssh.identity_file.as_ref().filter(|path| !path.is_empty());
     if let Some(error) = identity.and_then(|path| SshTunnel::identity_file_error(path)) {
@@ -1174,14 +1197,17 @@ fn ssh_command() -> Command {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
 
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("ssh.exe").is_file()));
-    let program = if on_path {
-        PathBuf::from("ssh")
-    } else {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        Path::new(&root).join(r"System32\OpenSSH\ssh.exe")
-    };
+    let program = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path).find_map(|dir| {
+                let candidate = dir.join("ssh.exe");
+                candidate.is_file().then_some(candidate)
+            })
+        })
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            Path::new(&root).join(r"System32\OpenSSH\ssh.exe")
+        });
     let mut command = Command::new(program);
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     command
@@ -1364,6 +1390,24 @@ mod tests {
             ssh_args(&blank_identity, 40000, "db.internal", 5432).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn host_and_user_reject_shell_metacharacters() {
+        for bad in ["host`id`", "host$(id)", "host;sh", "host name", "host\n"] {
+            assert!(
+                ssh_args(&tunnel(bad), 40000, "db.internal", 5432).is_err(),
+                "{bad:?}"
+            );
+            let with_user = SshTunnel {
+                user: bad.to_owned(),
+                ..tunnel("bastion")
+            };
+            assert!(
+                ssh_args(&with_user, 40000, "db.internal", 5432).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

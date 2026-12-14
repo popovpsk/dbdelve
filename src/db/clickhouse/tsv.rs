@@ -30,6 +30,10 @@ const HELD_LIMIT: usize = 64 * 1024;
 /// sends there is longer than this.
 const FRAME_LIMIT: u64 = 1024 * 1024;
 
+/// Bounds one TSV line so a compressed or unterminated body cannot grow
+/// `self.raw` without limit.
+const MAX_LINE_BYTES: u64 = 256 * 1024 * 1024;
+
 const CHUNK: usize = 8192;
 
 const FRAME_OPEN: &[u8] = b"\r\n__exception__\r\n";
@@ -641,12 +645,17 @@ impl<R: BufRead> Reader<R> {
     /// body, otherwise whether the line was terminated.
     fn read_line(&mut self) -> Result<Option<bool>, DbError> {
         self.raw.clear();
-        let read = self
-            .source
+        let read = (&mut self.source)
+            .take(MAX_LINE_BYTES + 1)
             .read_until(b'\n', &mut self.raw)
             .map_err(read_failed)?;
         if read == 0 {
             return Ok(None);
+        }
+        if (self.raw.len() as u64) > MAX_LINE_BYTES {
+            return Err(plain_error(
+                "ClickHouse response row exceeded the 256 MiB line limit.".into(),
+            ));
         }
         let terminated = self.raw.last() == Some(&b'\n');
         let mut end = self.raw.len() - usize::from(terminated);

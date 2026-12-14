@@ -111,6 +111,13 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
         (true, None) => SslMode::VerifyFull,
         (false, None) => SslMode::Disable,
     };
+    if root_certificate.is_some() && sslmode == SslMode::Disable {
+        return Err(
+            "A root certificate needs TLS: use rediss:// or an sslmode of require or stricter."
+                .into(),
+        );
+    }
+    let sslmode = sslmode.with_root_certificate(root_certificate.is_some())?;
 
     Ok(ServerConfig {
         host,

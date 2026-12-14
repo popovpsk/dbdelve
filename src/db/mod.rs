@@ -1076,6 +1076,8 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         }
     }
 
+    let sslmode = sslmode.with_root_certificate(root_certificate.is_some())?;
+
     Ok(ServerConfig {
         host,
         port: parsed.port(),
@@ -1153,7 +1155,7 @@ impl SshTunnel {
 }
 
 /// What an engine needs to reach a server. SQLite has none of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ServerConfig {
     pub host: String,
     pub port: Option<u16>,
@@ -1218,6 +1220,29 @@ pub struct ServerConfig {
     /// onto the one driver field it names. Config, so every connection opened
     /// from it carries them.
     pub properties: Properties,
+}
+
+/// By hand, so the password reaches no log line or panic message.
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password_command", &self.password_command)
+            .field("sslmode", &self.sslmode)
+            .field("root_certificate", &self.root_certificate)
+            .field("client_certificate", &self.client_certificate)
+            .field("client_key", &self.client_key)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("ssh", &self.ssh)
+            .field("proxy", &self.proxy)
+            .field("schema", &self.schema)
+            .field("time_zone", &self.time_zone)
+            .field("properties", &self.properties)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The longest a session time zone may be.
@@ -7043,5 +7068,16 @@ mod tests {
             "a connection of its own has none"
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn server_config_debug_omits_password() {
+        let config = ServerConfig {
+            host: "db.internal".into(),
+            user: "ada".into(),
+            password: "super-secret-password".into(),
+            ..ServerConfig::default()
+        };
+        assert!(!format!("{config:?}").contains("super-secret-password"));
     }
 }

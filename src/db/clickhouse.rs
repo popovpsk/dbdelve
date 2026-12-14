@@ -383,8 +383,34 @@ impl Drop for Running<'_> {
     }
 }
 
+/// `base` is formatted into every request URL, so URI delimiters in `host`
+/// would split the authority or turn `:{port}/?{params}` (including
+/// `readonly=2`) into a fragment.
+fn checked_host(host: &str) -> Result<String, DbError> {
+    if host.chars().any(char::is_control) {
+        return Err(plain_error(
+            "ClickHouse host contains characters that cannot appear in a URL host.".into(),
+        ));
+    }
+    let host = host.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|char| matches!(char, '/' | '?' | '#' | '@' | '\\') || char.is_whitespace())
+    {
+        return Err(plain_error(
+            "ClickHouse host contains characters that cannot appear in a URL host.".into(),
+        ));
+    }
+    Ok(match host.contains(':') && !host.starts_with('[') {
+        true => format!("[{host}]"),
+        false => host.to_string(),
+    })
+}
+
 impl Connection {
     pub fn open(server: &ServerConfig) -> Result<Self, DbError> {
+        checked_host(&server.host)?;
         let port = http::port(server);
         tunnelled(server, port, |tunnel| {
             let unchecked = |scheme| {
@@ -6652,6 +6678,22 @@ mod live {
         let read = ran(&connection, &format!("SELECT * FROM {temporary}"));
         assert_eq!(read.edit, None);
         assert_eq!(read.read_only_reason.as_deref(), Some(edit::TEMPORARY));
+    }
+
+    #[test]
+    fn checked_host_rejects_uri_delimiters_and_brackets_ipv6() {
+        assert_eq!(checked_host("ch.example.test").unwrap(), "ch.example.test");
+        assert_eq!(checked_host("::1").unwrap(), "[::1]");
+        for bad in [
+            "",
+            "ch.example.test/?readonly=0#",
+            "ch.example.test#frag",
+            "user@ch.example.test",
+            "ch.example.test/path",
+            "ch.example.test\r\n",
+        ] {
+            assert!(checked_host(bad).is_err(), "{bad:?}");
+        }
     }
 
     crate::db::conformance::suite!(

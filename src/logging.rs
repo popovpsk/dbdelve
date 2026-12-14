@@ -77,7 +77,7 @@ pub(crate) fn install() {
     let file = directory().and_then(|directory| {
         // Made here, since the appender reads the folder for files to prune
         // before it creates it, and says so on stderr.
-        std::fs::create_dir_all(&directory).ok()?;
+        crate::store::create_private_dir(&directory).ok()?;
         RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
             .filename_prefix(PREFIX)
@@ -233,17 +233,21 @@ pub(crate) fn install_panic_log() {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_secs())
             .unwrap_or_default();
-        if std::fs::create_dir_all(&directory).is_ok()
-            && let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(directory.join("panic.log"))
-        {
-            let _ = writeln!(
-                file,
-                "--- {at} (unix seconds)\n{info}\n{}",
-                std::backtrace::Backtrace::force_capture()
-            );
+        if crate::store::create_private_dir(&directory).is_ok() {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            if let Ok(mut file) = options.open(directory.join("panic.log")) {
+                let _ = writeln!(
+                    file,
+                    "--- {at} (unix seconds)\n{info}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
         }
         tracing::error!("{info}");
         previous(info);

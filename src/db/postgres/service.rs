@@ -209,20 +209,9 @@ fn filled(server: &ServerConfig, settings: &[(String, String)]) -> Result<Server
             other => return Err(format!("{other} is not a setting dbdelve can use.")),
         }
     }
-    // libpq checks a named root certificate on any encrypted connection, so a
-    // pin must not end up encrypted to anybody who answers. `prefer` cannot
-    // become `verify-ca` without losing its plaintext fallback, so it is refused.
-    if filled.root_certificate.is_some() {
-        match filled.sslmode {
-            SslMode::Require => filled.sslmode = SslMode::VerifyCa,
-            SslMode::Prefer => {
-                return Err(
-                    "a root certificate needs an sslmode of require or stricter.".to_string(),
-                );
-            }
-            _ => {}
-        }
-    }
+    filled.sslmode = filled
+        .sslmode
+        .with_root_certificate(filled.root_certificate.is_some())?;
     Ok(filled)
 }
 

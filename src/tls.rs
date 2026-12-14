@@ -118,6 +118,22 @@ impl SslMode {
         }
     }
 
+    /// libpq checks a named root certificate on any encrypted connection, so a
+    /// pin must not end up encrypted to anybody who answers. `prefer` cannot
+    /// become `verify-ca` without losing its plaintext fallback, so it is refused.
+    pub fn with_root_certificate(self, has_root_certificate: bool) -> Result<Self, String> {
+        if !has_root_certificate {
+            return Ok(self);
+        }
+        match self {
+            Self::Require => Ok(Self::VerifyCa),
+            Self::Prefer => {
+                Err("a root certificate needs an sslmode of require or stricter.".to_string())
+            }
+            mode => Ok(mode),
+        }
+    }
+
     /// What goes in the connection string. The driver decides only whether to
     /// negotiate and whether a refusal is fatal; everything above that is
     /// decided by the verifier this module builds.
@@ -460,6 +476,27 @@ mod tests {
         assert!(!SslMode::Require.checks_certificate());
         assert!(SslMode::VerifyCa.checks_certificate());
         assert!(SslMode::VerifyFull.checks_certificate());
+    }
+
+    #[test]
+    fn a_root_certificate_upgrades_require_and_refuses_prefer() {
+        assert_eq!(
+            SslMode::Require.with_root_certificate(true),
+            Ok(SslMode::VerifyCa)
+        );
+        assert_eq!(
+            SslMode::VerifyFull.with_root_certificate(true),
+            Ok(SslMode::VerifyFull)
+        );
+        assert_eq!(
+            SslMode::Disable.with_root_certificate(true),
+            Ok(SslMode::Disable)
+        );
+        assert_eq!(
+            SslMode::Prefer.with_root_certificate(false),
+            Ok(SslMode::Prefer)
+        );
+        assert!(SslMode::Prefer.with_root_certificate(true).is_err());
     }
 
     #[test]

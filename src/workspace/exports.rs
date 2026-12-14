@@ -1122,7 +1122,11 @@ pub(super) fn write_replacing<T>(
     write: impl FnOnce(&mut BufWriter<File>) -> Result<T, Ended>,
 ) -> Result<T, Ended> {
     let failed = could_not_write(path);
-    let (partial, file) = staging(path).map_err(&failed)?;
+    let existing_permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let (partial, file) = staging(path, existing_permissions.is_some()).map_err(&failed)?;
+    if let Some(permissions) = existing_permissions {
+        file.set_permissions(permissions).map_err(&failed)?;
+    }
     let mut out = BufWriter::new(file);
     let written = write(&mut out).and_then(|value| {
         // Closed before the rename, which Windows refuses over an open file.
@@ -1140,7 +1144,7 @@ pub(super) fn write_replacing<T>(
 /// A new file beside `path` that nothing else writes: named apart per export,
 /// and created only if no file has that name, so two exports to one path
 /// never share an inode, and a `.partial` of anyone else's is never truncated.
-fn staging(path: &Path) -> io::Result<(PathBuf, File)> {
+fn staging(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     loop {
         let mut name = OsString::from(".");
@@ -1151,11 +1155,16 @@ fn staging(path: &Path) -> io::Result<(PathBuf, File)> {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let candidate = path.with_file_name(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

@@ -160,9 +160,14 @@ pub(crate) fn write(path: &Path, text: &str, bom: bool) -> Result<Stamp, String>
         std::process::id(),
         NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if permissions.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&temporary)
         .map_err(|error| format!("Could not save {name}: {error}"))?;
     let written = (|| -> io::Result<Stamp> {
