@@ -166,12 +166,6 @@ pub(crate) struct Profile {
     /// unchanged filter all the same, and asks again under a changed one, so
     /// its keypress always ends in the palette.
     pub(crate) listings: u64,
-    /// The server's logins and roles, read for the connections tree's Users
-    /// and roles row and its tab.
-    pub(crate) roles: RolesState,
-    /// The latest read of `roles` started: an earlier one landing after it
-    /// would put back what a role change since has altered.
-    pub(crate) roles_request: u64,
     /// The session opened for each other database of the server, by name,
     /// for the connections tree to read its catalog over. Never the profile's
     /// own connection, and dropped with it.
@@ -838,13 +832,6 @@ impl Profile {
         self.database_catalogs.clear();
         self.database_catalogs_shown.clear();
         self.session.schema_export = None;
-        // The Users and roles tab's kept session is one more, and stays open
-        // past a disconnect or an idle close unless it is let go of here.
-        for tab in &self.session.objects {
-            if let ObjectBody::Users { side, .. } = &tab.body {
-                side.release();
-            }
-        }
     }
 
     /// Let go of each session open for a database `shown` hides that only the
@@ -1027,8 +1014,6 @@ impl Profile {
             .session
             .objects
             .iter()
-            // Users and roles is read again from the server, not restored.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. }))
             .map(|tab| store::StoredObject {
                 active: active == Tab::Object(tab.id),
                 ..tab.stored(engine, cx)
@@ -1044,33 +1029,19 @@ impl Profile {
         // decide the meaning of.
         let server = self.config.server();
         let password_command = server.and_then(|server| server.password_command.as_ref());
-        let external = match &self.config {
-            ConnectionConfig::External(external) => Some(external),
-            _ => None,
-        };
         store::StoredProfile {
             id: self.id.clone(),
             name: self.name.clone(),
             host: server.map(|server| server.host.clone()).unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
-            user: server
-                .map(|server| server.user.clone())
-                .or_else(|| external.map(|external| external.user.clone()))
-                .unwrap_or_default(),
+            user: server.map(|server| server.user.clone()).unwrap_or_default(),
             sslmode: server.map(|server| server.sslmode.as_str().to_string()),
             root_certificate: server.and_then(|server| server.root_certificate.clone()),
             client_certificate: server.and_then(|server| server.client_certificate.clone()),
             client_key: server.and_then(|server| server.client_key.clone()),
             service: self.config.service().map(str::to_string),
-            // A plugin profile's engine is the plugin, and its dialect is
-            // `speaks`: `engine()` answers with the dialect.
-            engine: Some(match external {
-                Some(external) => format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into(),
-                None => engine.as_str().into(),
-            }),
-            speaks: external.map(|external| external.speaks.as_str().to_string()),
-            connection: external.map(|external| external.connection.clone()),
+            engine: Some(engine.as_str().into()),
             path: match &self.config {
                 ConnectionConfig::Sqlite { path, .. } => Some(path.clone()),
                 _ => None,
@@ -1119,7 +1090,6 @@ impl Profile {
             // property of its tab now. Kept on the stored shape only so a
             // profile written by an older build still loads with its buffer.
             open_query: None,
-            ssm: self.config.ssm().cloned(),
             proxy: self.config.proxy().cloned(),
             open_rows: self.open_rows.iter().take(OPEN_ROWS_CAP).cloned().collect(),
             selected_rows: self
@@ -1231,7 +1201,7 @@ pub(crate) fn restored_shortcuts(
 
 pub(crate) enum ProfileState {
     Idle,
-    Connecting { _attempt: crate::db::ConnectGuard },
+    Connecting,
     // Boxed: a server profile's `ssh` tunnel made `Connection` far larger than
     // `Failed`'s `String`, and this variant is the one every idle profile pays
     // for.
@@ -1444,27 +1414,6 @@ pub(crate) struct ApplyReview {
     /// then commit on its own, and a failure part way would leave some of
     /// the edits applied.
     pub(crate) joining: bool,
-    /// The Show Grants editor's changes: run batch by batch on sessions of
-    /// their own, each database's on that database's, never through the tab
-    /// the review is drawn over.
-    pub(crate) grants: Option<GrantRun>,
-}
-
-/// A grant review's statements and where its run stands.
-pub(crate) struct GrantRun {
-    /// One per database, in the order they run; each passed
-    /// `sql::is_generated_grant_change` as it was written.
-    pub(crate) batches: Vec<crate::db::roles::GrantBatch>,
-    /// The Show Grants dialog it was written from, read again once it ran.
-    pub(crate) request: u64,
-    /// The profile generation and own database the batches were written
-    /// under: a batch for the own database names none, so after a reconnect
-    /// or a switch it would run somewhere the review did not show.
-    pub(crate) written_on: (u64, Option<String>),
-    /// The run out, by its Cancel, while one is: a second Run waits for it.
-    pub(crate) running: Option<crate::db::CancelToken>,
-    /// A Cancel was sent to it.
-    pub(crate) cancelling: bool,
 }
 
 /// The rows a reviewed draft was written from, as they were fetched: one step
@@ -2285,7 +2234,7 @@ impl Session {
         match self.active_object() {
             None => self.active_query_tab().map(|tab| tab.shown().0),
             Some(tab) => match &tab.body {
-                ObjectBody::Relation { query, .. } | ObjectBody::Users { query, .. } => Some(query),
+                ObjectBody::Relation { query, .. } => Some(query),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
                 | ObjectBody::Diagram { .. } => None,
@@ -2307,8 +2256,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
         }
     }
@@ -2446,8 +2394,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
         }
     }
@@ -2482,9 +2429,7 @@ impl Session {
                 .iter()
                 .find(|tab| tab.id == id)
                 .and_then(|tab| match &tab.body {
-                    ObjectBody::Relation { query, .. } | ObjectBody::Users { query, .. } => {
-                        Some(query)
-                    }
+                    ObjectBody::Relation { query, .. } => Some(query),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
                     | ObjectBody::Diagram { .. } => None,
@@ -2501,8 +2446,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
         }
     }
@@ -2514,8 +2458,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
         }
     }
@@ -2573,8 +2516,7 @@ impl Session {
                 ObjectBody::Relation { edit_mode, .. } => Some(edit_mode),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
         }
     }
@@ -2594,8 +2536,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             }))
     }
 
@@ -2612,8 +2553,7 @@ impl Session {
                 Some((&mut tab.query, results))
             }
             Tab::Object(id) => match &mut self.objects.iter_mut().find(|tab| tab.id == id)?.body {
-                ObjectBody::Relation { query, results, .. }
-                | ObjectBody::Users { query, results, .. } => Some((query, results.clone())),
+                ObjectBody::Relation { query, results, .. } => Some((query, results.clone())),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
                 | ObjectBody::Diagram { .. } => None,
@@ -2858,23 +2798,11 @@ pub(crate) enum Focus {
     Grid(Entity<TableState<ResultGrid>>),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
-    /// The Users and roles list, which takes its own keys.
-    Users(gpui::FocusHandle),
     /// The window itself, for a surface with nothing in it to type into. Not a
     /// no-op: a keystroke only reaches the workspace along the focused
     /// element's dispatch path, so focusing nothing at all is what makes every
     /// binding dead until something is clicked.
     Window,
-}
-
-/// How much of a server's roles is known, read on a side connection.
-#[derive(Clone, Default)]
-pub(crate) enum RolesState {
-    #[default]
-    Unloaded,
-    Loading,
-    Failed(String),
-    Loaded(Arc<crate::db::roles::Roles>),
 }
 
 pub(crate) enum CatalogState {
@@ -4477,10 +4405,9 @@ impl ObjectTab {
     pub(crate) fn label(&self) -> &str {
         match &self.body {
             ObjectBody::Diagram { .. } => &self.schema,
-            ObjectBody::Relation { .. }
-            | ObjectBody::Routine(_)
-            | ObjectBody::Structure { .. }
-            | ObjectBody::Users { .. } => &self.name,
+            ObjectBody::Relation { .. } | ObjectBody::Routine(_) | ObjectBody::Structure { .. } => {
+                &self.name
+            }
         }
     }
 
@@ -4490,10 +4417,9 @@ impl ObjectTab {
     pub(crate) fn filter(&self) -> &str {
         match &self.body {
             ObjectBody::Relation { filter, .. } => filter,
-            ObjectBody::Routine(_)
-            | ObjectBody::Structure { .. }
-            | ObjectBody::Diagram { .. }
-            | ObjectBody::Users { .. } => "",
+            ObjectBody::Routine(_) | ObjectBody::Structure { .. } | ObjectBody::Diagram { .. } => {
+                ""
+            }
         }
     }
 
@@ -4505,20 +4431,18 @@ impl ObjectTab {
                 .iter()
                 .map(stored_filter)
                 .collect(),
-            ObjectBody::Routine(_)
-            | ObjectBody::Structure { .. }
-            | ObjectBody::Diagram { .. }
-            | ObjectBody::Users { .. } => Vec::new(),
+            ObjectBody::Routine(_) | ObjectBody::Structure { .. } | ObjectBody::Diagram { .. } => {
+                Vec::new()
+            }
         }
     }
 
     pub(crate) fn stored(&self, engine: Engine, cx: &gpui::App) -> store::StoredObject {
         let diagram_view = match &self.body {
             ObjectBody::Diagram { view, .. } => Some(view.read(cx).stored()),
-            ObjectBody::Relation { .. }
-            | ObjectBody::Routine(_)
-            | ObjectBody::Structure { .. }
-            | ObjectBody::Users { .. } => None,
+            ObjectBody::Relation { .. } | ObjectBody::Routine(_) | ObjectBody::Structure { .. } => {
+                None
+            }
         };
         store::StoredObject {
             database: self.database.clone(),
@@ -4530,8 +4454,7 @@ impl ObjectTab {
                 ObjectBody::Structure { origin, .. } => origin.clone(),
                 ObjectBody::Relation { .. }
                 | ObjectBody::Routine(_)
-                | ObjectBody::Diagram { .. }
-                | ObjectBody::Users { .. } => None,
+                | ObjectBody::Diagram { .. } => None,
             },
             // Nothing writes the two-field rows an older build did; they are
             // read once on the way in and superseded by `bars` on this save.
@@ -4821,17 +4744,6 @@ pub(crate) enum ObjectBody {
         /// the tab is looked at, with the old diagram on screen meanwhile.
         stale: bool,
     },
-    /// A server's Users and roles: one per connection. The view holds what
-    /// was read; the slot is where a role change it put up for review runs,
-    /// never drawn, since the tab reads its roles again once one lands.
-    Users {
-        view: Entity<crate::users_view::UsersView>,
-        query: QueryState,
-        results: Entity<TableState<ResultGrid>>,
-        /// The side session its reads run on, opened by the first and kept
-        /// while the tab is ([`crate::workspace::RolesSide`]).
-        side: std::sync::Arc<crate::workspace::RolesSide>,
-    },
 }
 
 /// A relation's row count, each state carrying the filter it was asked under so
@@ -4982,8 +4894,6 @@ pub(crate) enum Refresh {
         /// (`Workspace::execute_unchecked`).
         verify: Option<Verification>,
     },
-    /// The Users and roles tab: its roles read again after a role change.
-    Roles,
 }
 
 impl Refresh {
@@ -5799,7 +5709,7 @@ mod tests {
             awaiting: true,
             spare: Vec::new(),
         };
-        let engine = Engine::Generic;
+        let engine = Engine::Postgres;
         let insert = "INSERT INTO t VALUES (1)";
 
         assert_eq!(queue(vec![]).committed_note(engine, false), None);
@@ -5839,7 +5749,6 @@ mod tests {
             (Engine::SqlServer, "BEGIN EXEC p END"),
             (Engine::Postgres, "CALL p()"),
             (Engine::Postgres, "DO $$ BEGIN PERFORM 1; END $$"),
-            (Engine::Generic, "CALL DELVETEST.P()"),
         ] {
             assert_eq!(
                 queue(vec![(call, complete()), (insert, complete())]).committed_note(engine, false),
@@ -5889,7 +5798,6 @@ mod tests {
             verify: None,
             ran_on: None,
             joining: false,
-            grants: None,
         }
     }
 
@@ -6225,17 +6133,6 @@ mod tests {
                 "{engine:?}"
             );
         }
-        let odbc = Box::leak(Box::new(crate::db::Plugin {
-            id: "odbc".into(),
-            name: "ODBC".into(),
-            version: "1".into(),
-            executable: "dbdelve-odbc".into(),
-        }));
-        let plugin = Target {
-            engine: Engine::Postgres,
-            driver: crate::db::Driver::Plugin(odbc),
-        };
-        assert_eq!(EditMode::Row.on(plugin), EditMode::Draft);
         for engine in Engine::ALL
             .into_iter()
             .filter(|engine| Target::built_in(*engine).row_edits())

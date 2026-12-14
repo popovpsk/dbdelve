@@ -15,7 +15,6 @@ editor_font_size = 15.5
 grid_font_size = 13.0
 preview_rows = 500
 opacity = 0.85
-check_for_updates = false
 color_titlebar = true
 client_sort = false
 qualify_completions = true

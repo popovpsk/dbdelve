@@ -1042,13 +1042,5 @@ fn keyless_gate_corpus_per_engine() {
         }
     }
 
-    // A plugin that speaks Postgres's dialect reads the same gate through
-    // `generated_writes`, so what it is asked to run is what is admitted here.
-    let q = Engine::Postgres.qualified("public", "accounts");
-    let text = format!(r#"DELETE FROM {q} WHERE "bird" = 'wren' AND "place" IS NULL"#);
-    out.push_str(&format!(
-        "\n[plugin speaking postgres] every-column delete => generated_writes={:?}\n",
-        sql::generated_writes(Engine::Postgres, &text)
-    ));
     check("gates_keyless", &out);
 }

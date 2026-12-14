@@ -15,14 +15,12 @@ use std::{
 
 use gpui_component::tree::TreeItem;
 
-use crate::db::roles::Role;
 use crate::db::{Levels, RelationKind, Target};
 use crate::explorer::{
     Builder, ExplorerLeaf, ExplorerTree, RELATION_CATEGORIES, Shortcut, is_file_row, is_schema_row,
     saved_query,
 };
 use crate::store::StoredProject;
-use crate::users_view::{RoleAction, new_actions, role_actions};
 
 /// Which sidebar the window draws: today's tree for the connection in front,
 /// or every connection under its project.
@@ -359,45 +357,6 @@ pub(crate) struct Listed<'a> {
     /// How many databases of its server the profile's filter left out of
     /// `databases`.
     pub(crate) databases_left_out: usize,
-    /// What is known of its server's logins and roles, where its target
-    /// lists them; `None` draws no Users and roles row.
-    pub(crate) roles: Option<RolesListing>,
-}
-
-/// How much of a server's roles is known: each by name, and whether it is a
-/// login (one that can log in, or was turned off) rather than a role.
-pub(crate) enum RolesListing {
-    /// Never asked: read when the row is first opened.
-    Unloaded,
-    Loading,
-    Failed(String),
-    /// Read, and the login may not list accounts: why, in the row's place.
-    /// Not read again until asked, as a loaded listing is not.
-    Denied(String),
-    Loaded(Vec<(String, bool)>),
-}
-
-/// What the Users and roles row is called, and the tab it opens.
-pub(crate) const USERS_AND_ROLES: &str = "Users and roles";
-
-/// A connection's Users and roles row.
-pub(crate) fn users_row(profile: &str) -> String {
-    format!("{}/users", connection_row(profile))
-}
-
-/// The Logins or the Roles row under it.
-pub(crate) fn role_group_row(profile: &str, logins: bool) -> String {
-    let group = if logins { "logins" } else { "roles" };
-    format!("{}/{group}", users_row(profile))
-}
-
-/// One login's or role's row, its name after its length.
-pub(crate) fn role_row(profile: &str, logins: bool, name: &str) -> String {
-    format!(
-        "{}/role:{}:{name}",
-        role_group_row(profile, logins),
-        name.len()
-    )
 }
 
 /// The databases of a server that are not `current`, the one the connection
@@ -423,20 +382,6 @@ pub(crate) enum Node {
     Database {
         profile: String,
         database: String,
-    },
-    /// A connection's Users and roles row, which opens its tab.
-    Users {
-        profile: String,
-    },
-    /// The Logins or the Roles row under it.
-    RoleGroup {
-        logins: bool,
-    },
-    /// One login or role.
-    Role {
-        profile: String,
-        name: String,
-        login: bool,
     },
     /// Says what happened to its connection, and is never acted on.
     Notice,
@@ -481,7 +426,6 @@ pub(crate) enum NodeAction {
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
     ShowDdl,
-    ShowGrants,
     Refresh,
     /// Choose which of the server's databases the connection lists.
     FilterDatabases,
@@ -524,9 +468,6 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             if target.copies_ddl() {
                 actions.push(NodeAction::ShowDdl);
             }
-            if target.lists_roles() {
-                actions.push(NodeAction::ShowGrants);
-            }
             actions
         }
         NodeKind::Routine => vec![copy, NodeAction::ShowDdl],
@@ -540,28 +481,10 @@ impl NodeAction {
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::ShowDdl => "Show DDL",
-            NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
             NodeAction::FilterDatabases => "Filter Databases",
             NodeAction::FilterTables => "Filter Tables",
         }
-    }
-}
-
-/// What a Users and roles row of the connections tree offers on a right
-/// click: the Users and roles row and its group rows a new login or role, a
-/// login's or role's own row what the Users and roles tab's buttons offer
-/// for it (`role`, as read; `None` while it is not, which offers nothing).
-/// Where roles are only listed (`edits` false) nothing new is offered and a
-/// role's row offers only what writes nothing. Any other node offers none
-/// of these.
-pub(crate) fn role_node_actions(node: &Node, role: Option<&Role>, edits: bool) -> Vec<RoleAction> {
-    match node {
-        Node::Users { .. } | Node::RoleGroup { .. } => new_actions(edits).to_vec(),
-        Node::Role { .. } => role
-            .map(|role| role_actions(role, edits))
-            .unwrap_or_default(),
-        _ => Vec::new(),
     }
 }
 
@@ -978,18 +901,7 @@ fn connection_item(
                 .builder
                 .name_matches(&database_row(connection.id, database), database)
         });
-    // Its Users and roles row is its own too, listed once its objects have
-    // loaded, and a role's name keeps the connection even where none of its
-    // objects match.
-    let users = match (&connection.content, connection.roles) {
-        // A filter matching the connection's name keeps it whole, this row
-        // with every role under it.
-        (Content::Loaded(_), Some(roles)) => {
-            users_item(tree, connection.id, roles, folds, search, named)
-        }
-        _ => None,
-    };
-    if search.filtering && !named && !has_rows && !database_named && users.is_none() {
+    if search.filtering && !named && !has_rows && !database_named {
         return None;
     }
     tree.nodes.insert(
@@ -1039,18 +951,13 @@ fn connection_item(
             if connection.levels != Levels::DatabaseThenSchema {
                 catalog_left_out = content.left_out;
             }
-            // Kept only by a role, it has objects, just none the filter matches.
-            let mut children = match search.filtering && users.is_some() {
-                true => Vec::new(),
-                false => vec![notice(
-                    tree,
-                    connection.id,
-                    None,
-                    "notice",
-                    &empty_catalog_line(connection.levels, content.left_out),
-                )],
-            };
-            children.extend(users);
+            let children = vec![notice(
+                tree,
+                connection.id,
+                None,
+                "notice",
+                &empty_catalog_line(connection.levels, content.left_out),
+            )];
             (search.filtering || followed, children)
         }
         Content::Loaded(content) => {
@@ -1149,7 +1056,6 @@ fn connection_item(
             // Each database row is one more of what the connection counts.
             count = count.map(|count| count + others.len());
             children.extend(others);
-            children.extend(users);
             (search.filtering || followed, children)
         }
     };
@@ -1170,109 +1076,6 @@ fn connection_item(
     };
     Some(
         TreeItem::new(id, connection.name.to_string())
-            .expanded(open)
-            .children(children),
-    )
-}
-
-/// The Users and roles row, with Logins and Roles under it once read. Kept
-/// by a filter that matches its own name, either group's, or a role's.
-fn users_item(
-    tree: &mut SidebarTree,
-    profile: &str,
-    roles: RolesListing,
-    folds: &HashMap<String, bool>,
-    search: &mut Search,
-    whole: bool,
-) -> Option<TreeItem> {
-    let id = users_row(profile);
-    let named = search.builder.name_matches(&id, USERS_AND_ROLES) || whole;
-    let followed = folds.get(&id).copied().unwrap_or(false);
-    let notice_row = |tree: &mut SidebarTree, text: &str| {
-        let row = format!("{id}/notice");
-        tree.nodes.insert(row.clone(), Node::Notice);
-        TreeItem::new(row, text.to_string()).disabled(true)
-    };
-    let (open, children) = match roles {
-        RolesListing::Unloaded => {
-            if search.filtering && !named {
-                return None;
-            }
-            tree.unloaded.insert(id.clone());
-            (false, vec![notice_row(tree, LOADING)])
-        }
-        RolesListing::Loading | RolesListing::Failed(_) | RolesListing::Denied(_)
-            if search.filtering && !named =>
-        {
-            return None;
-        }
-        RolesListing::Loading => (followed, vec![notice_row(tree, LOADING)]),
-        RolesListing::Failed(text) | RolesListing::Denied(text) => {
-            (followed, vec![notice_row(tree, &text)])
-        }
-        RolesListing::Loaded(roles) => {
-            let mut groups = Vec::new();
-            let mut total = 0;
-            for (logins, label) in [(true, "Logins"), (false, "Roles")] {
-                let group = role_group_row(profile, logins);
-                let group_named = named || search.builder.name_matches(&group, label);
-                let under: Vec<TreeItem> = (roles.iter())
-                    .filter(|(_, login)| *login == logins)
-                    .filter_map(|(name, _)| {
-                        let row = role_row(profile, logins, name);
-                        let kept = !search.filtering
-                            || group_named
-                            || search.builder.name_matches(&row, name);
-                        kept.then(|| {
-                            tree.nodes.insert(
-                                row.clone(),
-                                Node::Role {
-                                    profile: profile.to_string(),
-                                    name: name.clone(),
-                                    login: logins,
-                                },
-                            );
-                            TreeItem::new(row, name.clone())
-                        })
-                    })
-                    .collect();
-                if search.filtering && !group_named && under.is_empty() {
-                    continue;
-                }
-                total += under.len();
-                tree.nodes.insert(group.clone(), Node::RoleGroup { logins });
-                tree.counts.insert(group.clone(), under.len());
-                let open = search.filtering || folds.get(&group).copied().unwrap_or(false);
-                let children = match (under.is_empty(), open) {
-                    (true, _) => vec![empty_row(tree, &group)],
-                    (false, true) => under,
-                    (false, false) => prune(tree, &group, under),
-                };
-                groups.push(
-                    TreeItem::new(group, label.to_string())
-                        .expanded(open)
-                        .children(children),
-                );
-            }
-            if search.filtering && !named && groups.is_empty() {
-                return None;
-            }
-            tree.counts.insert(id.clone(), total);
-            (search.filtering || followed, groups)
-        }
-    };
-    tree.nodes.insert(
-        id.clone(),
-        Node::Users {
-            profile: profile.to_string(),
-        },
-    );
-    let children = match open || search.filtering {
-        true => children,
-        false => prune(tree, &id, children),
-    };
-    Some(
-        TreeItem::new(id, USERS_AND_ROLES.to_string())
             .expanded(open)
             .children(children),
     )
@@ -1596,7 +1399,6 @@ mod tests {
             database: None,
             databases: Vec::new(),
             databases_left_out: 0,
-            roles: None,
         }
     }
 
@@ -1810,7 +1612,6 @@ mod tests {
             database: Some(database.to_string()),
             databases: Vec::new(),
             databases_left_out: 0,
-            roles: None,
         }
     }
 
@@ -2278,7 +2079,6 @@ mod tests {
             vec![Listed {
                 content: Content::Loaded(ExplorerTree::default()),
                 databases: vec![("shop".into(), Content::Loaded(shop))],
-                roles: None,
                 ..database_listed(
                     "a",
                     ExplorerTree::default(),
@@ -3428,15 +3228,8 @@ mod tests {
         let on = |kind, engine| node_actions(kind, "birds", Target::built_in(engine));
         let table = NodeKind::Relation(RelationKind::Table);
         let copy = || NodeAction::CopyName("birds".into());
-        assert_eq!(
-            on(table, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
-        );
-        assert_eq!(
-            on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl],
-            "a target that lists no roles shows no grants"
-        );
+        assert_eq!(on(table, Engine::Postgres), [copy(), NodeAction::ShowDdl]);
+        assert_eq!(on(table, Engine::Sqlite), [copy(), NodeAction::ShowDdl]);
         assert_eq!(
             on(table, Engine::Redis),
             [copy()],
@@ -3444,7 +3237,7 @@ mod tests {
         );
         assert_eq!(
             on(NodeKind::Sequence, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
+            [copy(), NodeAction::ShowDdl]
         );
         assert_eq!(
             on(NodeKind::Routine, Engine::Postgres),
@@ -3492,160 +3285,6 @@ mod tests {
             [NodeAction::NewQueryHere, copy(), NodeAction::Refresh],
             "a target with no databases to choose between has nothing to filter"
         );
-    }
-
-    #[test]
-    fn the_users_and_roles_rows_offer_the_tabs_actions() {
-        use crate::users_view::RoleAction::*;
-        let role = |login| Node::Role {
-            profile: "a".into(),
-            name: "ana".into(),
-            login,
-        };
-        let read = |login, has_password| Role {
-            name: "ana".into(),
-            login,
-            superuser: false,
-            password_expires: None,
-            expired: false,
-            connection_limit: None,
-            has_password,
-            last_login: None,
-        };
-        let users = Node::Users {
-            profile: "a".into(),
-        };
-        assert_eq!(role_node_actions(&users, None, true), [NewUser, NewRole]);
-        assert_eq!(
-            role_node_actions(&Node::RoleGroup { logins: false }, None, true),
-            [NewUser, NewRole]
-        );
-        assert!(role_node_actions(&users, None, false).is_empty());
-        assert_eq!(
-            role_node_actions(&role(true), Some(&read(true, None)), false),
-            [ShowGrants, CopyDropUser],
-            "where roles are only listed nothing that writes is offered"
-        );
-        assert_eq!(
-            role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ResetPassword, ShowGrants, Deactivate, CopyDropRole]
-        );
-        assert_eq!(
-            role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ResetPassword, ShowGrants, Reactivate, CopyDropRole]
-        );
-        assert_eq!(
-            role_node_actions(&role(false), Some(&read(false, None)), true),
-            [Edit, ShowGrants, AllowLogin, CopyDropRole]
-        );
-        assert!(role_node_actions(&role(false), None, true).is_empty());
-        assert!(role_node_actions(&Node::Group, None, true).is_empty());
-    }
-
-    #[test]
-    fn users_and_roles_counts_logins_and_roles_once_read_and_is_kept_by_a_role_name() {
-        let with_roles = |roles| Listed {
-            roles: Some(roles),
-            ..listed("a", "a", Content::Loaded(birds()))
-        };
-        let unread = super::build(
-            &[],
-            vec![with_roles(RolesListing::Unloaded)],
-            &opened([connection_row("a")]),
-            ListingScope::All,
-            None,
-            "",
-        );
-        assert!(unread.unloaded.contains(&users_row("a")));
-        assert!(
-            !unread.counts.contains_key(&users_row("a")),
-            "nothing counted before it is read"
-        );
-
-        let read = || {
-            RolesListing::Loaded(vec![
-                ("ana".into(), true),
-                ("bo".into(), true),
-                ("reporting".into(), false),
-            ])
-        };
-        let tree = super::build(
-            &[],
-            vec![with_roles(read())],
-            &opened([
-                connection_row("a"),
-                users_row("a"),
-                role_group_row("a", true),
-            ]),
-            ListingScope::All,
-            None,
-            "",
-        );
-        assert_eq!(tree.counts[&users_row("a")], 3);
-        assert_eq!(tree.counts[&role_group_row("a", true)], 2);
-        assert_eq!(tree.counts[&role_group_row("a", false)], 1);
-        assert!(matches!(
-            tree.nodes.get(&role_row("a", true, "ana")),
-            Some(Node::Role { login: true, .. })
-        ));
-
-        let tree = filtered(&[], vec![with_roles(read())], "report");
-        let ids = all_ids(&tree.items);
-        assert!(ids.contains(&role_row("a", false, "reporting")));
-        assert!(!ids.contains(&role_row("a", true, "ana")));
-
-        // The caller narrows the objects too, so none matching leaves them empty.
-        let no_objects = |roles| Listed {
-            roles: Some(roles),
-            ..listed("a", "a", Content::Loaded(ExplorerTree::default()))
-        };
-        let tree = filtered(&[], vec![no_objects(read())], "report");
-        let ids = all_ids(&tree.items);
-        assert!(
-            ids.contains(&role_row("a", false, "reporting")),
-            "a role alone keeps its connection"
-        );
-        let tree = filtered(&[], vec![no_objects(read())], "users and");
-        assert!(
-            all_ids(&tree.items).contains(&users_row("a")),
-            "and so does the Users and roles row's own name"
-        );
-        let tree = filtered(&[], vec![no_objects(read())], "zzz");
-        assert!(tree.items.is_empty(), "nothing matching keeps nothing");
-
-        // What the connection's name matches takes its rows with it, the
-        // Users and roles row and every role under it included.
-        let named = |roles| Listed {
-            roles: Some(roles),
-            ..listed("a", "Pond", Content::Loaded(birds()))
-        };
-        let ids = all_ids(&filtered(&[], vec![named(read())], "pond").items);
-        for row in [
-            users_row("a"),
-            role_row("a", true, "ana"),
-            role_row("a", false, "reporting"),
-        ] {
-            assert!(ids.contains(&row), "{row} is kept with its connection");
-        }
-    }
-
-    #[test]
-    fn a_login_that_may_not_list_accounts_says_so_once_and_is_not_read_again() {
-        let tree = super::build(
-            &[],
-            vec![Listed {
-                roles: Some(RolesListing::Denied("no privilege".into())),
-                ..listed("a", "a", Content::Loaded(birds()))
-            }],
-            &opened([connection_row("a"), users_row("a")]),
-            ListingScope::All,
-            None,
-            "",
-        );
-        assert!(!tree.unloaded.contains(&users_row("a")));
-        let notice = format!("{}/notice", users_row("a"));
-        assert!(matches!(tree.nodes.get(&notice), Some(Node::Notice)));
-        assert!(all_ids(&tree.items).contains(&notice));
     }
 
     #[test]

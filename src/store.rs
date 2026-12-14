@@ -8,14 +8,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::channel::Channel;
 use crate::db::{
-    DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
-    Stopped, odbc_string,
+    DbError, EditTarget, Engine, ExplainMode, QueryResult, RelationKind, Row, SshTunnel, Stopped,
 };
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
-pub(crate) mod stable_import;
 
 const PROFILES_FILE: &str = "profiles.toml";
 /// The buffer file a build before per-tab buffers wrote. Read-only now, and
@@ -68,13 +66,6 @@ pub struct StoredProfile {
     /// Absent predates a second engine and still means Postgres.
     #[serde(default, getter = "StoredProfile::persisted_engine")]
     pub engine: Option<StoredEngine>,
-    /// The built-in dialect a profile on a plugin speaks (`Engine::as_str()`),
-    /// and its connection string as typed: a DSN or `key=value;` pairs. Both
-    /// absent for every built-in engine.
-    #[serde(default)]
-    pub speaks: Option<String>,
-    #[serde(default)]
-    pub connection: Option<String>,
     /// The database file, for SQLite. Absent for a server engine.
     #[serde(default)]
     pub path: Option<String>,
@@ -227,8 +218,6 @@ pub struct StoredProfile {
     /// it: the key's passphrase is skipped here and kept in the Keychain.
     #[serde(default)]
     pub ssh: Option<SshTunnel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssm: Option<crate::db::SsmTunnel>,
     /// The proxy this profile dials through. Its password is skipped here and
     /// kept in the Keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,17 +249,14 @@ pub struct StoredProfile {
     pub folds: BTreeMap<String, bool>,
 }
 
-/// Older readers ignore unknown fields, including `ssm` and `proxy`, but
+/// Older readers ignore unknown fields, including `proxy`, but
 /// their engine field is a string. A table makes them hold this profile back
 /// (or refuse the file), even on their plain-reader fallback, before any
-/// connection. A proxy's guard is a key no SSM-aware build knows, so one of
-/// those holds a proxied profile back too, SSM or not, rather than connecting
-/// around the proxy.
+/// connection.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
-    Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
 }
 
@@ -286,9 +272,7 @@ impl std::ops::Deref for StoredEngine {
     fn deref(&self) -> &str {
         match self {
             Self::Plain(engine) => engine,
-            Self::Ssm { ssm: guarded } | Self::Proxy { proxy: guarded } => {
-                guarded.engine.as_deref().unwrap_or("postgres")
-            }
+            Self::Proxy { proxy: guarded } => guarded.engine.as_deref().unwrap_or("postgres"),
         }
     }
 }
@@ -306,30 +290,21 @@ impl From<&str> for StoredEngine {
 }
 
 impl StoredEngine {
-    /// `engine` behind the guard a profile with these transports is written
+    /// `engine` behind the guard a profile with a proxy is written
     /// with, or `None` for one that needs none.
-    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool) -> Option<Self> {
-        let guarded = GuardedEngine {
-            engine: engine.map(str::to_owned),
-        };
-        if proxy {
-            Some(Self::Proxy { proxy: guarded })
-        } else if ssm {
-            Some(Self::Ssm { ssm: guarded })
-        } else {
-            None
-        }
+    fn guarded(engine: Option<&str>, proxy: bool) -> Option<Self> {
+        proxy.then(|| Self::Proxy {
+            proxy: GuardedEngine {
+                engine: engine.map(str::to_owned),
+            },
+        })
     }
 }
 
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
-        StoredEngine::guarded(
-            self.engine.as_deref(),
-            self.ssm.is_some(),
-            self.proxy.is_some(),
-        )
-        .or_else(|| self.engine.clone())
+        StoredEngine::guarded(self.engine.as_deref(), self.proxy.is_some())
+            .or_else(|| self.engine.clone())
     }
 }
 
@@ -345,13 +320,10 @@ impl<'de> Deserialize<'de> for StoredProfile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut profile = Self::deserialize(deserializer)?;
         match &profile.engine {
-            Some(StoredEngine::Ssm { .. }) if profile.ssm.is_none() => Err(
-                serde::de::Error::custom("SSM engine requires an SSM tunnel"),
-            ),
             Some(StoredEngine::Proxy { .. }) if profile.proxy.is_none() => {
                 Err(serde::de::Error::custom("proxy engine requires a proxy"))
             }
-            Some(StoredEngine::Ssm { ssm: guarded } | StoredEngine::Proxy { proxy: guarded }) => {
+            Some(StoredEngine::Proxy { proxy: guarded }) => {
                 profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
                 Ok(profile)
             }
@@ -806,8 +778,6 @@ pub struct StoredSettings {
     #[serde(default)]
     pub opacity: Option<f32>,
     #[serde(default)]
-    pub check_for_updates: Option<bool>,
-    #[serde(default)]
     pub color_titlebar: Option<bool>,
     #[serde(default)]
     pub client_sort: Option<bool>,
@@ -938,9 +908,6 @@ pub struct UnavailableProfile {
     /// The underlying engine for a recognized guard, otherwise the tag as
     /// written (or a non-string tag as TOML writes it).
     pub engine: String,
-    /// What a `plugin:` profile's reason is read from.
-    pub speaks: Option<String>,
-    pub connection: Option<String>,
     /// The supported profiles above it in the file, nearest last, each as its
     /// id and how many above it share that id: what [`interleaved`] puts it
     /// back after.
@@ -972,8 +939,6 @@ impl UnavailableProfile {
             id,
             name,
             engine,
-            speaks: text("speaks"),
-            connection: text("connection"),
             follows,
             table,
         })
@@ -1009,7 +974,6 @@ impl Serialize for UnavailableProfile {
         if spelled.is_none_or(toml::Value::is_str)
             && let Some(engine) = StoredEngine::guarded(
                 spelled.and_then(toml::Value::as_str),
-                self.table.contains_key("ssm"),
                 self.table.contains_key("proxy"),
             )
         {
@@ -1056,14 +1020,14 @@ pub struct LoadFailure {
 /// file is the first run, and reads as an empty list. Every other failure is
 /// reported, an unreachable data directory included -- `save_profiles` refuses
 /// on that too, and an empty list here is what the next save writes back.
-pub fn load_profiles(plugins: &[&'static Plugin]) -> Result<ProfileList, LoadFailure> {
+pub fn load_profiles() -> Result<ProfileList, LoadFailure> {
     let path = dbdelve_directory()
         .map_err(|message| LoadFailure {
             message,
             moved_aside: false,
         })?
         .join(PROFILES_FILE);
-    let (what, error) = match read_profiles(&path, plugins) {
+    let (what, error) = match read_profiles(&path) {
         Ok(restored) => return Ok(restored),
         Err(failure) => failure,
     };
@@ -1092,18 +1056,15 @@ pub fn load_profiles(plugins: &[&'static Plugin]) -> Result<ProfileList, LoadFai
 
 /// The profile file without `load_profiles`' moving it aside on a failure,
 /// for a read that only peeks, ahead of the one that reports.
-pub fn peek_profiles(plugins: &[&'static Plugin]) -> Option<ProfileList> {
-    read_profiles(&dbdelve_directory().ok()?.join(PROFILES_FILE), plugins).ok()
+pub fn peek_profiles() -> Option<ProfileList> {
+    read_profiles(&dbdelve_directory().ok()?.join(PROFILES_FILE)).ok()
 }
 
 /// A failure is what could not be read -- `" as TOML"` for a file that could
 /// -- and why.
-fn read_profiles(
-    path: &Path,
-    plugins: &[&'static Plugin],
-) -> Result<ProfileList, (&'static str, String)> {
+fn read_profiles(path: &Path) -> Result<ProfileList, (&'static str, String)> {
     match fs::read_to_string(path) {
-        Ok(text) => decode_profiles(&text, plugins).map_err(|error| (" as TOML", error)),
+        Ok(text) => decode_profiles(&text).map_err(|error| (" as TOML", error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ProfileList {
             profiles: Vec::new(),
             active: None,
@@ -1116,19 +1077,11 @@ fn read_profiles(
     }
 }
 
-pub(crate) fn decode_profiles(
-    text: &str,
-    plugins: &[&'static Plugin],
-) -> Result<ProfileList, String> {
+pub(crate) fn decode_profiles(text: &str) -> Result<ProfileList, String> {
     // Only the engine tags: a file this pass cannot read goes to the plain
     // decode below, which reports it in its own words.
     let unavailable: Vec<bool> = toml::from_str::<Tags>(text)
-        .map(|tags| {
-            tags.profiles
-                .iter()
-                .map(|tag| !readable(tag, plugins))
-                .collect()
-        })
+        .map(|tags| tags.profiles.iter().map(|tag| !readable(tag)).collect())
         .unwrap_or_default();
     // A file with an unavailable profile that the mixed reader cannot hold
     // takes the plain decode too, so no file an earlier build read is newly
@@ -1152,16 +1105,6 @@ pub(crate) fn decode_profiles(
 }
 
 pub(crate) fn encode_profiles(list: &ProfileList) -> Result<String, String> {
-    // The form refuses such a string before it is ever saved; this is the last
-    // gate before the disk, for any path that reaches here without the form.
-    for profile in &list.profiles {
-        if let Some(Err(refusal)) = profile.connection.as_deref().map(odbc_string::storable) {
-            return Err(format!(
-                "Could not save the profile list: {}'s connection string cannot be stored. {}",
-                profile.name, refusal.0
-            ));
-        }
-    }
     if list.unavailable.is_empty() {
         toml::to_string_pretty(&ProfileFile {
             active: list.active.clone(),
@@ -1204,8 +1147,7 @@ fn names_a_private_key(text: &str) -> bool {
     toml::de::DeTable::parse(text).map_or(true, |document| in_table(document.get_ref()))
 }
 
-/// Each profile's engine tag, and what a plugin profile is read by; every
-/// other key is skipped unread.
+/// Each profile's engine tag; every other key is skipped unread.
 #[derive(Deserialize)]
 struct Tags {
     #[serde(default)]
@@ -1216,72 +1158,21 @@ struct Tags {
 struct Tag {
     #[serde(default)]
     engine: Option<toml::Value>,
-    #[serde(default)]
-    speaks: Option<toml::Value>,
-    #[serde(default)]
-    connection: Option<toml::Value>,
 }
-
-/// What precedes a plugin's id in a profile's `engine`. An older build reads
-/// the whole tag as an engine it does not have, and holds the profile back.
-pub(crate) const PLUGIN_TAG: &str = "plugin:";
 
 /// No tag is a profile written before there was a second engine, and reads as
 /// Postgres; a tag that is not a string is not one any build wrote for an
 /// engine this one has.
-fn readable(tag: &Tag, plugins: &[&'static Plugin]) -> bool {
-    fn text(value: &Option<toml::Value>) -> Result<Option<&str>, ()> {
-        match value {
-            None => Ok(None),
-            Some(toml::Value::String(text)) => Ok(Some(text)),
-            Some(_) => Err(()),
-        }
-    }
+fn readable(tag: &Tag) -> bool {
     match tag
         .engine
         .clone()
         .map(toml::Value::try_into::<StoredEngine>)
     {
         None => true,
-        Some(Ok(engine)) => match engine.strip_prefix(PLUGIN_TAG) {
-            Some(id) => match (text(&tag.speaks), text(&tag.connection)) {
-                (Ok(speaks), Ok(connection)) => {
-                    through_plugin(id, speaks, connection, plugins).is_ok()
-                }
-                _ => false,
-            },
-            None => Engine::parse(&engine).is_ok_and(Engine::has_built_in_driver),
-        },
+        Some(Ok(engine)) => Engine::parse(&engine).is_ok(),
         Some(_) => false,
     }
-}
-
-/// The plugin and dialect a profile tagged `plugin:<id>` connects through, or
-/// why it cannot, in the words the palette shows. A dialect no plugin may
-/// carry and a string that may not be stored are refused here, as `open` and
-/// the form refuse them, so a hand-edited file reaches neither.
-pub(crate) fn through_plugin(
-    id: &str,
-    speaks: Option<&str>,
-    connection: Option<&str>,
-    plugins: &[&'static Plugin],
-) -> Result<(&'static Plugin, Engine), String> {
-    let plugin = plugins
-        .iter()
-        .find(|plugin| plugin.id == id)
-        .ok_or_else(|| format!("Needs the {id} plugin"))?;
-    let speaks = speaks.ok_or("Names no SQL dialect")?;
-    let engine = Engine::parse(speaks)
-        .map_err(|_| format!("Made by a newer DBDelve (dialect `{speaks}`)"))?;
-    if !engine.speaks_through_plugins() {
-        return Err(format!(
-            "{}'s SQL cannot be spoken through a plugin driver",
-            engine.label()
-        ));
-    }
-    let connection = connection.ok_or("Names no connection string")?;
-    odbc_string::storable(connection).map_err(|refusal| refusal.0)?;
-    Ok((plugin, engine))
 }
 
 enum Entry {
@@ -2361,13 +2252,6 @@ fn variant_of(channel: Channel, variant: Option<&str>) -> Result<String, String>
     Ok(format!("{}-{variant}", channel.slug()))
 }
 
-/// Whether this is a channel's shipped build, on its own data and keychain,
-/// rather than a dev or other variant's.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) fn is_shipped_build() -> bool {
-    variant_name().is_ok_and(|name| name == Channel::current().slug())
-}
-
 /// macOS keeps Application Support, where every install before this already
 /// has its data. Linux follows the XDG base directory spec. Windows uses the
 /// roaming profile, which follows the user the way Application Support does.
@@ -2687,43 +2571,6 @@ pub(crate) fn ssh_key_directory() -> Result<PathBuf, String> {
     Ok(dbdelve_directory()?.join("ssh-keys"))
 }
 
-/// Replaces `path` whole, so importing again rewrites the same file. The
-/// temporary is created `0600` rather than narrowed after its first write, and
-/// `create_new` because `mode` applies only to a file being created. OpenSSH
-/// refuses a key without a final newline, so one is added.
-pub(crate) fn write_private_key(path: &Path, key: &[u8]) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
-        options.mode(0o600);
-    }
-    builder.create(directory)?;
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let _ = fs::remove_file(&temporary);
-    let written = options
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(key)?;
-            if !key.ends_with(b"\n") {
-                file.write_all(b"\n")?;
-            }
-            Ok(())
-        })
-        .and_then(|()| fs::rename(&temporary, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
-}
-
 /// Connection settings live in these files -- host, port, user, database --
 /// so `0600` holds regardless of whether `path` is being created or replaced.
 /// `OpenOptions::mode` only sets this at creation, which is not enough for a
@@ -2753,7 +2600,7 @@ pub(crate) mod tests {
 
     /// The save path's own decode-then-encode, so the golden is what it writes.
     fn resaved(text: &str) -> String {
-        encode_profiles(&decode_profiles(text, &[]).expect("the fixture loads"))
+        encode_profiles(&decode_profiles(text).expect("the fixture loads"))
             .expect("the fixture encodes")
     }
 
@@ -2773,7 +2620,7 @@ pub(crate) mod tests {
              [[profiles.open_queries]]\nid = 1\ndatabase = \"other\"\nschema = \"s\"\n\n\
              [[profiles.open_queries]]\nid = 2\ndatabase = \"main\"\n",
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         let tabs = &decoded.profiles[0].open_queries;
         assert_eq!(
             (tabs[0].database.clone(), tabs[0].schema.clone()),
@@ -2791,7 +2638,7 @@ pub(crate) mod tests {
         let saved = resaved(&text);
         assert_eq!(saved.matches("database = \"other\"").count(), 1, "{saved}");
         assert_eq!(saved.matches("schema = ").count(), 1, "{saved}");
-        let again = decode_profiles(&saved, &[]).expect("what was written loads");
+        let again = decode_profiles(&saved).expect("what was written loads");
         assert_eq!(again.profiles[0].open_queries, *tabs);
         assert_eq!(
             resaved(&saved),
@@ -2832,7 +2679,7 @@ pub(crate) mod tests {
             "[[profiles.open_objects]]\nschema = \"main\"\nname = \"t\"\n\n\
              [[profiles.open_objects]]\nschema = \"main\"\nname = \"t\"\ndatabase = \"other\"\n",
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         let tabs = &decoded.profiles[0].open_objects;
         assert_eq!(
             tabs.iter()
@@ -2843,7 +2690,7 @@ pub(crate) mod tests {
 
         let saved = resaved(&text);
         assert_eq!(saved.matches("database = \"other\"").count(), 1, "{saved}");
-        let again = decode_profiles(&saved, &[]).expect("what was written loads");
+        let again = decode_profiles(&saved).expect("what was written loads");
         assert_eq!(again.profiles[0].open_objects, *tabs);
         assert_eq!(
             resaved(&saved),
@@ -2886,7 +2733,7 @@ pub(crate) mod tests {
     #[test]
     fn every_engine_spelling_decodes_as_it_does_today() {
         let mut engines = vec![None];
-        for (spelling, _) in Engine::schemes().filter(|(_, engine)| engine.has_built_in_driver()) {
+        for (spelling, _) in Engine::schemes() {
             engines.extend([
                 Some(spelling.to_string()),
                 Some(spelling.to_uppercase()),
@@ -2896,7 +2743,7 @@ pub(crate) mod tests {
         }
         for engine in engines {
             let text = supported_stub(engine.as_deref(), "");
-            let now = decode_profiles(&text, &[]);
+            let now = decode_profiles(&text);
             assert_eq!(now, decoded_as_before(&text), "{text}");
             assert_eq!(
                 now.expect("a supported profile loads").profiles.len(),
@@ -2935,7 +2782,7 @@ pub(crate) mod tests {
                 supported_stub(Some("postgres"), extra),
                 supported_stub(Some("sqlite"), "").replace("'a'", "'b'")
             );
-            let list = decode_profiles(&text, &[]).expect(extra);
+            let list = decode_profiles(&text).expect(extra);
             let ids: Vec<&str> = list
                 .profiles
                 .iter()
@@ -2951,7 +2798,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_profile_on_generic_sql_is_held_back_whole() {
-        let list = decode_profiles(&supported_stub(Some("generic"), ""), &[]).expect("loads");
+        let list = decode_profiles(&supported_stub(Some("generic"), "")).expect("loads");
         assert!(list.profiles.is_empty());
         assert_eq!(list.unavailable.len(), 1);
     }
@@ -2975,11 +2822,7 @@ pub(crate) mod tests {
             "editor_font_size = 15.5",
         ] {
             let text = supported_stub(Some("postgres"), extra);
-            assert_eq!(
-                decode_profiles(&text, &[]),
-                decoded_as_before(&text),
-                "{text}"
-            );
+            assert_eq!(decode_profiles(&text), decoded_as_before(&text), "{text}");
         }
         // Today reads a u64 above i64::MAX, which a detour through toml::Value
         // would refuse ("u64 value was too large"): the new reader must not take one.
@@ -3002,12 +2845,12 @@ pub(crate) mod tests {
             include_str!("testdata/every-engine.toml"),
             include_str!("testdata/every-engine.resaved.toml"),
         ] {
-            assert_eq!(decode_profiles(text, &[]), decoded_as_before(text));
+            assert_eq!(decode_profiles(text), decoded_as_before(text));
         }
         // Ids were never checked for uniqueness, and a repeated one still loads.
         let twice = supported_stub(Some("postgres"), "") + &supported_stub(Some("sqlite"), "");
-        assert_eq!(decode_profiles(&twice, &[]), decoded_as_before(&twice));
-        assert_eq!(decode_profiles(&twice, &[]).unwrap().profiles.len(), 2);
+        assert_eq!(decode_profiles(&twice), decoded_as_before(&twice));
+        assert_eq!(decode_profiles(&twice).unwrap().profiles.len(), 2);
         // And what fails today fails with today's words.
         for broken in [
             "host = ",
@@ -3016,11 +2859,11 @@ pub(crate) mod tests {
             "[[profiles]]\nport = 'x'\n",
         ] {
             assert_eq!(
-                decode_profiles(broken, &[]),
+                decode_profiles(broken),
                 decoded_as_before(broken),
                 "{broken}"
             );
-            assert!(decode_profiles(broken, &[]).is_err(), "{broken}");
+            assert!(decode_profiles(broken).is_err(), "{broken}");
         }
     }
 
@@ -3056,8 +2899,7 @@ later = "kept"
 
     #[test]
     fn a_profile_on_an_engine_this_build_lacks_comes_back_whole() {
-        let list =
-            decode_profiles(PLUGIN, &[]).expect("one unreadable engine must not fail the file");
+        let list = decode_profiles(PLUGIN).expect("one unreadable engine must not fail the file");
         assert!(
             list.profiles.is_empty(),
             "never decoded as a profile, so never restored"
@@ -3115,7 +2957,7 @@ id = 0
                 "[profiles.fields]\nodd = { \"$__toml_private_datetime\" = \"2026-10-01T09:00:00Z\", keep = \"lost\" }\n",
             );
         assert!(marked.contains("keep = \"lost\""));
-        assert_eq!(decode_profiles(&marked, &[]), decoded_as_before(&marked));
+        assert_eq!(decode_profiles(&marked), decoded_as_before(&marked));
         // Spelled with escapes, with either string kind for the key, in any
         // place, nested in an array of tables, or after another key.
         for key in [
@@ -3134,17 +2976,13 @@ id = 0
                 let text = stub("a", "postgres")
                     + &stub("x", "y").replace("engine = 'y'\n", &format!("engine = true\n{place}"));
                 assert!(decoded_as_before(&text).is_err(), "{text}");
-                assert_eq!(
-                    decode_profiles(&text, &[]),
-                    decoded_as_before(&text),
-                    "{text}"
-                );
+                assert_eq!(decode_profiles(&text), decoded_as_before(&text), "{text}");
             }
         }
         // In a value it is only text: the profile is held back, and kept.
         let quoted =
             stub("a", "postgres") + &stub("x", "plugin:t") + "note = '$__toml_private_datetime'\n";
-        let list = decode_profiles(&quoted, &[]).unwrap();
+        let list = decode_profiles(&quoted).unwrap();
         assert_eq!(list.unavailable.len(), 1);
         assert!(
             encode_profiles(&list)
@@ -3162,7 +3000,7 @@ id = 0
                      time = 07:32:00\n\
                      [profiles.nested]\nat = [1979-05-27, 07:32:00]\n";
         let text = stub("a", "postgres") + &stub("x", "plugin:t") + kinds;
-        let list = decode_profiles(&text, &[]).unwrap();
+        let list = decode_profiles(&text).unwrap();
         assert_eq!(list.unavailable.len(), 1);
         let saved = encode_profiles(&list).unwrap();
         for line in [
@@ -3175,7 +3013,7 @@ id = 0
         ] {
             assert!(saved.contains(line), "{line} in {saved}");
         }
-        assert_eq!(decode_profiles(&saved, &[]).unwrap(), list);
+        assert_eq!(decode_profiles(&saved).unwrap(), list);
     }
 
     #[test]
@@ -3190,14 +3028,14 @@ id = 0
                 + &stub("x", "y").replace("engine = 'y'", &format!("engine = {tag}"));
             // Before, the file would not load at all and was moved aside.
             assert!(decoded_as_before(&text).is_err(), "{tag}");
-            let list = decode_profiles(&text, &[]).expect("held back, not failed");
+            let list = decode_profiles(&text).expect("held back, not failed");
             assert_eq!(
                 (list.profiles.len(), list.unavailable.len()),
                 (1, 1),
                 "{tag}"
             );
             assert_eq!(list.unavailable[0].engine, written, "{tag}");
-            let again = decode_profiles(&encode_profiles(&list).unwrap(), &[]).unwrap();
+            let again = decode_profiles(&encode_profiles(&list).unwrap()).unwrap();
             assert_eq!(again, list, "{tag}");
         }
     }
@@ -3217,16 +3055,12 @@ id = 0
             "unknown = 1\n".to_string() + &supported_stub(Some("postgres"), ""),
             "[elsewhere]\nengine = 'plugin:t'\n".to_string() + &supported_stub(None, ""),
         ] {
-            assert_eq!(
-                decode_profiles(&text, &[]),
-                decoded_as_before(&text),
-                "{text}"
-            );
+            assert_eq!(decode_profiles(&text), decoded_as_before(&text), "{text}");
         }
         // An unknown top-level key beside an unavailable profile is skipped,
         // as it is beside supported ones, and not written back.
         let extra = "unknown = 1\n".to_string() + &stub("a", "postgres") + &stub("x", "plugin:t");
-        let list = decode_profiles(&extra, &[]).unwrap();
+        let list = decode_profiles(&extra).unwrap();
         assert_eq!(list.unavailable.len(), 1);
         assert!(!encode_profiles(&list).unwrap().contains("unknown"));
     }
@@ -3243,7 +3077,7 @@ id = 0
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, &text).unwrap();
 
-            let list = load_profiles(&[]).expect("a mixed file loads");
+            let list = load_profiles().expect("a mixed file loads");
             assert!(
                 !path
                     .with_file_name(format!("{PROFILES_FILE}.broken"))
@@ -3291,10 +3125,8 @@ id = 0
         ]
         .map(|(id, engine)| stub(id, engine))
         .concat();
-        let list = decode_profiles(&file, &[]).unwrap();
-        let c = decode_profiles(&stub("c", "postgres"), &[])
-            .unwrap()
-            .profiles;
+        let list = decode_profiles(&file).unwrap();
+        let c = decode_profiles(&stub("c", "postgres")).unwrap().profiles;
         let order = |keep: &[&str]| {
             let profiles: Vec<_> = list
                 .profiles
@@ -3325,7 +3157,7 @@ id = 0
         ]
         .map(|(id, engine)| stub(id, engine))
         .concat();
-        let list = decode_profiles(&file, &[]).expect("repeated ids load, as they do today");
+        let list = decode_profiles(&file).expect("repeated ids load, as they do today");
         assert_eq!((list.profiles.len(), list.unavailable.len()), (2, 2));
         // Each goes after the same occurrence of its nearest id, and only once.
         assert_eq!(
@@ -3359,10 +3191,10 @@ id = 0
                 .map(|entry| entry["id"].as_str().unwrap().to_string())
                 .collect()
         };
-        let list = decode_profiles(&file, &[]).unwrap();
+        let list = decode_profiles(&file).unwrap();
         let saved = encode_profiles(&list).unwrap();
         assert_eq!(ids(&saved), ["a", "b", "x", "a", "y"]);
-        let again = decode_profiles(&saved, &[]).unwrap();
+        let again = decode_profiles(&saved).unwrap();
         assert_eq!(again, list);
         assert_eq!(encode_profiles(&again).unwrap(), saved);
     }
@@ -3372,23 +3204,22 @@ id = 0
         let file = stub("a", "postgresql")
             + &stub("b", " MSSQL ")
             + &stub("c", "x").replace("engine = 'x'\n", "");
-        let list = decode_profiles(&file, &[]).unwrap();
+        let list = decode_profiles(&file).unwrap();
         assert_eq!((list.profiles.len(), list.unavailable.len()), (3, 0));
     }
 
     #[test]
     fn an_engine_tag_that_is_not_a_string_is_an_unavailable_profile() {
-        let list =
-            decode_profiles(&stub("a", "x").replace("engine = 'x'", "engine = 3"), &[]).unwrap();
+        let list = decode_profiles(&stub("a", "x").replace("engine = 'x'", "engine = 3")).unwrap();
         assert_eq!(list.unavailable[0].engine, "3");
     }
 
     #[test]
     fn a_supported_profile_that_will_not_decode_still_fails_the_file() {
         let text = stub("a", "postgres") + "port = 'x'\n" + &stub("x", "plugin:t");
-        assert!(decode_profiles(&text, &[]).is_err());
+        assert!(decode_profiles(&text).is_err());
         assert_eq!(
-            decode_profiles(&text, &[]),
+            decode_profiles(&text),
             decoded_as_before(&text),
             "today's words"
         );
@@ -3396,8 +3227,8 @@ id = 0
 
     #[test]
     fn an_unavailable_profile_needs_an_id_and_a_name() {
-        assert!(decode_profiles(&PLUGIN.replace("id = \"ch\"\n", ""), &[]).is_err());
-        assert!(decode_profiles(&PLUGIN.replace("name = \"Oracle prod\"\n", ""), &[]).is_err());
+        assert!(decode_profiles(&PLUGIN.replace("id = \"ch\"\n", "")).is_err());
+        assert!(decode_profiles(&PLUGIN.replace("name = \"Oracle prod\"\n", "")).is_err());
     }
 
     #[test]
@@ -3406,7 +3237,7 @@ id = 0
             .replace("next_query_id = 3", "next_query_id = 18446744073709551615");
         let mixed = format!("{alone}\n{PLUGIN}");
         let (now, before) = (
-            decode_profiles(&mixed, &[]).unwrap(),
+            decode_profiles(&mixed).unwrap(),
             decoded_as_before(&alone).unwrap(),
         );
         assert_eq!(now.profiles, before.profiles);
@@ -3426,8 +3257,7 @@ id = 0
     fn a_mixed_file_saves_its_supported_profiles_as_a_plain_file_would() {
         let mixed = format!("{}\n{PLUGIN}", include_str!("testdata/every-engine.toml"));
         let mut saved: toml::Table =
-            toml::from_str(&encode_profiles(&decode_profiles(&mixed, &[]).unwrap()).unwrap())
-                .unwrap();
+            toml::from_str(&encode_profiles(&decode_profiles(&mixed).unwrap()).unwrap()).unwrap();
         saved["profiles"]
             .as_array_mut()
             .unwrap()
@@ -3447,126 +3277,21 @@ id = 0
         let text = stub("a", "postgres")
             + &stub("c", "zz-unknown")
             + "next_query_id = 18446744073709551615\n";
-        assert_eq!(decode_profiles(&text, &[]), decoded_as_before(&text));
-        assert!(decode_profiles(&text, &[]).unwrap().unavailable.is_empty());
+        assert_eq!(decode_profiles(&text), decoded_as_before(&text));
+        assert!(decode_profiles(&text).unwrap().unavailable.is_empty());
     }
 
     #[test]
     fn an_unavailable_profiles_identity_file_is_read_from_its_tunnel() {
         let tunnel = format!("{PLUGIN}\n[profiles.ssh]\nhost = 'j'\nidentity_file = '/k/key'\n");
         assert_eq!(
-            decode_profiles(&tunnel, &[]).unwrap().unavailable[0].identity_file(),
+            decode_profiles(&tunnel).unwrap().unavailable[0].identity_file(),
             Some("/k/key")
         );
         assert_eq!(
-            decode_profiles(PLUGIN, &[]).unwrap().unavailable[0].identity_file(),
+            decode_profiles(PLUGIN).unwrap().unavailable[0].identity_file(),
             None
         );
-    }
-
-    pub(crate) fn odbc_plugin() -> &'static Plugin {
-        Box::leak(Box::new(Plugin {
-            id: "odbc".into(),
-            name: "ODBC".into(),
-            version: "0.0.0".into(),
-            executable: PathBuf::from("/nonexistent/dbdelve-odbc"),
-        }))
-    }
-
-    /// One profile on the ODBC plugin, as `Profile::stored` writes it.
-    const ODBC: &str = r#"[[profiles]]
-id = "db2"
-name = "Db2"
-host = ""
-database = ""
-user = "a@b.example"
-engine = "plugin:odbc"
-speaks = "generic"
-connection = "DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db.example;PORT=50000;DATABASE=x"
-statement_timeout = 30
-next_query_id = 1
-mode = "read-only"
-confirmed = []
-open_queries = []
-open_objects = []
-
-[profiles.ssh]
-host = "bastion.example"
-user = ""
-"#;
-
-    #[test]
-    fn a_plugin_profile_round_trips_while_its_plugin_is_installed() {
-        let list = decode_profiles(ODBC, &[odbc_plugin()]).expect("loads");
-        assert!(list.unavailable.is_empty());
-        let stored = &list.profiles[0];
-        assert_eq!(stored.engine.as_deref(), Some("plugin:odbc"));
-        assert_eq!(stored.speaks.as_deref(), Some("generic"));
-        assert_eq!(
-            stored.connection.as_deref(),
-            Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db.example;PORT=50000;DATABASE=x")
-        );
-        let written = encode_profiles(&list).unwrap();
-        assert!(written.ends_with(ODBC), "{written}");
-        assert_eq!(decode_profiles(&written, &[odbc_plugin()]).unwrap(), list);
-    }
-
-    #[test]
-    fn a_plugin_profile_without_its_plugin_is_held_back_and_written_back_unchanged() {
-        let list = decode_profiles(ODBC, &[]).expect("held back, not failed");
-        assert!(list.profiles.is_empty());
-        assert_eq!(list.unavailable[0].engine, "plugin:odbc");
-        let before: toml::Table = toml::from_str(ODBC).unwrap();
-        let after: toml::Table = toml::from_str(&encode_profiles(&list).unwrap()).unwrap();
-        assert_eq!(after["profiles"], before["profiles"]);
-    }
-
-    #[test]
-    fn a_plugin_profile_it_cannot_carry_is_held_back_whole() {
-        for (from, to) in [
-            ("speaks = \"generic\"", "speaks = \"clickhouse\""),
-            ("speaks = \"generic\"", "speaks = \"mongodb\""),
-            ("speaks = \"generic\"", "speaks = \"nope\""),
-            ("speaks = \"generic\"\n", ""),
-            ("speaks = \"generic\"", "speaks = 3"),
-            ("DATABASE=x", "DATABASE=x;PWD=hunter2"),
-            (
-                "connection = \"DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db.example;PORT=50000;DATABASE=x\"\n",
-                "",
-            ),
-            ("engine = \"plugin:odbc\"", "engine = \"generic\""),
-            ("engine = \"plugin:odbc\"", "engine = \"plugin:\""),
-        ] {
-            let text = ODBC.replace(from, to);
-            let list = decode_profiles(&text, &[odbc_plugin()]).expect("held back, not failed");
-            assert!(list.profiles.is_empty(), "{to}");
-            let before: toml::Table = toml::from_str(&text).unwrap();
-            let after: toml::Table = toml::from_str(&encode_profiles(&list).unwrap()).unwrap();
-            assert_eq!(after["profiles"], before["profiles"], "{to}");
-        }
-    }
-
-    #[test]
-    fn a_connection_string_holding_a_password_is_never_written() {
-        for key in [
-            "PWD",
-            "pwd",
-            "Password",
-            "Pass",
-            "pass",
-            "PSWD",
-            "PASSWD",
-            "Passphrase",
-        ] {
-            let mut list = decode_profiles(ODBC, &[odbc_plugin()]).unwrap();
-            list.profiles[0].connection = Some(format!("DSN=x;{key}=hunter2"));
-            let refused = encode_profiles(&list).unwrap_err();
-            assert!(!refused.contains("hunter2"), "{key}: {refused}");
-            assert!(refused.contains("Password field"), "{key}: {refused}");
-            let text = ODBC.replace("DATABASE=x", &format!("DATABASE=x;{key}=hunter2"));
-            let held = decode_profiles(&text, &[odbc_plugin()]).unwrap();
-            assert!(held.profiles.is_empty(), "{key}");
-        }
     }
 
     #[test]
@@ -3692,7 +3417,7 @@ user = "shayan"
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, toml).unwrap();
 
-            let ProfileList { profiles, .. } = load_profiles(&[]).unwrap();
+            let ProfileList { profiles, .. } = load_profiles().unwrap();
             let profile = &profiles[0];
             assert_eq!(profile.mode, None);
             assert!(profile.confirmed.is_empty());
@@ -3729,7 +3454,7 @@ user = "shayan"
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, toml).unwrap();
 
-            let ProfileList { profiles, .. } = load_profiles(&[]).unwrap();
+            let ProfileList { profiles, .. } = load_profiles().unwrap();
             assert_eq!(profiles.len(), 2);
             // Kept raw here; `restore_profile` is where an unreadable slug
             // becomes a mode, and where it decides which way to fail.
@@ -3753,8 +3478,6 @@ user = "shayan"
                 client_certificate: None,
                 client_key: None,
                 engine: Some("postgres".into()),
-                speaks: None,
-                connection: None,
                 path: None,
                 schema: None,
                 service: None,
@@ -3767,7 +3490,6 @@ user = "shayan"
                 mode: Some("full".into()),
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
-                ssm: None,
                 proxy: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
@@ -3800,7 +3522,7 @@ user = "shayan"
             })
             .unwrap();
 
-            let ProfileList { profiles, .. } = load_profiles(&[]).unwrap();
+            let ProfileList { profiles, .. } = load_profiles().unwrap();
             assert_eq!(profiles[0], stored);
         });
     }
@@ -3821,8 +3543,6 @@ user = "shayan"
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -3835,7 +3555,6 @@ user = "shayan"
             mode: None,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -3940,7 +3659,6 @@ user = \"dbdelve\"
 sslmode = \"prefer\"
 open_objects = []
 ",
-            &[],
         )
         .expect("a profile predating the optional fields must load");
 
@@ -3977,8 +3695,6 @@ open_objects = []
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -3991,7 +3707,6 @@ open_objects = []
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -4050,7 +3765,7 @@ open_objects = []
             open < selected && selected < tunnel,
             "TOML cannot emit a scalar after a table, so both come before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].open_rows, profile.open_rows);
         assert_eq!(decoded.profiles[0].selected_rows, profile.selected_rows);
         assert_eq!(
@@ -4064,7 +3779,7 @@ open_objects = []
             !bare.contains("open_rows") && !bare.contains("selected_rows"),
             "a profile with none is written as it always was:\n{bare}"
         );
-        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        let old = decode_profiles(&bare).expect("an older file loads");
         assert!(old.profiles[0].open_rows.is_empty());
         assert!(old.profiles[0].selected_rows.is_empty());
         let golden = include_str!("testdata/every-engine.resaved.toml");
@@ -4093,7 +3808,7 @@ open_objects = []
             recent < tunnel,
             "an array of strings before any table:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].recent_files, profile.recent_files);
         assert_eq!(decoded.profiles[0].recent_added, profile.recent_added);
         assert!(
@@ -4104,7 +3819,7 @@ open_objects = []
         let bare = written_alone(a_stored_profile());
         assert!(!bare.contains("recent_files"), "{bare}");
         assert!(!bare.contains("recent_added"), "{bare}");
-        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        let old = decode_profiles(&bare).expect("an older file loads");
         assert!(old.profiles[0].recent_files.is_empty());
         assert!(old.profiles[0].recent_added.is_empty());
     }
@@ -4146,7 +3861,7 @@ open_objects = []
             databases < tunnel && schemas < tunnel,
             "TOML cannot emit a scalar after a table, so both come before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(
             decoded.profiles[0].include_databases,
             profile.include_databases
@@ -4163,7 +3878,7 @@ open_objects = []
             !bare.contains("include_databases") && !bare.contains("include_schemas"),
             "a profile with none is written as it always was:\n{bare}"
         );
-        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        let old = decode_profiles(&bare).expect("an older file loads");
         assert!(old.profiles[0].include_databases.is_empty());
         assert!(old.profiles[0].include_schemas.is_empty());
         let golden = include_str!("testdata/every-engine.resaved.toml");
@@ -4207,7 +3922,7 @@ open_objects = []
                 .any(|line| line.starts_with("database")),
             "a list with no database leaves the key out:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].include_tables, profile.include_tables);
         assert_eq!(
             written_alone(decoded.profiles[0].clone()),
@@ -4220,7 +3935,7 @@ open_objects = []
             !bare.contains("include_tables"),
             "a profile with none is written as it always was:\n{bare}"
         );
-        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        let old = decode_profiles(&bare).expect("an older file loads");
         assert!(old.profiles[0].include_tables.is_empty());
         let golden = include_str!("testdata/every-engine.resaved.toml");
         assert!(!golden.contains("include_tables"));
@@ -4244,7 +3959,7 @@ open_objects = []
             depth < tunnel,
             "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(
             decoded.profiles[0].introspection_depth,
             profile.introspection_depth
@@ -4260,12 +3975,12 @@ open_objects = []
             !bare.contains("introspection_depth"),
             "a profile at the default is written as it always was:\n{bare}"
         );
-        let old = decode_profiles(&bare, &[]).expect("an older file loads");
+        let old = decode_profiles(&bare).expect("an older file loads");
         assert_eq!(old.profiles[0].introspection_depth, None);
 
         // A slug a newer build wrote costs this one field and nothing else.
         let newer = text.replace("\"relations\"", "\"everything\"");
-        let decoded = decode_profiles(&newer, &[]).expect("the profile still loads");
+        let decoded = decode_profiles(&newer).expect("the profile still loads");
         assert_eq!(decoded.profiles[0].name, "Dev");
         let read = decoded.profiles[0]
             .introspection_depth
@@ -4297,7 +4012,7 @@ open_objects = []
             script < tunnel,
             "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(
             decoded.profiles[0].startup_script, profile.startup_script,
             "a script comes back byte for byte"
@@ -4335,7 +4050,7 @@ open_objects = []
             at < tunnel,
             "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].keep_alive_seconds, Some(120));
         assert_eq!(
             written_alone(decoded.profiles[0].clone()),
@@ -4370,7 +4085,7 @@ open_objects = []
             at < tunnel,
             "TOML cannot emit a scalar after a table, so it comes before `ssh`:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].idle_timeout_minutes, Some(30));
         assert_eq!(
             written_alone(decoded.profiles[0].clone()),
@@ -4413,7 +4128,7 @@ open_objects = []
             text.contains("driver_properties = [") && !text.contains("[profiles.driver_properties"),
             "an inline array of pairs, never a table:\n{text}"
         );
-        let decoded = decode_profiles(&text, &[]).expect("the file loads");
+        let decoded = decode_profiles(&text).expect("the file loads");
         assert_eq!(decoded.profiles[0].time_zone, profile.time_zone);
         assert_eq!(
             decoded.profiles[0].driver_properties,
@@ -4444,7 +4159,7 @@ open_objects = []
         );
         // And a file from before they existed reads back and writes the same.
         assert_eq!(
-            written_alone(decode_profiles(&text, &[]).unwrap().profiles.remove(0)),
+            written_alone(decode_profiles(&text).unwrap().profiles.remove(0)),
             text
         );
     }
@@ -4507,14 +4222,14 @@ open_objects = []
             text.find("[[profiles.open_objects]]") < text.find("[[profiles.folders]]"),
             "{text}"
         );
-        assert_eq!(decode_profiles(&text, &[]).unwrap().profiles, [profile]);
+        assert_eq!(decode_profiles(&text).unwrap().profiles, [profile]);
     }
 
     #[test]
     fn explorer_folds_are_left_out_until_there_are_some_and_survive_the_round_trip() {
         let text = written_alone(a_stored_profile());
         assert!(!text.contains("folds"), "{text}");
-        let old = decode_profiles(&text, &[]).unwrap().profiles.remove(0);
+        let old = decode_profiles(&text).unwrap().profiles.remove(0);
         assert!(old.folds.is_empty());
 
         let profile = StoredProfile {
@@ -4533,7 +4248,7 @@ open_objects = []
             text.contains("[profiles.folds]\n\"folder:3:a/b\" = true\nschema-public = false\n"),
             "{text}"
         );
-        assert_eq!(decode_profiles(&text, &[]).unwrap().profiles, [profile]);
+        assert_eq!(decode_profiles(&text).unwrap().profiles, [profile]);
     }
 
     #[test]
@@ -4564,7 +4279,7 @@ query = 123
 [[profiles.pins]]
 folder = "Hot"
 "#;
-        let profile = decode_profiles(text, &[]).unwrap().profiles.remove(0);
+        let profile = decode_profiles(text).unwrap().profiles.remove(0);
         let daily = StoredShortcut {
             query: Some("daily".into()),
             ..StoredShortcut::default()
@@ -4593,176 +4308,13 @@ folder = "Hot"
              [[profiles.pins]]\nfolder = \"Hot\"\n",
             PLUGIN.trim_end()
         );
-        let list = decode_profiles(&text, &[]).unwrap();
+        let list = decode_profiles(&text).unwrap();
         assert_eq!(list.unavailable.len(), 1);
         let written = encode_profiles(&list).unwrap();
         for line in ["name = \"Hot\"", "kind = \"sequence\"", "folder = \"Hot\""] {
             assert!(written.contains(line), "{line} in:\n{written}");
         }
-        assert_eq!(decode_profiles(&written, &[]).unwrap(), list);
-    }
-
-    #[test]
-    fn ssm_profiles_are_unreadable_as_direct_connections_by_legacy_readers() {
-        // v0.1.0 and v0.7.2 both decode engine as Option<String>. Keep this
-        // independent of StoredProfile so changing its decoder cannot make
-        // the downgrade check start testing the new reader instead.
-        #[derive(Debug, Deserialize)]
-        struct LegacyProfile {
-            #[serde(default)]
-            engine: Option<String>,
-        }
-        let direct = a_stored_profile();
-        let legacy: LegacyProfile = toml::from_str(&toml::to_string(&direct).unwrap()).unwrap();
-        assert_eq!(legacy.engine.as_deref(), Some("postgres"));
-        for engine in [
-            None,
-            Some("postgres"),
-            Some("clickhouse"),
-            Some("plugin:odbc"),
-        ] {
-            let mut profile = direct.clone();
-            profile.engine = engine.map(Into::into);
-            profile.ssm = Some(crate::db::SsmTunnel {
-                target: "i-0123456789abcdef0".into(),
-                ..Default::default()
-            });
-            let text = toml::to_string(&profile).unwrap();
-            assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
-            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
-        }
-    }
-
-    #[test]
-    fn ssm_guard_survives_an_old_readers_unavailable_profile_round_trip() {
-        let mut profile = a_stored_profile();
-        profile.ssm = Some(crate::db::SsmTunnel {
-            target: "i-0123456789abcdef0".into(),
-            ..Default::default()
-        });
-        profile.open_query = Some("daily".into());
-        profile.schema = Some("reporting".into());
-        profile.mode = Some("read-only".into());
-        let mut list = decode_profiles(&written_alone(a_stored_profile()), &[]).unwrap();
-        list.profiles[0].id = "direct".into();
-        list.profiles.push(profile.clone());
-        list.active = Some(profile.id.clone());
-        let text = encode_profiles(&list).unwrap();
-        let tags: Tags = toml::from_str(&text).unwrap();
-        // The pre-SSM reader's non-string engine branch holds it back. Its
-        // table-preserving path must not lose the guard on a later save.
-        assert!(matches!(
-            tags.profiles[1].engine,
-            Some(toml::Value::Table(_))
-        ));
-        let old = decode_mixed(&text, &[false, true]).unwrap();
-        assert_eq!(old.profiles, [list.profiles[0].clone()]);
-        assert_eq!(old.unavailable.len(), 1);
-        let saved = encode_profiles(&old).unwrap();
-        let upgraded = decode_profiles(&saved, &[]).unwrap();
-        assert!(upgraded.unavailable.is_empty());
-        assert_eq!(upgraded, list);
-    }
-
-    #[test]
-    fn ssm_guard_requires_its_tunnel_even_on_the_plain_reader_fallback() {
-        let profile = stub("ssm", "postgres").replace(
-            "engine = 'postgres'",
-            "engine = { ssm = { engine = 'postgres' } }",
-        );
-        for payload in ["", "ssm = {}\n", "ssm = false\n"] {
-            for extra in ["", "odd = { '$__toml_private_datetime' = 'not a date' }\n"] {
-                let text = format!("{profile}{payload}{extra}");
-                assert!(decode_profiles(&text, &[]).is_err(), "{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn ssm_unknown_guard_constraints_are_preserved_as_unavailable() {
-        for engine in [
-            "{}",
-            "{ other_transport = 'postgres' }",
-            "{ ssm = { engine = 'postgres', future_constraint = true } }",
-            "{ ssm = { engine = 'postgres' }, future_constraint = true }",
-        ] {
-            let text = stub("ssm", "postgres")
-                .replace("engine = 'postgres'", &format!("engine = {engine}"))
-                + "ssm = { target = 'i-0123456789abcdef0' }\n";
-            let list = decode_profiles(&text, &[]).unwrap();
-            assert!(list.profiles.is_empty(), "{text}");
-            assert_eq!(list.unavailable.len(), 1);
-            let original: toml::Table = toml::from_str(&text).unwrap();
-            let saved: toml::Table = toml::from_str(&encode_profiles(&list).unwrap()).unwrap();
-            assert_eq!(saved["profiles"], original["profiles"]);
-        }
-    }
-
-    #[test]
-    fn ssm_development_profiles_acquire_the_guard_on_save() {
-        let text = stub("ssm", "postgres") + "ssm = { target = 'i-0123456789abcdef0' }\n";
-        let list = decode_profiles(&text, &[]).unwrap();
-        assert!(list.profiles[0].ssm.is_some());
-        let saved = encode_profiles(&list).unwrap();
-        let tags: Tags = toml::from_str(&saved).unwrap();
-        assert!(matches!(
-            tags.profiles[0].engine,
-            Some(toml::Value::Table(_))
-        ));
-        assert_eq!(decode_profiles(&saved, &[]).unwrap(), list);
-        let held = UnavailableProfile::held_back(&list.profiles[0], std::iter::empty()).unwrap();
-        assert!(held.table["engine"].is_table());
-    }
-
-    #[test]
-    fn ssm_unavailable_development_profiles_acquire_the_guard_without_losing_fields() {
-        let text = ODBC.split("[profiles.ssh]").next().unwrap().to_owned()
-            + "future = { nested = [1, 2], at = 2026-10-01T09:00:00Z }\n"
-            + "ssm = { target = 'i-0123456789abcdef0' }\n";
-        let unavailable = decode_profiles(&text, &[]).unwrap();
-        assert!(unavailable.profiles.is_empty());
-        let saved = encode_profiles(&unavailable).unwrap();
-        let original: toml::Table = toml::from_str(&text).unwrap();
-        let written: toml::Table = toml::from_str(&saved).unwrap();
-        let mut guarded = written["profiles"][0].as_table().unwrap().clone();
-        assert!(guarded.remove("engine").unwrap().is_table());
-        let mut original = original["profiles"][0].as_table().unwrap().clone();
-        original.remove("engine");
-        assert_eq!(guarded, original);
-        let plugins = [odbc_plugin()];
-        let upgraded = decode_profiles(&saved, &plugins).unwrap();
-        assert_eq!(upgraded, decode_profiles(&text, &plugins).unwrap());
-        assert!(upgraded.profiles[0].ssm.is_some());
-        let mixed = saved + PLUGIN;
-        let mixed = decode_profiles(&mixed, &plugins).unwrap();
-        assert_eq!(mixed.profiles, upgraded.profiles);
-        assert_eq!(mixed.unavailable.len(), 1);
-        let saved = encode_profiles(&mixed).unwrap();
-        assert_eq!(decode_profiles(&saved, &plugins).unwrap(), mixed);
-    }
-
-    #[test]
-    fn ssm_profile_round_trip_preserves_the_route() {
-        let mut profile = a_stored_profile();
-        profile.ssm = Some(crate::db::SsmTunnel {
-            target: "i-0123456789abcdef0".into(),
-            profile: Some("production".into()),
-            region: Some("ap-northeast-1".into()),
-            aws_cli: Some("/opt/tools/aws".into()),
-            session_manager_plugin: Some("/opt/tools/session-manager-plugin".into()),
-            ..Default::default()
-        });
-        let text = toml::to_string(&profile).unwrap();
-        let decoded: StoredProfile = toml::from_str(&text).unwrap();
-        assert_eq!(decoded, profile);
-        assert!(!text.contains("attempt"));
-        let legacy = toml::to_string(&a_stored_profile()).unwrap();
-        assert!(
-            toml::from_str::<StoredProfile>(&legacy)
-                .unwrap()
-                .ssm
-                .is_none()
-        );
+        assert_eq!(decode_profiles(&written).unwrap(), list);
     }
 
     fn a_proxy() -> crate::db::proxy::Proxy {
@@ -4777,57 +4329,21 @@ folder = "Hot"
 
     #[test]
     fn proxied_profiles_are_unreadable_by_readers_without_the_proxy() {
-        // v0.1.0 and v0.7.2 decode engine as Option<String>, and the builds
-        // since SSM as a string or an `ssm` guard. Spelled out here, like the
-        // SSM check above, so a change to StoredProfile cannot move them.
         #[derive(Debug, Deserialize)]
         struct LegacyProfile {
             #[serde(default)]
             engine: Option<String>,
         }
-        #[derive(Debug, Deserialize)]
-        #[serde(untagged, deny_unknown_fields)]
-        #[allow(dead_code)]
-        enum SsmAwareEngine {
-            Plain(String),
-            Ssm { ssm: SsmAwareGuard },
-        }
-        #[derive(Debug, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        #[allow(dead_code)]
-        struct SsmAwareGuard {
-            engine: Option<String>,
-        }
-        #[derive(Debug, Deserialize)]
-        struct SsmAwareProfile {
-            #[serde(default)]
-            engine: Option<SsmAwareEngine>,
-        }
         let direct = toml::to_string(&a_stored_profile()).unwrap();
         let legacy: LegacyProfile = toml::from_str(&direct).unwrap();
         assert_eq!(legacy.engine.as_deref(), Some("postgres"));
-        let aware: SsmAwareProfile = toml::from_str(&direct).unwrap();
-        assert!(matches!(aware.engine, Some(SsmAwareEngine::Plain(_))));
-        let ssm = crate::db::SsmTunnel {
-            target: "i-0123456789abcdef0".into(),
-            ..Default::default()
-        };
-        for engine in [
-            None,
-            Some("postgres"),
-            Some("clickhouse"),
-            Some("plugin:odbc"),
-        ] {
-            for ssm in [None, Some(ssm.clone())] {
-                let mut profile = a_stored_profile();
-                profile.engine = engine.map(Into::into);
-                profile.ssm = ssm;
-                profile.proxy = Some(a_proxy());
-                let text = toml::to_string(&profile).unwrap();
-                assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
-                assert!(toml::from_str::<SsmAwareProfile>(&text).is_err(), "{text}");
-                assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
-            }
+        for engine in [None, Some("postgres"), Some("clickhouse")] {
+            let mut profile = a_stored_profile();
+            profile.engine = engine.map(Into::into);
+            profile.proxy = Some(a_proxy());
+            let text = toml::to_string(&profile).unwrap();
+            assert!(toml::from_str::<LegacyProfile>(&text).is_err(), "{text}");
+            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
         }
     }
 
@@ -4837,15 +4353,10 @@ folder = "Hot"
             "engine = 'postgres'",
             "engine = { proxy = { engine = 'postgres' } }",
         );
-        for payload in [
-            "",
-            "proxy = {}\n",
-            "proxy = false\n",
-            "ssm = { target = 'i-0123456789abcdef0' }\n",
-        ] {
+        for payload in ["", "proxy = {}\n", "proxy = false\n"] {
             for extra in ["", "odd = { '$__toml_private_datetime' = 'not a date' }\n"] {
                 let text = format!("{profile}{payload}{extra}");
-                assert!(decode_profiles(&text, &[]).is_err(), "{text}");
+                assert!(decode_profiles(&text).is_err(), "{text}");
             }
         }
     }
@@ -4854,7 +4365,7 @@ folder = "Hot"
     fn a_proxy_guard_survives_an_old_readers_unavailable_profile_round_trip() {
         let mut profile = a_stored_profile();
         profile.proxy = Some(a_proxy());
-        let mut list = decode_profiles(&written_alone(a_stored_profile()), &[]).unwrap();
+        let mut list = decode_profiles(&written_alone(a_stored_profile())).unwrap();
         list.profiles[0].id = "direct".into();
         list.profiles.push(profile.clone());
         let text = encode_profiles(&list).unwrap();
@@ -4866,7 +4377,7 @@ folder = "Hot"
         let old = decode_mixed(&text, &[false, true]).unwrap();
         assert_eq!(old.profiles, [list.profiles[0].clone()]);
         assert_eq!(old.unavailable.len(), 1);
-        let upgraded = decode_profiles(&encode_profiles(&old).unwrap(), &[]).unwrap();
+        let upgraded = decode_profiles(&encode_profiles(&old).unwrap()).unwrap();
         assert!(upgraded.unavailable.is_empty());
         assert_eq!(upgraded, list);
         let held = UnavailableProfile::held_back(&profile, std::iter::empty()).unwrap();
@@ -4875,17 +4386,15 @@ folder = "Hot"
 
     #[test]
     fn an_unavailable_proxied_profile_acquires_the_guard_on_save() {
-        let text = ODBC.split("[profiles.ssh]").next().unwrap().to_owned()
-            + "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }\n";
-        let unavailable = decode_profiles(&text, &[]).unwrap();
+        let text = format!(
+            "{}proxy = {{ kind = 'socks5', host = 'proxy.example.test', port = 1080 }}\n",
+            stub("db2", "oracle")
+        );
+        let unavailable = decode_profiles(&text).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
         let written: toml::Table = toml::from_str(&saved).unwrap();
         assert!(written["profiles"][0]["engine"]["proxy"].is_table());
-        let plugins = [odbc_plugin()];
-        let upgraded = decode_profiles(&saved, &plugins).unwrap();
-        assert_eq!(upgraded, decode_profiles(&text, &plugins).unwrap());
-        assert!(upgraded.profiles[0].proxy.is_some());
     }
 
     #[test]
@@ -4905,7 +4414,6 @@ folder = "Hot"
     #[test]
     fn an_ssh_tunnel_with_every_field_survives_the_round_trip_through_toml() {
         let profile = StoredProfile {
-            ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4937,7 +4445,6 @@ folder = "Hot"
     #[test]
     fn an_ssh_tunnel_with_only_a_host_survives_the_round_trip_through_toml() {
         let profile = StoredProfile {
-            ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4982,7 +4489,6 @@ folder = "Hot"
             settings: None,
             projects: Vec::new(),
             profiles: vec![StoredProfile {
-                ssm: None,
                 ssh: Some(tunnel.clone()),
                 ..a_stored_profile()
             }],
@@ -5006,7 +4512,6 @@ folder = "Hot"
     fn an_active_schema_survives_the_round_trip_through_toml_beside_a_tunnel() {
         let profile = StoredProfile {
             schema: Some(r#"Sales "EU""#.into()),
-            ssm: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5060,7 +4565,6 @@ folder = "Hot"
         let profile = StoredProfile {
             password_command: Some("printf %s \"$TOKEN\" # %USERNAME%".into()),
             password_expires: Some(900),
-            ssm: None,
             ssh: Some(SshTunnel {
                 host: "bastion".into(),
                 port: None,
@@ -5116,8 +4620,6 @@ folder = "Hot"
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -5130,7 +4632,6 @@ folder = "Hot"
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -5211,8 +4712,6 @@ folder = "Hot"
             client_certificate: None,
             client_key: None,
             engine: Some("sqlite".into()),
-            speaks: None,
-            connection: None,
             path: Some("/Users/dev/dbdelve_dev.db".into()),
             schema: None,
             service: None,
@@ -5225,7 +4724,6 @@ folder = "Hot"
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -5294,7 +4792,6 @@ schema = \"public\"
 name = \"accounts\"
 active = true
 ",
-            &[],
         )
         .expect("a profile predating the object kind must load");
 
@@ -5325,7 +4822,6 @@ user = \"dbdelve\"
 sslmode = \"prefer\"
 open_objects = []
 ",
-            &[],
         )
         .expect("a profile predating engine must load");
 
@@ -5353,8 +4849,6 @@ open_objects = []
             client_certificate: None,
             client_key: None,
             engine: Some("sqlite".into()),
-            speaks: None,
-            connection: None,
             path: Some("/tmp/dev.sqlite".into()),
             schema: None,
             service: None,
@@ -5367,7 +4861,6 @@ open_objects = []
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -5461,7 +4954,6 @@ open_objects = []
                 grid_font_size: Some(12.0),
                 preview_rows: Some(500),
                 opacity: Some(0.8),
-                check_for_updates: Some(false),
                 color_titlebar: Some(false),
                 client_sort: Some(true),
                 qualify_completions: Some(true),
@@ -5512,8 +5004,6 @@ open_objects = []
                     client_certificate: None,
                     client_key: None,
                     engine: Some("postgres".into()),
-                    speaks: None,
-                    connection: None,
                     path: None,
                     schema: None,
                     service: None,
@@ -5526,7 +5016,6 @@ open_objects = []
                     mode: None,
                     confirmed: Vec::new(),
                     open_query: None,
-                    ssm: None,
                     proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
@@ -5560,8 +5049,6 @@ open_objects = []
                     client_certificate: None,
                     client_key: None,
                     engine: Some("sqlite".into()),
-                    speaks: None,
-                    connection: None,
                     path: Some("/tmp/dev.sqlite".into()),
                     schema: None,
                     service: None,
@@ -5574,7 +5061,6 @@ open_objects = []
                     mode: None,
                     confirmed: Vec::new(),
                     open_query: None,
-                    ssm: None,
                     proxy: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
@@ -5609,7 +5095,7 @@ open_objects = []
         // A file written before `settings` existed has no `[settings]` table
         // at all, and that is what is on disk for everyone running dbdelve
         // today -- it has to keep reading as `None`, not as the defaults.
-        let missing = decode_profiles("active = \"dev\"\n", &[])
+        let missing = decode_profiles("active = \"dev\"\n")
             .expect("a file predating settings must load")
             .settings;
         assert_eq!(missing, None);
@@ -5618,7 +5104,7 @@ open_objects = []
     #[test]
     fn the_view_mode_round_trips_and_an_old_file_reads_as_simple() {
         let complex =
-            decode_profiles("[settings]\nview_mode = \"complex\"\n", &[]).expect("the file loads");
+            decode_profiles("[settings]\nview_mode = \"complex\"\n").expect("the file loads");
         assert_eq!(
             complex
                 .settings
@@ -5629,8 +5115,8 @@ open_objects = []
         let text = encode_profiles(&complex).expect("the file encodes");
         assert!(text.contains("view_mode = \"complex\""), "{text}");
 
-        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
-            .expect("the file loads");
+        let old =
+            decode_profiles("[settings]\ncheck_for_updates = false\n").expect("the file loads");
         assert_eq!(old.settings.expect("settings").view_mode, None);
     }
 
@@ -5638,17 +5124,17 @@ open_objects = []
     fn a_projects_view_mode_round_trips_and_an_old_file_reads_with_none() {
         let file = "[[projects]]\nname = \"Zoo\"\nconnections = [\"b\"]\nview_mode = \"complex\"\n\n\
                     [[projects]]\nname = \"Plain\"\nconnections = []\n";
-        let list = decode_profiles(file, &[]).expect("the file loads");
+        let list = decode_profiles(file).expect("the file loads");
         assert_eq!(list.projects[0].view_mode.as_deref(), Some("complex"));
         assert_eq!(list.projects[1].view_mode, None);
 
         let text = encode_profiles(&list).expect("the file encodes");
         assert_eq!(text.matches("view_mode").count(), 1, "{text}");
-        let again = decode_profiles(&text, &[]).expect("the file loads again");
+        let again = decode_profiles(&text).expect("the file loads again");
         assert_eq!(again.projects, list.projects);
 
         // A file written before the key resaves without it.
-        let old = decode_profiles("[[projects]]\nname = \"Old\"\nconnections = []\n", &[])
+        let old = decode_profiles("[[projects]]\nname = \"Old\"\nconnections = []\n")
             .expect("the file loads");
         assert_eq!(old.projects[0].view_mode, None);
         assert!(
@@ -5663,7 +5149,7 @@ open_objects = []
         let file = "[settings]\nlisting_scope = \"current\"\n\n\
                     [[projects]]\nname = \"Zoo\"\nconnections = []\nlisting_scope = \"all\"\n\n\
                     [[projects]]\nname = \"Plain\"\nconnections = []\n";
-        let list = decode_profiles(file, &[]).expect("the file loads");
+        let list = decode_profiles(file).expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.listing_scope.as_deref(), Some("current"));
         assert_eq!(list.projects[0].listing_scope.as_deref(), Some("all"));
@@ -5671,12 +5157,11 @@ open_objects = []
 
         let text = encode_profiles(&list).expect("the file encodes");
         assert_eq!(text.matches("listing_scope").count(), 2, "{text}");
-        let again = decode_profiles(&text, &[]).expect("the file loads again");
+        let again = decode_profiles(&text).expect("the file loads again");
         assert_eq!(again, list);
 
         let old = decode_profiles(
             "[settings]\ncheck_for_updates = false\n\n[[projects]]\nname = \"Old\"\nconnections = []\n",
-            &[],
         )
         .expect("the file loads");
         assert_eq!(old.settings.as_ref().expect("settings").listing_scope, None);
@@ -5691,14 +5176,14 @@ open_objects = []
     #[test]
     fn the_grid_type_labels_setting_round_trips_and_an_old_file_reads_none() {
         let list =
-            decode_profiles("[settings]\ngrid_show_types = false\n", &[]).expect("the file loads");
+            decode_profiles("[settings]\ngrid_show_types = false\n").expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.grid_show_types, Some(false));
         let text = encode_profiles(&list).expect("the file encodes");
-        assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
+        assert_eq!(decode_profiles(&text).expect("it loads again"), list);
 
-        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
-            .expect("the file loads");
+        let old =
+            decode_profiles("[settings]\ncheck_for_updates = false\n").expect("the file loads");
         assert_eq!(
             old.settings.as_ref().expect("settings").grid_show_types,
             None
@@ -5714,7 +5199,7 @@ open_objects = []
     fn the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults() {
         let file = "[settings]\nsidebar_density = \"compact\"\nsidebar_show_host = false\n\
                     sidebar_show_sizes = false\nsidebar_show_counts = false\n";
-        let list = decode_profiles(file, &[]).expect("the file loads");
+        let list = decode_profiles(file).expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.sidebar_density.as_deref(), Some("compact"));
         assert_eq!(settings.sidebar_show_host, Some(false));
@@ -5722,10 +5207,10 @@ open_objects = []
         assert_eq!(settings.sidebar_show_counts, Some(false));
         let text = encode_profiles(&list).expect("the file encodes");
         assert_eq!(text.matches("sidebar_").count(), 4, "{text}");
-        assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
+        assert_eq!(decode_profiles(&text).expect("it loads again"), list);
 
-        let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
-            .expect("the file loads");
+        let old =
+            decode_profiles("[settings]\ncheck_for_updates = false\n").expect("the file loads");
         let settings = old.settings.as_ref().expect("settings");
         assert_eq!(
             (
@@ -5747,9 +5232,9 @@ open_objects = []
     fn an_unparsable_profile_file_is_an_error_rather_than_an_empty_list() {
         // The empty list is what the next save writes back, so a parse error
         // that reads as "no profiles" is a parse error that deletes them.
-        assert!(decode_profiles("host = ", &[]).is_err());
+        assert!(decode_profiles("host = ").is_err());
         assert_eq!(
-            decode_profiles("", &[]),
+            decode_profiles(""),
             Ok(ProfileList {
                 profiles: Vec::new(),
                 active: None,
@@ -5889,29 +5374,6 @@ open_objects = []
             variant_of(Channel::Nightly, Some("nightly")).unwrap(),
             "dbdelve-nightly-nightly"
         );
-    }
-
-    #[test]
-    fn only_the_unsuffixed_variant_is_the_shipped_build() {
-        with_home(|| {
-            // SAFETY: as in `the_variant_moves_the_directory_and_the_keychain_together`.
-            let variant = |value: Option<&str>| unsafe {
-                match value {
-                    Some(value) => std::env::set_var("DBDELVE_VARIANT", value),
-                    None => std::env::remove_var("DBDELVE_VARIANT"),
-                }
-            };
-            for (value, shipped) in [
-                (None, true),
-                (Some(""), true),
-                (Some("dev"), false),
-                (Some("../release"), false),
-            ] {
-                variant(value);
-                assert_eq!(is_shipped_build(), shipped, "{value:?}");
-            }
-            variant(None);
-        });
     }
 
     #[test]
@@ -6097,47 +5559,6 @@ open_objects = []
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn a_private_key_is_rewritten_in_place_with_a_final_newline() {
-        let directory = std::env::temp_dir().join(format!(
-            "dbdelve-store-key-test-{}/ssh-keys",
-            std::process::id()
-        ));
-        let path = directory.join("tableplus-a");
-        let first = write_private_key(&path, b"first");
-        let second = write_private_key(&path, b"second\n");
-        let written = fs::read(&path);
-        let entries = fs::read_dir(&directory).map(|entries| entries.count());
-        #[cfg(unix)]
-        let modes = {
-            use std::os::unix::fs::PermissionsExt;
-            let mode =
-                |path: &Path| fs::metadata(path).map(|meta| meta.permissions().mode() & 0o777);
-            (mode(&directory), mode(&path))
-        };
-        let _ = fs::remove_dir_all(directory.parent().unwrap());
-
-        assert!(first.is_ok() && second.is_ok());
-        assert!(
-            written.is_ok_and(|bytes| bytes == b"second\n"),
-            "not rewritten"
-        );
-        assert_eq!(entries.ok(), Some(1));
-        #[cfg(unix)]
-        assert_eq!((modes.0.ok(), modes.1.ok()), (Some(0o700), Some(0o600)));
-
-        let path = std::env::temp_dir().join(format!(
-            "dbdelve-store-newline-test-{}/key",
-            std::process::id()
-        ));
-        let written = write_private_key(&path, b"key").and_then(|()| fs::read(&path));
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-        assert!(
-            written.is_ok_and(|bytes| bytes == b"key\n"),
-            "no newline added"
-        );
     }
 
     #[test]
@@ -6406,7 +5827,6 @@ sslmode = \"prefer\"
 open_query = \"daily\"
 open_objects = []
 ",
-            &[],
         )
         .expect("a profile predating open_queries must load");
 
@@ -6433,7 +5853,6 @@ id = 4
 name = \"daily\"
 active = true
 ",
-            &[],
         )
         .expect("an older open_queries entry must load");
         let tab = &profiles[0].open_queries[0];
@@ -6459,8 +5878,6 @@ active = true
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -6473,7 +5890,6 @@ active = true
             mode: None,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -6814,7 +6230,6 @@ user = \"dbdelve\"
 schema = \"public\"
 name = \"accounts\"
 ",
-            &[],
         )
         .expect("a profile predating the filter must load");
 
@@ -6900,7 +6315,7 @@ name = \"accounts\"
         profile.open_objects = vec![relation.clone(), diagram.clone()];
 
         let text = written_alone(profile.clone());
-        let decoded = decode_profiles(&text, &[]).expect("profiles must decode");
+        let decoded = decode_profiles(&text).expect("profiles must decode");
         assert_eq!(decoded.profiles, vec![profile]);
         let relation_text = toml::to_string(&relation).expect("an object must encode");
         assert!(
@@ -6910,7 +6325,7 @@ name = \"accounts\"
 
         let unreadable = text.replace("zoom = 0.75", "zoom = \"close\"");
         assert_ne!(unreadable, text);
-        let decoded = decode_profiles(&unreadable, &[]).expect("a bad view costs only itself");
+        let decoded = decode_profiles(&unreadable).expect("a bad view costs only itself");
         let restored = &decoded.profiles[0].open_objects[1];
         assert!(restored.diagram && restored.active);
         assert_eq!(restored.diagram_view, None);
@@ -7112,8 +6527,6 @@ name = \"accounts\"
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -7126,7 +6539,6 @@ name = \"accounts\"
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
@@ -7249,8 +6661,6 @@ name = \"accounts\"
             client_certificate: None,
             client_key: None,
             engine: Some("postgres".into()),
-            speaks: None,
-            connection: None,
             path: None,
             schema: None,
             service: None,
@@ -7263,7 +6673,6 @@ name = \"accounts\"
             mode: None,
             confirmed: Vec::new(),
             open_query: None,
-            ssm: None,
             proxy: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),

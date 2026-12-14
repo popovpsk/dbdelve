@@ -3,7 +3,7 @@ use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -682,7 +682,6 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             client_key,
             // A URL has nowhere to say it; the form is where it is set.
             statement_timeout: 0,
-            ssm: None,
             proxy: None,
             ssh: None,
             schema: None,
@@ -1156,23 +1155,6 @@ pub struct Connection {
     /// from here on takes the hold before the startup script replays, so the
     /// script never runs unheld. Shared with the sessions opened beside it.
     held: Arc<AtomicBool>,
-    /// Whether the server keeps an inherit option per membership (Postgres 16
-    /// on). Fixed for the server's life, so the role reads probe it once; the
-    /// password probe is not kept, as `SET ROLE` changes what the session may read.
-    per_membership: Arc<OnceLock<bool>>,
-}
-
-/// What `cell` holds, or what `probe` learns and `cell` then keeps. A failed
-/// probe keeps nothing, so the next read asks again.
-fn cached_once(
-    cell: &OnceLock<bool>,
-    probe: impl FnOnce() -> Result<bool, DbError>,
-) -> Result<bool, DbError> {
-    if let Some(known) = cell.get() {
-        return Ok(*known);
-    }
-    let learned = probe()?;
-    Ok(*cell.get_or_init(|| learned))
 }
 
 #[derive(Clone)]
@@ -1370,7 +1352,6 @@ impl Connection {
             startup: startup.into(),
             after_startup_search_path,
             held: Arc::new(AtomicBool::new(held)),
-            per_membership: Arc::default(),
         })
     }
 
@@ -2128,82 +2109,6 @@ impl Connection {
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
             assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
-    }
-
-    /// Whether the connection may read passwords (`pg_authid`), and whether
-    /// the server keeps an inherit option per membership (Postgres 16 on).
-    fn role_catalog(&self) -> Result<(bool, bool), DbError> {
-        let probe = self.internal_query(
-            "SELECT CASE WHEN pg_catalog.has_table_privilege('pg_catalog.pg_authid', 'SELECT')
-                 THEN 'y' ELSE 'n' END AS passwords,
-                 CASE WHEN pg_catalog.current_setting('server_version_num')::int >= 160000
-                 THEN 'y' ELSE 'n' END AS per_membership",
-        )?;
-        let row = probe.rows.first().cloned().unwrap_or_default();
-        let per_membership = required_cell(&probe, &row, "per_membership")? == "y";
-        _ = self.per_membership.set(per_membership);
-        Ok((
-            required_cell(&probe, &row, "passwords")? == "y",
-            per_membership,
-        ))
-    }
-
-    /// [`Self::role_catalog`]'s second answer, asked of the server once.
-    fn per_membership(&self) -> Result<bool, DbError> {
-        cached_once(&self.per_membership, || Ok(self.role_catalog()?.1))
-    }
-
-    pub fn roles(&self) -> Result<super::roles::Roles, DbError> {
-        use super::roles::{assemble_roles, memberships_sql, roles_sql};
-        let (passwords, per_membership) = self.role_catalog()?;
-        let roles = self.internal_query(&roles_sql(passwords))?;
-        let memberships = self.internal_query(&memberships_sql(per_membership))?;
-        assemble_roles(&roles, &memberships)
-    }
-
-    pub fn object_grants(
-        &self,
-        schema: &str,
-        name: &str,
-    ) -> Result<super::roles::ObjectGrants, DbError> {
-        use super::roles::{RELATION_GRANTS_SQL, assemble_grants};
-        let grants = self.internal_query(&structure_sql(RELATION_GRANTS_SQL, schema, name))?;
-        assemble_grants(&grants, self.roles()?)
-    }
-
-    pub fn role_reach(&self, name: &str) -> Result<super::roles::Reach, DbError> {
-        use super::roles::{assemble_reach, owns_sql, reach_sql};
-        let per_membership = self.per_membership()?;
-        let reach = self.internal_query(&reach_sql(name, per_membership))?;
-        let owns = self.internal_query(&owns_sql(name, per_membership))?;
-        assemble_reach(&reach, &owns)
-    }
-
-    pub fn role_grants(&self, name: &str) -> Result<super::roles::RoleGrants, DbError> {
-        use super::roles::{assemble_role_grants, owns_sql, role_grants_sql, schema_access_sql};
-        let per_membership = self.per_membership()?;
-        let held = self.internal_query(&role_grants_sql(name, per_membership))?;
-        let schemas = self.internal_query(&schema_access_sql(name, per_membership))?;
-        let owns = self.internal_query(&owns_sql(name, per_membership))?;
-        assemble_role_grants(&held, &schemas, &owns)
-    }
-
-    /// What the role `name` holds on every database of the server.
-    pub fn role_access(&self, name: &str) -> Result<super::roles::RoleAccess, DbError> {
-        use super::roles::{assemble_role_access, database_access_sql};
-        let per_membership = self.per_membership()?;
-        assemble_role_access(&self.internal_query(&database_access_sql(name, per_membership))?)
-    }
-
-    pub fn role_reports(
-        &self,
-        roles: &super::roles::Roles,
-    ) -> Result<super::roles::Reports, DbError> {
-        use super::roles::{PUBLIC_GRANTS_SQL, SESSIONS_SQL, UNUSED_ROLES_SQL, assemble_reports};
-        let public = self.internal_query(PUBLIC_GRANTS_SQL)?;
-        let unused = self.internal_query(UNUSED_ROLES_SQL)?;
-        let sessions = self.internal_query(SESSIONS_SQL)?;
-        assemble_reports(roles, &public, &unused, &sessions)
     }
 
     /// A view's options are its `WITH (…)`, its check option among them.
@@ -3367,24 +3272,6 @@ fn io_source(error: &tokio_postgres::Error) -> Option<&std::io::Error> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_probe_that_succeeded_is_not_asked_again_but_a_failed_one_is() {
-        let cell = OnceLock::new();
-        let asked = std::cell::Cell::new(0);
-        let failing = || {
-            asked.set(asked.get() + 1);
-            Err(plain_error("down".into()))
-        };
-        assert!(cached_once(&cell, failing).is_err());
-        let learn = || {
-            asked.set(asked.get() + 1);
-            Ok(true)
-        };
-        assert!(cached_once(&cell, learn).unwrap());
-        assert!(cached_once(&cell, learn).unwrap());
-        assert_eq!(asked.get(), 2);
-    }
-
     use super::*;
     use crate::db::{
         ApplyOutcome, CancelToken, Drift, FetchedCell, ForeignKey, IndexKind, RelationKind,
@@ -3404,7 +3291,6 @@ mod tests {
             client_certificate: None,
             client_key: None,
             statement_timeout: 0,
-            ssm: None,
             proxy: None,
             ssh: None,
             schema: None,
@@ -3452,7 +3338,6 @@ mod tests {
             client_certificate: None,
             client_key: None,
             statement_timeout: 0,
-            ssm: None,
             proxy: None,
             ssh: None,
             schema: None,
@@ -3762,7 +3647,6 @@ mod tests {
         ServerConfig {
             host: "postgres".into(),
             port: Some(5432),
-            ssm: None,
             ssh: crate::db::ssh::live_bastion(alias),
             ..live_config()
         }
@@ -3779,7 +3663,6 @@ mod tests {
             host: "/var/run/postgresql".into(),
             port: Some(5432),
             sslmode: SslMode::Prefer,
-            ssm: None,
             ssh,
             ..live_config()
         }
@@ -3981,164 +3864,6 @@ mod tests {
             assert!(crate::db::Connection::open(config.clone()).is_err());
         }
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), "svcusersvcuser");
-    }
-
-    #[test]
-    #[ignore = "requires the compose databases"]
-    fn live_roles_grants_and_reach_read_what_the_server_holds() {
-        let plain = Connection::open(&live_config()).expect("connection should open");
-        let reset = "DROP SCHEMA IF EXISTS dbdelve_roles_probe CASCADE; \
-                     DROP ROLE IF EXISTS dbdelve_probe_ana; \
-                     DROP ROLE IF EXISTS dbdelve_probe_new; \
-                     DROP ROLE IF EXISTS dbdelve_probe_team";
-        plain
-            .query(reset, Fetch::default())
-            .expect("an earlier run's roles should drop");
-        plain
-            .query(
-                "CREATE SCHEMA dbdelve_roles_probe; \
-                 CREATE TABLE dbdelve_roles_probe.orders (id int); \
-                 CREATE ROLE dbdelve_probe_team NOLOGIN; \
-                 CREATE ROLE dbdelve_probe_ana LOGIN CONNECTION LIMIT 5 \
-                     VALID UNTIL '2000-01-01' IN ROLE dbdelve_probe_team; \
-                 GRANT SELECT ON dbdelve_roles_probe.orders TO dbdelve_probe_team; \
-                 GRANT INSERT ON dbdelve_roles_probe.orders TO PUBLIC; \
-                 GRANT USAGE ON SCHEMA dbdelve_roles_probe TO dbdelve_probe_team",
-                Fetch::default(),
-            )
-            .expect("the probe roles should be created");
-
-        let roles = plain.roles().expect("roles should read");
-        let grants = plain
-            .object_grants("dbdelve_roles_probe", "orders")
-            .expect("grants should read");
-        let reach = plain
-            .role_reach("dbdelve_probe_ana")
-            .expect("reach should read");
-        let held = plain
-            .role_grants("dbdelve_probe_ana")
-            .expect("a role's grants should read");
-        let reports = plain.role_reports(&roles).expect("reports should read");
-
-        // What the Users and roles tab writes, as the server takes it.
-        use super::super::roles::{
-            NewRole, RoleEdit, create_role, edit_role, reset_password, set_login,
-        };
-        let created = create_role(&NewRole {
-            name: "dbdelve_probe_new".into(),
-            login: true,
-            password: Some("first".into()),
-            connection_limit: Some(2),
-            password_expires: Some("2030-01-01".into()),
-            member_of: vec!["dbdelve_probe_team".into()],
-        });
-        // Each through the gate the tab passes it through, as it would run.
-        let gated = |sql: &str| {
-            assert!(
-                crate::sql::is_generated_role_change(Engine::Postgres, sql),
-                "the gate refuses {sql}"
-            );
-        };
-        gated(&created);
-        plain
-            .query(&created, Fetch::default())
-            .expect("the role should be created");
-        let made = plain.roles().expect("roles should read");
-        let before = made
-            .role("dbdelve_probe_new")
-            .expect("it is listed")
-            .clone();
-        let edited = edit_role(
-            &before,
-            &RoleEdit {
-                name: before.name.clone(),
-                connection_limit: Some(3),
-                password_expires: None,
-            },
-        )
-        .expect("something changed");
-        for statement in [
-            edited,
-            reset_password("dbdelve_probe_new", "second"),
-            set_login("dbdelve_probe_new", false),
-        ] {
-            gated(&statement);
-            plain
-                .query(&statement, Fetch::default())
-                .expect("the change should run");
-        }
-        let after = plain.roles().expect("roles should read");
-
-        plain
-            .query(reset, Fetch::default())
-            .expect("the probe roles should drop");
-
-        assert_eq!(before.connection_limit, Some(2));
-        assert_eq!(made.member_of("dbdelve_probe_new"), ["dbdelve_probe_team"]);
-        let changed = after.role("dbdelve_probe_new").expect("it is listed");
-        assert_eq!(changed.connection_limit, Some(3));
-        assert_eq!(changed.password_expires, None);
-        assert!(
-            changed.deactivated(),
-            "a login turned off keeps its password"
-        );
-
-        let ana = roles.role("dbdelve_probe_ana").expect("ana is listed");
-        assert!(ana.login && ana.expired);
-        assert_eq!(ana.connection_limit, Some(5));
-        assert_eq!(ana.password_expires.as_deref(), Some("2000-01-01"));
-        assert_eq!(roles.member_of("dbdelve_probe_ana"), ["dbdelve_probe_team"]);
-        assert!(!roles.roles.iter().any(|role| role.name.starts_with("pg_")));
-
-        // Seven before Postgres 17, which adds MAINTAIN.
-        assert!(grants.privileges.len() >= 7);
-        let held_by = |grantee: Option<&str>| -> Vec<&str> {
-            (grants.grants.iter())
-                .filter(|grant| grant.grantee.as_deref() == grantee)
-                .map(|grant| grant.privilege.as_str())
-                .collect()
-        };
-        assert_eq!(held_by(Some("dbdelve_probe_team")), ["SELECT"]);
-        assert_eq!(held_by(None), ["INSERT"]);
-        assert!(!held_by(Some(grants.owner.as_str())).is_empty());
-
-        // SELECT through the team; INSERT through PUBLIC, which every role
-        // holds.
-        let probe: Vec<_> = (reach.entries.iter())
-            .filter(|entry| entry.schema == "dbdelve_roles_probe")
-            .map(|entry| {
-                (
-                    entry.privilege.as_str(),
-                    entry.relations,
-                    entry.through.clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            probe,
-            [
-                ("INSERT", 1, vec!["PUBLIC".to_string()]),
-                ("SELECT", 1, vec!["dbdelve_probe_team".to_string()]),
-            ]
-        );
-        let held: Vec<_> = (held.held.iter())
-            .filter(|grant| grant.schema == "dbdelve_roles_probe")
-            .map(|grant| (grant.privilege.as_str(), grant.through.as_deref()))
-            .collect();
-        assert_eq!(
-            held,
-            [
-                ("INSERT", Some("PUBLIC")),
-                ("SELECT", Some("dbdelve_probe_team"))
-            ]
-        );
-
-        assert!(reports.expired.contains(&"dbdelve_probe_ana".to_string()));
-        assert!(
-            (reports.public_grants.as_ref())
-                .is_some_and(|grants| grants.contains(&"dbdelve_roles_probe.orders".to_string()))
-        );
-        assert_eq!(reports.idle, None, "Postgres records no logins");
     }
 
     #[test]
@@ -4388,259 +4113,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the compose databases"]
-    fn live_reach_counts_columns_and_sequences_in_the_schemas_a_role_may_use() {
-        let plain = Connection::open(&live_config()).expect("connection should open");
-        let reset = "DROP SCHEMA IF EXISTS dbdelve_reach_probe CASCADE; \
-                     DROP SCHEMA IF EXISTS dbdelve_reach_hidden CASCADE; \
-                     DROP ROLE IF EXISTS dbdelve_probe_reach; \
-                     DROP ROLE IF EXISTS dbdelve_probe_owner; \
-                     DROP ROLE IF EXISTS dbdelve_probe_policy; \
-                     DROP ROLE IF EXISTS dbdelve_probe_idle";
-        plain
-            .query(reset, Fetch::default())
-            .expect("an earlier run's probe should drop");
-        plain
-            .query(
-                "CREATE ROLE dbdelve_probe_reach NOLOGIN; \
-                 CREATE ROLE dbdelve_probe_owner NOLOGIN; \
-                 CREATE SCHEMA dbdelve_reach_probe; \
-                 CREATE SCHEMA dbdelve_reach_hidden; \
-                 CREATE TABLE dbdelve_reach_probe.users (id int, email text); \
-                 CREATE SEQUENCE dbdelve_reach_probe.ids; \
-                 CREATE TABLE dbdelve_reach_hidden.secrets (id int); \
-                 ALTER TABLE dbdelve_reach_hidden.secrets OWNER TO dbdelve_probe_owner; \
-                 GRANT USAGE ON SCHEMA dbdelve_reach_probe TO dbdelve_probe_reach; \
-                 GRANT SELECT (email) ON dbdelve_reach_probe.users TO dbdelve_probe_reach; \
-                 GRANT USAGE ON SEQUENCE dbdelve_reach_probe.ids TO dbdelve_probe_reach; \
-                 GRANT SELECT ON dbdelve_reach_hidden.secrets TO dbdelve_probe_reach; \
-                 CREATE ROLE dbdelve_probe_policy NOLOGIN; \
-                 CREATE ROLE dbdelve_probe_idle NOLOGIN; \
-                 CREATE POLICY only_policy ON dbdelve_reach_probe.users \
-                     TO dbdelve_probe_policy USING (true)",
-                Fetch::default(),
-            )
-            .expect("the probe should be created");
-
-        let reach = plain.role_reach("dbdelve_probe_reach");
-        let owner = plain.role_grants("dbdelve_probe_owner");
-        let me = live_config().user;
-        let mine = plain.role_grants(&me);
-        let unused = plain
-            .roles()
-            .and_then(|roles| plain.role_reports(&roles))
-            .map(|reports| reports.unused_roles);
-        plain
-            .query(reset, Fetch::default())
-            .expect("the probe should drop");
-
-        // A role a policy names is used, though it holds no grant.
-        let unused = unused.expect("the reports should read");
-        assert!(unused.contains(&"dbdelve_probe_idle".to_string()));
-        assert!(!unused.contains(&"dbdelve_probe_policy".to_string()));
-
-        let reach = reach.expect("reach should read");
-        let entries: Vec<_> = (reach.entries.iter())
-            .filter(|entry| entry.schema.starts_with("dbdelve_reach_"))
-            .map(|entry| {
-                (
-                    entry.schema.as_str(),
-                    entry.privilege.as_str(),
-                    entry.relations,
-                )
-            })
-            .collect();
-        // The grant in a schema it may not use reaches nothing.
-        assert_eq!(
-            entries,
-            [
-                ("dbdelve_reach_probe", "SELECT (columns)", 1),
-                ("dbdelve_reach_probe", "USAGE", 1),
-            ]
-        );
-        let owner = owner.expect("an owner's grants should read");
-        // Its own relation is left out of what it holds, and counted.
-        assert!(
-            !(owner.held.iter()).any(|held| held.schema.starts_with("dbdelve_reach_")),
-            "{:?}",
-            owner.held
-        );
-        assert_eq!(owner.beyond.owns, 1);
-        assert!(!owner.beyond.superuser);
-        // The compose login is the server's superuser.
-        assert!(mine.expect("grants should read").beyond.superuser);
-    }
-
-    #[test]
-    #[ignore = "requires the compose databases"]
-    fn live_a_role_change_apart_is_not_held_by_the_users_open_transaction() {
-        let connection =
-            crate::db::Connection::open(crate::db::ConnectionConfig::Postgres(PostgresConfig {
-                server: live_config(),
-                service: None,
-            }))
-            .expect("connection should open");
-        let drop = "DROP ROLE IF EXISTS dbdelve_probe_apart";
-        connection
-            .query(drop, &CancelToken::default(), Fetch::default())
-            .expect("an earlier run's role should drop");
-        connection
-            .query("BEGIN", &CancelToken::default(), Fetch::default())
-            .expect("the user's transaction opens");
-
-        let made = connection.generated_apart(
-            "CREATE ROLE dbdelve_probe_apart NOLOGIN;",
-            &CancelToken::alongside(),
-        );
-        connection
-            .query("ROLLBACK", &CancelToken::default(), Fetch::default())
-            .expect("the user's transaction rolls back");
-        let listed = connection
-            .apart()
-            .and_then(|side| side.roles())
-            .map(|roles| roles.role("dbdelve_probe_apart").is_some());
-        connection
-            .query(drop, &CancelToken::default(), Fetch::default())
-            .expect("the probe role should drop");
-
-        made.expect("the change runs on a session of its own");
-        assert_eq!(listed, Ok(true), "the user's rollback did not undo it");
-    }
-
-    #[test]
-    #[ignore = "requires the compose databases"]
-    fn live_a_roles_access_is_read_in_every_database_with_public_roles_and_closed_schemas() {
-        use super::super::roles::Source;
-        let plain = Connection::open(&live_config()).expect("connection should open");
-        let reset = "DROP DATABASE IF EXISTS dbdelve_probe_gdb; \
-                     DROP ROLE IF EXISTS dbdelve_probe_gana; \
-                     DROP ROLE IF EXISTS dbdelve_probe_gteam";
-        let run = |connection: &Connection, sql: &str| {
-            connection
-                .query(sql, Fetch::default())
-                .unwrap_or_else(|error| panic!("{sql}: {}", error.message));
-        };
-        // One statement each: CREATE DATABASE refuses to run with others.
-        for statement in reset.split(';') {
-            run(&plain, statement);
-        }
-        run(&plain, "CREATE ROLE dbdelve_probe_gteam NOLOGIN");
-        run(
-            &plain,
-            "CREATE ROLE dbdelve_probe_gana LOGIN IN ROLE dbdelve_probe_gteam",
-        );
-        run(&plain, "CREATE DATABASE dbdelve_probe_gdb");
-        // CONNECT is taken from PUBLIC there and given to the team only.
-        run(
-            &plain,
-            "REVOKE CONNECT ON DATABASE dbdelve_probe_gdb FROM PUBLIC",
-        );
-        run(
-            &plain,
-            "GRANT CONNECT ON DATABASE dbdelve_probe_gdb TO dbdelve_probe_gteam",
-        );
-        let second = Connection::open(&ServerConfig {
-            database: "dbdelve_probe_gdb".into(),
-            ..live_config()
-        })
-        .expect("the second database should open");
-        run(
-            &second,
-            "CREATE SCHEMA s_open; CREATE SCHEMA s_closed; \
-             CREATE TABLE s_open.shared (id int); CREATE TABLE s_closed.hidden (id int); \
-             GRANT USAGE ON SCHEMA s_open TO PUBLIC; \
-             GRANT SELECT ON s_open.shared TO PUBLIC; \
-             GRANT SELECT ON s_open.shared TO dbdelve_probe_gteam; \
-             GRANT SELECT ON s_closed.hidden TO dbdelve_probe_gana",
-        );
-
-        let access = plain.role_access("dbdelve_probe_gana");
-        let held = second.role_grants("dbdelve_probe_gana");
-        drop(second);
-        for statement in reset.split(';') {
-            run(&plain, statement);
-        }
-
-        let access = access.expect("the access should read");
-        let found = |name: &str| access.databases.iter().find(|db| db.name == name);
-        let own = found(&live_config().database).expect("the connected database is listed");
-        assert!(
-            own.connects(),
-            "PUBLIC's default CONNECT reaches every role"
-        );
-        assert_eq!(own.rights[0].sources, [Source::Public]);
-        let gdb = found("dbdelve_probe_gdb").expect("the second database is listed");
-        let connect = (gdb.rights.iter())
-            .find(|right| right.privilege == "CONNECT")
-            .expect("it connects through its team");
-        assert_eq!(connect.sources, [Source::Via("dbdelve_probe_gteam".into())]);
-
-        let held = held.expect("the second database's grants should read");
-        assert_eq!(held.database, "dbdelve_probe_gdb");
-        let schema = |name: &str| held.schemas.iter().find(|schema| schema.name == name);
-        assert!(schema("s_open").is_some_and(|schema| schema.usable()));
-        assert!(schema("s_closed").is_some_and(|schema| !schema.usable()));
-        let grant = |relation: &str| {
-            (held.held.iter())
-                .filter(|grant| grant.relation == relation)
-                .map(|grant| (grant.through.as_deref(), grant.usable))
-                .collect::<Vec<_>>()
-        };
-        let mut shared = grant("shared");
-        shared.sort_unstable();
-        assert_eq!(
-            shared,
-            [(Some("PUBLIC"), true), (Some("dbdelve_probe_gteam"), true)],
-            "a grant to PUBLIC and one to the team, in a schema it can use"
-        );
-        assert_eq!(
-            grant("hidden"),
-            [(None, false)],
-            "a direct grant in a schema it holds no USAGE on"
-        );
-    }
-    #[test]
-    #[ignore = "requires the compose databases"]
-    fn live_a_name_with_a_backslash_reads_as_itself_with_standard_conforming_strings_off() {
-        let plain = Connection::open(&live_config()).expect("connection should open");
-        let role = r"dbdelve_probe_q\' OR pg_catalog.pg_sleep(0) IS NULL --";
-        let reset = format!(
-            "DROP SCHEMA IF EXISTS dbdelve_scs_probe CASCADE; DROP ROLE IF EXISTS {}",
-            Engine::Postgres.quote_identifier(role)
-        );
-        plain
-            .query(&reset, Fetch::default())
-            .expect("an earlier run's probe should drop");
-        plain
-            .query(
-                &format!(
-                    "CREATE SCHEMA dbdelve_scs_probe; \
-                     CREATE TABLE dbdelve_scs_probe.\"odd\\'t\" (id int); \
-                     CREATE ROLE {}; \
-                     SET standard_conforming_strings = off",
-                    Engine::Postgres.quote_identifier(role)
-                ),
-                Fetch::default(),
-            )
-            .expect("the probe should be created");
-
-        let reach = plain.role_reach(role);
-        let held = plain.role_grants(role);
-        let grants = plain.object_grants("dbdelve_scs_probe", r"odd\'t");
-
-        plain
-            .query(
-                &format!("SET standard_conforming_strings = on; {reset}"),
-                Fetch::default(),
-            )
-            .expect("the probe should drop");
-        reach.expect("the name is read whole, not run");
-        held.expect("the name is read whole, not run");
-        let grants = grants.expect("the relation is found by its own name");
-        assert!(!grants.privileges.is_empty());
-    }
-
-    #[test]
     #[ignore = "requires a local Postgres server configured through PG*"]
     fn live_an_active_schema_keeps_the_roles_own_search_path_after_it() {
         let admin = Connection::open(&live_config()).expect("connection should open");
@@ -4735,7 +4207,6 @@ mod tests {
             host: host.into(),
             port: Some(5433),
             sslmode,
-            ssm: None,
             ssh: Some(crate::db::SshTunnel {
                 host: "bastion".into(),
                 run_as: run_as.map(str::to_string),
@@ -4912,7 +4383,6 @@ mod tests {
                     client_certificate: None,
                     client_key: None,
                     statement_timeout: 0,
-                    ssm: None,
                     proxy: None,
                     ssh: None,
                     schema: None,
@@ -6573,55 +6043,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires DBDELVE_SSM_POSTGRES_URL, DBDELVE_SSM_TARGET, and configured AWS CLI credentials/tools"]
-    fn live_ssm_query_side_connection_cancel_and_cleanup() {
-        let url = std::env::var("DBDELVE_SSM_POSTGRES_URL").expect("set DBDELVE_SSM_POSTGRES_URL");
-        let mut server = config_from_url(&url).unwrap().resolved().unwrap();
-        server.ssm = Some(crate::db::SsmTunnel {
-            target: std::env::var("DBDELVE_SSM_TARGET").expect("set DBDELVE_SSM_TARGET"),
-            profile: std::env::var("DBDELVE_SSM_PROFILE").ok(),
-            region: std::env::var("DBDELVE_SSM_REGION").ok(),
-            aws_cli: std::env::var_os("DBDELVE_SSM_AWS_CLI").map(Into::into),
-            session_manager_plugin: std::env::var_os("DBDELVE_SSM_PLUGIN").map(Into::into),
-            ..Default::default()
-        });
-        let connection = Connection::open(&server).unwrap();
-        assert_eq!(
-            connection.query("SELECT 1", Fetch::default()).unwrap().rows,
-            vec![vec![Some("1".into())]]
-        );
-        let side = connection.alongside().unwrap();
-        assert!(side.query("SELECT 1", Fetch::default()).is_ok());
-        drop(side);
-        let canceller = connection.clone();
-        let cancelling = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            canceller.cancel().unwrap();
-        });
-        assert!(
-            connection
-                .query("SELECT pg_sleep(30)", Fetch::default())
-                .unwrap_err()
-                .message
-                .contains("cancel")
-        );
-        cancelling.join().unwrap();
-        let Route::Tunnel(tunnel) = &connection.route else {
-            panic!("SSM route required")
-        };
-        let address = tunnel.dial().unwrap();
-        drop(connection);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "SSM listener survived disconnect"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    #[test]
     #[ignore = "requires the dev bastions and Postgres configured through dbdelve_SSH_CONFIG and PG*"]
     fn live_ssh_a_query_runs_through_the_bastion() {
         let connection =
@@ -6787,7 +6208,6 @@ mod tests {
     fn live_ssh_every_login_over_the_socket_is_given_the_key_passphrase() {
         let (ssh, _key) = crate::db::ssh::live_bastion_with_a_passphrase("socket", "correct horse");
         let server = ServerConfig {
-            ssm: None,
             ssh: Some(ssh),
             ..live_socket("dbdelve-bastion", Some("postgres"))
         };

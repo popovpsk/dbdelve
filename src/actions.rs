@@ -7,10 +7,7 @@
 use gpui::{Action, actions};
 use serde::Deserialize;
 
-use crate::{
-    db::ExplainMode, export::FixedCopy, filter::Operator, import::Source, session::EditMode,
-    sql::Mode,
-};
+use crate::{db::ExplainMode, export::FixedCopy, filter::Operator, session::EditMode, sql::Mode};
 
 /// A header click. The column is the one in the grid; which statement it
 /// belongs to is whatever surface is in front, because that is the grid the
@@ -153,14 +150,6 @@ pub(crate) struct SetMode {
     pub(crate) mode: Mode,
 }
 
-/// Bring another client's connections in. One action for every source, so
-/// each gets its own row in the keybinding settings without its own handler.
-#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
-#[action(namespace = dbdelve, no_json)]
-pub(crate) struct ImportConnections {
-    pub(crate) source: Source,
-}
-
 actions!(
     dbdelve,
     [
@@ -267,7 +256,6 @@ actions!(
         ResetConfirmations,
         OpenLogsFolder,
         CopyDiagnostics,
-        CheckForUpdates,
         About,
         SubmitConnection,
         Quit,
@@ -285,9 +273,5 @@ actions!(
         DiagramFocusRight,
         DiagramFocusUp,
         DiagramFocusDown,
-        UsersListPrevious,
-        UsersListNext,
-        UsersListFirst,
-        UsersListLast,
     ]
 );

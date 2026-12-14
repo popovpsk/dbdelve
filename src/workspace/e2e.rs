@@ -13,10 +13,7 @@ use super::Workspace;
 use crate::{
     actions::{CancelQuery, Disconnect, ImportRowsFromClipboard, SubmitConnection},
     connection_form::{ConnectionForm, ConnectionTest, Transport},
-    db::{
-        CancelToken, ConnectionConfig, Engine, ExternalConfig, Fetch, RelationKind, SshTunnel,
-        proxy::ProxyKind,
-    },
+    db::{CancelToken, ConnectionConfig, Engine, Fetch, RelationKind, proxy::ProxyKind},
     explorer::{self, ObjectKind},
     keybindings,
     palette::{Command, Mode as PaletteMode, Scope},
@@ -31,14 +28,6 @@ use crate::{
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
 fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
-    launch_with(cx, Vec::new())
-}
-
-/// `launch` with these plugins discovered.
-fn launch_with<'a>(
-    cx: &'a mut TestAppContext,
-    plugins: Vec<&'static crate::db::Plugin>,
-) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         cx.text_system()
             .add_fonts(
@@ -54,7 +43,7 @@ fn launch_with<'a>(
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
         cx.set_global(theme);
-        let overrides = store::peek_profiles(&plugins)
+        let overrides = store::peek_profiles()
             .and_then(|list| list.settings)
             .and_then(|settings| settings.custom_keybindings)
             .unwrap_or_default();
@@ -62,7 +51,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, window, cx));
+        let entity = cx.new(|cx| Workspace::new(window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -1194,7 +1183,7 @@ fn a_schema_folded_without_a_filter_is_saved_and_collapse_all_closes_it(cx: &mut
             })
         };
         let saved = || {
-            store::peek_profiles(&[]).unwrap().profiles[0]
+            store::peek_profiles().unwrap().profiles[0]
                 .folds
                 .get("schema-main")
                 .copied()
@@ -1270,9 +1259,7 @@ fn enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard(cx: &mut TestA
                     ObjectBody::Structure { grid, .. } => {
                         (true, grid.focus_handle(cx).is_focused(window))
                     }
-                    ObjectBody::Routine(_)
-                    | ObjectBody::Diagram { .. }
-                    | ObjectBody::Users { .. } => {
+                    ObjectBody::Routine(_) | ObjectBody::Diagram { .. } => {
                         panic!("birds is a table")
                     }
                 }
@@ -1537,44 +1524,6 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     settle(cx);
 }
 
-/// A failed cleanup with no profile or region of its own.
-fn cleanup_result(
-    outcome: crate::db::ssm::cleanup::Outcome,
-    session: Option<&str>,
-) -> crate::db::ssm::CleanupResult {
-    ssm_cleanup_result(outcome, session.map(Into::into), None, None)
-}
-
-/// A cleanup report as a tunnel would deliver it for these settings.
-fn ssm_cleanup_result(
-    outcome: crate::db::ssm::cleanup::Outcome,
-    session: Option<String>,
-    profile: Option<String>,
-    region: Option<String>,
-) -> crate::db::ssm::CleanupResult {
-    let config = crate::db::ssm::SsmTunnel {
-        target: "i-0123456789abcdef0".into(),
-        profile,
-        region,
-        ..Default::default()
-    }
-    .config();
-    crate::db::ssm::CleanupResult::new(&config, session, outcome)
-}
-
-/// Reopens dismissed cleanup notices through the palette, as a person does.
-fn show_pending_cleanup_from_palette(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes("secondary-shift-p");
-    settle(cx);
-    assert!(palette_mode(workspace, cx).is_some(), "palette opened");
-    cx.simulate_input("Show pending AWS session cleanup");
-    settle(cx);
-    assert_palette_matches(workspace, cx, &["Show pending AWS session cleanup"]);
-    cx.simulate_keystrokes("enter");
-    settle(cx);
-    assert!(palette_mode(workspace, cx).is_none());
-}
-
 /// A click on the connections tree's row `index`.
 fn click_connections_row(cx: &mut VisualTestContext, index: usize) {
     // `debug_bounds` takes a `'static` selector; a test's few rows can leak.
@@ -1593,7 +1542,7 @@ fn profile_state_of(workspace: &Workspace, id: &str) -> &'static str {
         .state
     {
         ProfileState::Idle => "idle",
-        ProfileState::Connecting { .. } => "connecting",
+        ProfileState::Connecting => "connecting",
         ProfileState::Connected(_) => "connected",
         ProfileState::Failed(_) => "failed",
     }
@@ -2841,48 +2790,6 @@ fn rows_copied_from_one_table_paste_into_another_exactly(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn the_import_question_picks_its_project_from_the_keyboard(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.pending_import = Some(super::PendingImport {
-                source: crate::import::Source::TablePlus,
-                report: crate::import::Report::default(),
-                fresh: 1,
-                project: Some("Imported from TablePlus".into()),
-            });
-            cx.notify();
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("import-choice"));
-        assert_eq!(ringed_button(&workspace, cx), 0);
-
-        cx.simulate_keystrokes("left left");
-        settle(cx);
-        assert_eq!(
-            ringed_button(&workspace, cx),
-            2,
-            "the ring reaches the project"
-        );
-        cx.simulate_keystrokes("enter");
-        settle(cx);
-        assert!(palette_mode(&workspace, cx) == Some(PaletteMode::ImportProject));
-
-        cx.simulate_input("No project");
-        cx.simulate_keystrokes("enter");
-        settle(cx);
-        assert!(palette_mode(&workspace, cx).is_none());
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.pending_import.as_ref().unwrap().project, None);
-        });
-        assert_eq!(front_dialog(&workspace, cx), Some("import-choice"));
-        assert!(dialog_has_keyboard(&workspace, cx));
-
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
 fn the_ring_reaches_dont_ask_again_and_enter_or_space_ticks_it(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
@@ -3228,7 +3135,7 @@ fn an_existing_cmd_m_binding_can_be_recaptured_in_settings(cx: &mut TestAppConte
         settle(cx);
         cx.simulate_keystrokes("cmd-m");
         settle(cx);
-        let saved = store::peek_profiles(&[])
+        let saved = store::peek_profiles()
             .unwrap()
             .settings
             .unwrap()
@@ -4160,7 +4067,7 @@ fn refreshing_a_restored_final_chip_updates_data_beside_the_plan(cx: &mut TestAp
             workspace.ask_refresh_stale(cx);
             workspace.refresh_stale(window, cx);
             let profile = workspace.profile().unwrap();
-            assert!(matches!(profile.state, ProfileState::Connecting { .. }));
+            assert!(matches!(profile.state, ProfileState::Connecting));
             let parked = profile.session.refresh_on_connect.as_ref().unwrap();
             assert_eq!(
                 (parked.query, parked.index, parked.sql.as_str()),
@@ -4940,1450 +4847,6 @@ fn show_ddl_opens_a_read_only_view_of_a_tables_definition_and_hands_the_keyboard
         assert_eq!(front_dialog(&workspace, cx), None);
         assert_eq!(ddl_text(&workspace, cx), None);
         assert!(editor_has_keyboard(&workspace, cx));
-        quit(workspace, cx);
-    });
-}
-
-/// Which object `birds_grants` are the grants of.
-fn birds_object() -> crate::grants::EditObject {
-    crate::grants::EditObject {
-        database: None,
-        schema: "main".into(),
-        name: "birds".into(),
-    }
-}
-
-/// A table's grants as Postgres would list them: an owner, a role with one
-/// member, and PUBLIC holding nothing.
-fn birds_grants() -> crate::db::roles::ObjectGrants {
-    use crate::db::roles::{Grant, ObjectGrants, Role, Roles};
-    let role = |name: &str, login: bool| Role {
-        name: name.into(),
-        login,
-        superuser: false,
-        password_expires: None,
-        expired: false,
-        connection_limit: None,
-        has_password: None,
-        last_login: None,
-    };
-    ObjectGrants {
-        public: true,
-        owner: "keeper".into(),
-        sequence: false,
-        privileges: vec!["SELECT".into(), "INSERT".into()],
-        grants: vec![
-            Grant {
-                on: None,
-                grantee: Some("keeper".into()),
-                privilege: "SELECT".into(),
-                grantable: false,
-            },
-            Grant {
-                on: None,
-                grantee: Some("watchers".into()),
-                privilege: "SELECT".into(),
-                grantable: false,
-            },
-        ],
-        roles: Roles {
-            roles: vec![
-                role("keeper", true),
-                role("watchers", false),
-                role("ana", true),
-            ],
-            memberships: vec![("ana".into(), "watchers".into())],
-            ..Roles::default()
-        },
-    }
-}
-
-#[gpui::test]
-fn show_grants_of_a_role_lists_each_database_and_a_failed_read_stays_in_its_own(
-    cx: &mut TestAppContext,
-) {
-    store::tests::with_home(|| {
-        use crate::db::roles::{DatabaseAccess, Right, RoleAccess, Source};
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let database = |name: String, connects: bool| DatabaseAccess {
-            inside: None,
-            name,
-            allows_connections: true,
-            rights: connects
-                .then(|| Right {
-                    privilege: "CONNECT".into(),
-                    sources: vec![Source::Public],
-                })
-                .into_iter()
-                .collect(),
-        };
-        workspace.update_in(cx, |workspace, window, cx| {
-            let profile = workspace.profile().expect("a connection is in front");
-            let (id, generation) = (profile.id.clone(), profile.generation);
-            let request = workspace.open_grants_view(
-                &id,
-                "Grants of ana".into(),
-                "login".into(),
-                None,
-                window,
-                cx,
-            );
-            let access = RoleAccess {
-                server: Vec::new(),
-                superuser: false,
-                databases: vec![
-                    database("main".into(), true),
-                    database("locked".into(), false),
-                ],
-            };
-            workspace.land_role_access(&id, generation, request, "ana".into(), Ok(access), cx);
-        });
-        settle(cx);
-        settle(cx);
-        // SQLite lists no grants, so the one read fails: said in its own
-        // row, with the database it cannot connect to listed beside it.
-        workspace.read_with(cx, |workspace, _| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            assert!(matches!(view.data, crate::users_view::Loaded::Ready(_)));
-            let rows = &view.matrix.rows;
-            assert_eq!(rows.len(), 2, "{rows:?}");
-            assert!(rows[0].via.starts_with("could not read"), "{rows:?}");
-            assert_eq!(rows[1].via, "no CONNECT: not read");
-        });
-        assert!(cx.debug_bounds("show-grants-row-locked").is_some());
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_draws_roles_by_privileges_and_hands_the_keyboard_back(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        assert!(editor_has_keyboard(&workspace, cx));
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            let profile = workspace.profile().expect("a connection is in front");
-            let (id, generation) = (profile.id.clone(), profile.generation);
-            let request = workspace.open_grants_view(
-                &id,
-                "Grants on birds".into(),
-                "table · main".into(),
-                Some(birds_object()),
-                window,
-                cx,
-            );
-            workspace.land_grants(
-                &id,
-                generation,
-                request,
-                Ok(super::GrantsOf::Object(birds_grants())),
-                cx,
-            );
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("show-grants"));
-        assert!(in_dialog(&workspace, cx), "the dialog holds the keyboard");
-        for row in [
-            "show-grants-row-keeper",
-            "show-grants-row-watchers",
-            "show-grants-row-ana",
-            "show-grants-row-PUBLIC",
-        ] {
-            assert!(cx.debug_bounds(row).is_some(), "{row} is drawn");
-        }
-
-        // Each cell's mark, as the matrix was built when the grants landed:
-        // keeper owns birds, so its SELECT can be passed on; ana holds it
-        // through watchers.
-        use crate::grants::Mark;
-        let marks = |workspace: &Workspace, name: &str| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            (view.matrix.rows.iter())
-                .find(|row| row.name == name)
-                .map(|row| row.marks.clone())
-        };
-        let built = workspace.read_with(cx, |workspace, _| {
-            assert_eq!(
-                marks(workspace, "keeper"),
-                Some(vec![Mark::Grantable, Mark::None])
-            );
-            assert_eq!(
-                marks(workspace, "watchers"),
-                Some(vec![Mark::Granted, Mark::None])
-            );
-            assert_eq!(
-                marks(workspace, "ana"),
-                Some(vec![Mark::Through, Mark::None])
-            );
-            assert_eq!(
-                marks(workspace, "PUBLIC"),
-                Some(vec![Mark::None, Mark::None])
-            );
-            workspace.grants_view.as_ref().unwrap().matrix.built
-        });
-        // Frames alone build nothing.
-        settle(cx);
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.grants_view.as_ref().unwrap().matrix.built, built);
-        });
-
-        // The filter narrows the rows, the member kept under its role.
-        workspace.update_in(cx, |workspace, window, cx| {
-            let filter = workspace.grants_view.as_ref().unwrap().filter.clone();
-            filter.update(cx, |input, cx| input.set_value("ana", window, cx));
-        });
-        settle(cx);
-        assert!(cx.debug_bounds("show-grants-row-ana").is_some());
-        assert!(cx.debug_bounds("show-grants-row-watchers").is_some());
-        assert!(cx.debug_bounds("show-grants-row-keeper").is_none());
-        workspace.update_in(cx, |workspace, window, cx| {
-            let filter = workspace.grants_view.as_ref().unwrap().filter.clone();
-            filter.update(cx, |input, cx| input.set_value("", window, cx));
-        });
-        settle(cx);
-
-        // Roles alone: the member listed under its role goes.
-        workspace.update(cx, |workspace, cx| workspace.set_grants_members(false, cx));
-        settle(cx);
-        assert!(cx.debug_bounds("show-grants-row-ana").is_none());
-        assert!(cx.debug_bounds("show-grants-row-watchers").is_some());
-
-        press(cx, "escape");
-        assert_eq!(front_dialog(&workspace, cx), None);
-        assert!(workspace.read_with(cx, |workspace, _| workspace.grants_view.is_none()));
-        assert!(editor_has_keyboard(&workspace, cx));
-        quit(workspace, cx);
-    });
-}
-
-/// The grants of a table that thousands of roles hold SELECT on.
-fn crowded_grants(roles: usize) -> crate::db::roles::ObjectGrants {
-    use crate::db::roles::{Grant, ObjectGrants, Role, Roles};
-    let names = (0..roles).map(|ix| format!("role{ix:05}"));
-    ObjectGrants {
-        public: true,
-        owner: "role00000".into(),
-        sequence: false,
-        privileges: vec!["SELECT".into(), "INSERT".into()],
-        grants: (names.clone())
-            .map(|grantee| Grant {
-                on: None,
-                grantee: Some(grantee),
-                privilege: "SELECT".into(),
-                grantable: false,
-            })
-            .collect(),
-        roles: Roles {
-            roles: names
-                .map(|name| Role {
-                    name,
-                    login: true,
-                    superuser: false,
-                    password_expires: None,
-                    expired: false,
-                    connection_limit: None,
-                    has_password: None,
-                    last_login: None,
-                })
-                .collect(),
-            ..Roles::default()
-        },
-    }
-}
-
-fn open_crowded_grants(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, roles: usize) {
-    workspace.update_in(cx, |workspace, window, cx| {
-        let profile = workspace.profile().expect("a connection is in front");
-        let (id, generation) = (profile.id.clone(), profile.generation);
-        let request = workspace.open_grants_view(
-            &id,
-            "Grants on birds".into(),
-            "table · main".into(),
-            Some(birds_object()),
-            window,
-            cx,
-        );
-        let grants = super::GrantsOf::Object(crowded_grants(roles));
-        workspace.land_grants(&id, generation, request, Ok(grants), cx);
-    });
-    settle(cx);
-    settle(cx);
-}
-
-#[gpui::test]
-fn show_grants_draws_only_the_rows_in_view_and_keeps_its_scroll(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        open_crowded_grants(&workspace, cx, 5_000);
-        let total = workspace.read_with(cx, |workspace, _| {
-            workspace.grants_view.as_ref().unwrap().matrix.rows.len()
-        });
-        assert!(total >= 5_000, "{total} rows are listed");
-        // Selectors are `&'static str`, so each probe's name is leaked: a
-        // few thousand short strings, in a test.
-        let drawn = |cx: &mut VisualTestContext| {
-            (0..total)
-                .filter(|ix| {
-                    let name = format!("show-grants-row-role{ix:05}");
-                    cx.debug_bounds(Box::leak(name.into_boxed_str())).is_some()
-                })
-                .count()
-        };
-        let first = drawn(cx);
-        assert!(first > 0, "the rows in view are drawn");
-        assert!(first < 60, "{first} of {total} rows were drawn");
-        assert!(cx.debug_bounds("show-grants-row-role04999").is_none());
-        // Each row spans the list, so the privilege columns line up whatever
-        // the length of the name before them.
-        let list = cx
-            .debug_bounds("show-grants-rows")
-            .expect("the list is drawn");
-        let row = cx
-            .debug_bounds("show-grants-row-role00000")
-            .expect("the first row is drawn");
-        assert_eq!(row.size.width, list.size.width);
-
-        // Scrolled down, a window of rows is still all that is drawn, and a
-        // frame does not send the list back to the top.
-        workspace.update(cx, |workspace, cx| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            view.scroll.scroll_to_item(2_500, gpui::ScrollStrategy::Top);
-            cx.notify();
-        });
-        settle(cx);
-        settle(cx);
-        assert!(cx.debug_bounds("show-grants-row-role00010").is_none());
-        let scrolled = drawn(cx);
-        assert!(scrolled > 0 && scrolled < 60, "{scrolled} rows were drawn");
-        settle(cx);
-        assert!(cx.debug_bounds("show-grants-row-role00010").is_none());
-
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-/// Opens Show Grants on a table granted to `crowd`, a role with `members`
-/// members, listed under it.
-fn open_role_with_members(
-    workspace: &Entity<Workspace>,
-    cx: &mut VisualTestContext,
-    members: usize,
-) {
-    use crate::db::roles::{Grant, ObjectGrants, Role, Roles};
-    let role = |name: String, login: bool| Role {
-        name,
-        login,
-        superuser: false,
-        password_expires: None,
-        expired: false,
-        connection_limit: None,
-        has_password: None,
-        last_login: None,
-    };
-    let names: Vec<String> = (0..members).map(|ix| format!("m{ix:04}")).collect();
-    let grants = ObjectGrants {
-        public: true,
-        owner: "keeper".into(),
-        sequence: false,
-        privileges: vec!["SELECT".into()],
-        grants: vec![Grant {
-            on: None,
-            grantee: Some("crowd".into()),
-            privilege: "SELECT".into(),
-            grantable: false,
-        }],
-        roles: Roles {
-            roles: std::iter::once(role("crowd".into(), false))
-                .chain(names.iter().map(|name| role(name.clone(), true)))
-                .collect(),
-            memberships: names
-                .iter()
-                .map(|name| (name.clone(), "crowd".into()))
-                .collect(),
-            ..Roles::default()
-        },
-    };
-    workspace.update_in(cx, |workspace, window, cx| {
-        let profile = workspace.profile().expect("a connection is in front");
-        let (id, generation) = (profile.id.clone(), profile.generation);
-        let request = workspace.open_grants_view(
-            &id,
-            "Grants on birds".into(),
-            "table · main".into(),
-            Some(birds_object()),
-            window,
-            cx,
-        );
-        workspace.land_grants(
-            &id,
-            generation,
-            request,
-            Ok(super::GrantsOf::Object(grants)),
-            cx,
-        );
-    });
-    settle(cx);
-    settle(cx);
-}
-
-#[gpui::test]
-fn show_grants_folds_a_role_shut_and_opens_it_again_by_its_row(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        open_role_with_members(&workspace, cx, 3);
-        let members = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                let view = workspace.grants_view.as_ref().unwrap();
-                view.matrix.rows.iter().filter(|row| row.member).count()
-            })
-        };
-        assert_eq!(members(cx), 3);
-
-        click_selector(cx, "show-grants-row-crowd");
-        settle(cx);
-        assert_eq!(members(cx), 0, "folded shut, its members leave the table");
-        assert!(cx.debug_bounds("show-grants-row-crowd").is_some());
-
-        click_selector(cx, "show-grants-row-crowd");
-        settle(cx);
-        assert_eq!(members(cx), 3, "opened again, they come back");
-
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_pins_the_role_in_view_until_the_pin_is_turned_off(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        open_role_with_members(&workspace, cx, 200);
-        // At the top the role's own row is in view: nothing is pinned.
-        assert!(cx.debug_bounds("show-grants-pinned-crowd").is_none());
-
-        workspace.update(cx, |workspace, cx| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            view.scroll.scroll_to_item(100, gpui::ScrollStrategy::Top);
-            cx.notify();
-        });
-        settle(cx);
-        settle(cx);
-        // Drawn at the top of the list in view, not where the top of its
-        // scrolled content is.
-        let list = cx
-            .debug_bounds("show-grants-rows")
-            .expect("the list is drawn");
-        let pinned = cx
-            .debug_bounds("show-grants-pinned-crowd")
-            .expect("scrolled into its members, the role stays over them");
-        assert!(
-            pinned.origin.y >= list.origin.y && pinned.bottom() <= list.bottom(),
-            "{pinned:?} sits inside {list:?}"
-        );
-
-        click_selector(cx, "show-grants-sticky");
-        settle(cx);
-        assert!(cx.debug_bounds("show-grants-pinned-crowd").is_none());
-        assert!(workspace.read_with(cx, |workspace, _| {
-            !workspace.grants_view.as_ref().unwrap().sticky
-        }));
-
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_is_resized_by_its_corner_within_the_window(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        open_crowded_grants(&workspace, cx, 20);
-        let card = cx.debug_bounds("show-grants").expect("the dialog is drawn");
-        let corner = cx
-            .debug_bounds("grants-resize-corner")
-            .expect("the corner grip is drawn")
-            .center();
-
-        // Pulled in, the centred card shrinks by twice the drag, down to its
-        // least size and no further.
-        drag(
-            cx,
-            corner,
-            corner - gpui::point(gpui::px(40.), gpui::px(30.)),
-        );
-        let smaller = cx.debug_bounds("show-grants").unwrap();
-        assert_eq!(smaller.size.width, card.size.width - gpui::px(80.));
-        assert_eq!(smaller.size.height, card.size.height - gpui::px(60.));
-        let corner = cx.debug_bounds("grants-resize-corner").unwrap().center();
-        drag(
-            cx,
-            corner,
-            corner - gpui::point(gpui::px(2_000.), gpui::px(2_000.)),
-        );
-        let least = cx.debug_bounds("show-grants").unwrap();
-        assert_eq!(
-            least.size.width,
-            gpui::px(crate::theme::layout::GRANTS_MIN_WIDTH)
-        );
-        assert_eq!(
-            least.size.height,
-            gpui::px(crate::theme::layout::GRANTS_MIN_HEIGHT)
-        );
-
-        // The size stays on the dialog's state through frames, and the
-        // bottom edge changes the height alone.
-        settle(cx);
-        let edge = cx.debug_bounds("grants-resize-bottom").unwrap().center();
-        drag(cx, edge, edge + gpui::point(gpui::px(0.), gpui::px(25.)));
-        let taller = cx.debug_bounds("show-grants").unwrap();
-        assert_eq!(taller.size.width, least.size.width);
-        assert_eq!(taller.size.height, least.size.height + gpui::px(50.));
-
-        // Dragged out, it stops at the window's share.
-        let corner = cx.debug_bounds("grants-resize-corner").unwrap().center();
-        drag(
-            cx,
-            corner,
-            corner + gpui::point(gpui::px(5_000.), gpui::px(5_000.)),
-        );
-        let window = cx.update(|window, _| window.viewport_size());
-        let largest = cx.debug_bounds("show-grants").unwrap();
-        assert!(largest.size.width <= window.width * 0.96 + gpui::px(1.));
-        assert!(largest.size.height <= window.height * 0.92 + gpui::px(1.));
-        assert!(largest.size.width > taller.size.width);
-
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-/// The front profile made to read as Postgres, the one engine that writes
-/// grant changes, while its live connection stays the SQLite one: what is
-/// built and gated is Postgres's, and anything sent reaches SQLite, which
-/// reads no `GRANT`.
-fn as_postgres(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    workspace.update(cx, |workspace, _| {
-        let profile = workspace.profile_mut().expect("a connection is in front");
-        profile.config = ConnectionConfig::postgres(crate::db::ServerConfig {
-            database: "main".into(),
-            ..Default::default()
-        });
-    });
-}
-
-fn open_birds_grants(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    workspace.update_in(cx, |workspace, window, cx| {
-        let profile = workspace.profile().expect("a connection is in front");
-        let (id, generation) = (profile.id.clone(), profile.generation);
-        let request = workspace.open_grants_view(
-            &id,
-            "Grants on birds".into(),
-            "table · main".into(),
-            Some(birds_object()),
-            window,
-            cx,
-        );
-        let grants = super::GrantsOf::Object(birds_grants());
-        workspace.land_grants(&id, generation, request, Ok(grants), cx);
-    });
-    settle(cx);
-}
-
-fn staged_count(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
-    workspace.read_with(cx, |workspace, _| {
-        workspace.grants_view.as_ref().unwrap().staged.len()
-    })
-}
-
-/// Clicks the cell of the row keyed `key` under `privilege`.
-fn click_grant_cell(cx: &mut VisualTestContext, key: &str, privilege: &str) {
-    let selector: &'static str = format!("show-grants-cell-{key}-{privilege}").leak();
-    click_selector(cx, selector);
-}
-
-#[gpui::test]
-fn show_grants_stages_grants_and_revokes_in_edit_mode_and_discards_them(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        // SQLite writes no grant: the dialog stays read-only and says so.
-        open_birds_grants(&workspace, cx);
-        assert!(cx.debug_bounds("show-grants-read-only").is_some());
-        assert!(cx.debug_bounds("show-grants-edit").is_none());
-        press(cx, "escape");
-
-        as_postgres(&workspace, cx);
-        open_birds_grants(&workspace, cx);
-        assert!(cx.debug_bounds("show-grants-read-only").is_none());
-        assert!(cx.debug_bounds("show-grants-edit-bar").is_none());
-        click_selector(cx, "show-grants-edit");
-        assert!(workspace.read_with(cx, |workspace, _| {
-            workspace.grants_view.as_ref().unwrap().editing
-        }));
-        assert!(cx.debug_bounds("show-grants-edit-bar").is_some());
-        assert_eq!(staged_count(&workspace, cx), 0);
-
-        // watchers holds SELECT directly: a click stages its revoke. ana,
-        // listed as watchers' member, holds INSERT through nothing: a click
-        // stages its grant.
-        click_grant_cell(cx, "watchers", "SELECT");
-        click_grant_cell(cx, "watchers\u{1f}ana", "INSERT");
-        assert_eq!(staged_count(&workspace, cx), 2);
-        workspace.read_with(cx, |workspace, _| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            let changes = view.staged.changes();
-            assert!(changes.iter().any(|change| change.grantee == "watchers"
-                && change.privilege == "SELECT"
-                && change.action == crate::db::roles::GrantAction::Revoke));
-            assert!(changes.iter().any(|change| change.grantee == "ana"
-                && change.privilege == "INSERT"
-                && change.action == crate::db::roles::GrantAction::Grant));
-        });
-
-        // The owner's cells are fixed: the click stages nothing and says why.
-        assert!(cx.debug_bounds("show-grants-refusal").is_none());
-        click_grant_cell(cx, "keeper", "SELECT");
-        assert_eq!(staged_count(&workspace, cx), 2);
-        assert!(cx.debug_bounds("show-grants-refusal").is_some());
-        workspace.read_with(cx, |workspace, _| {
-            let refusal = workspace.grants_view.as_ref().unwrap().refusal.clone();
-            assert_eq!(
-                refusal.as_deref(),
-                Some("The owner holds every privilege on what it owns.")
-            );
-        });
-
-        // A staged cell clicked again is taken back.
-        click_grant_cell(cx, "watchers", "SELECT");
-        assert_eq!(staged_count(&workspace, cx), 1);
-        assert!(cx.debug_bounds("show-grants-refusal").is_none());
-
-        click_selector(cx, "show-grants-discard");
-        assert_eq!(staged_count(&workspace, cx), 0);
-
-        // Back to View drops what was staged.
-        click_grant_cell(cx, "watchers", "SELECT");
-        assert_eq!(staged_count(&workspace, cx), 1);
-        click_selector(cx, "show-grants-view");
-        assert_eq!(staged_count(&workspace, cx), 0);
-        assert!(cx.debug_bounds("show-grants-edit-bar").is_none());
-
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_grant_run_again_after_one_failed_part_way_reads_the_grants_again(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        as_postgres(&workspace, cx);
-        open_birds_grants(&workspace, cx);
-        click_selector(cx, "show-grants-edit");
-        click_grant_cell(cx, "watchers", "SELECT");
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.review_grant_changes(window, cx)
-        });
-        // A run over two databases whose second failed after the first
-        // applied, landed as a run that went out would land.
-        let land_one_of_two = |workspace: &mut Workspace, cx: &mut gpui::Context<Workspace>| {
-            let cancel = crate::db::CancelToken::alongside();
-            let profile = workspace.profile_mut().expect("a connection is in front");
-            let id = profile.id.clone();
-            let review = profile.session.apply_review.as_mut().expect("under review");
-            let run = review.grants.as_mut().expect("a grant review");
-            let first = run.batches[0].clone();
-            run.batches = vec![first.clone(), first];
-            run.running = Some(cancel.clone());
-            let (batches, request) = (run.batches.clone(), run.request);
-            let failure = super::grant_edits::RunFailure {
-                message: "permission denied".into(),
-                unknown: false,
-            };
-            workspace.land_grant_run(&id, request, &cancel, &batches, 1, Some(failure), cx);
-            workspace.grants_view.as_ref().expect("still open").request
-        };
-        let before = workspace.read_with(cx, |workspace, _| {
-            workspace.grants_view.as_ref().unwrap().request
-        });
-        let first = workspace.update(cx, land_one_of_two);
-        assert_ne!(first, before, "what applied is read again");
-        let second = workspace.update(cx, land_one_of_two);
-        assert_ne!(second, first, "and again after the second run");
-        settle(cx);
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_of_a_role_lists_every_privilege_in_edit_mode(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::roles::{DatabaseAccess, Right, RoleAccess, Source};
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        as_postgres(&workspace, cx);
-        workspace.update_in(cx, |workspace, window, cx| {
-            let profile = workspace.profile().expect("a connection is in front");
-            let (id, generation) = (profile.id.clone(), profile.generation);
-            let request = workspace.open_grants_view(
-                &id,
-                "Grants of ana".into(),
-                "login".into(),
-                None,
-                window,
-                cx,
-            );
-            let access = RoleAccess {
-                server: Vec::new(),
-                superuser: false,
-                databases: vec![DatabaseAccess {
-                    inside: None,
-                    name: "locked".into(),
-                    allows_connections: true,
-                    rights: vec![Right {
-                        privilege: "TEMPORARY".into(),
-                        sources: vec![Source::Public],
-                    }],
-                }],
-            };
-            workspace.land_role_access(&id, generation, request, "ana".into(), Ok(access), cx);
-        });
-        settle(cx);
-        let columns = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                workspace
-                    .grants_view
-                    .as_ref()
-                    .unwrap()
-                    .matrix
-                    .columns
-                    .clone()
-            })
-        };
-        assert_eq!(columns(&workspace, cx), ["TEMPORARY"]);
-        click_selector(cx, "show-grants-edit");
-        assert_eq!(
-            columns(&workspace, cx),
-            crate::db::roles::PRIVILEGE_ORDER.map(str::to_string)
-        );
-        // A database takes CONNECT, so its cell stages a grant; SELECT does
-        // not apply to one, and the click says so.
-        click_grant_cell(cx, "locked\u{1f}", "CONNECT");
-        assert_eq!(staged_count(&workspace, cx), 1);
-        click_grant_cell(cx, "locked\u{1f}", "SELECT");
-        assert_eq!(staged_count(&workspace, cx), 1);
-        assert!(cx.debug_bounds("show-grants-refusal").is_some());
-        click_selector(cx, "show-grants-view");
-        assert_eq!(columns(&workspace, cx), ["TEMPORARY"]);
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_reviews_every_statement_and_sends_nothing_before_run(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        as_postgres(&workspace, cx);
-        open_birds_grants(&workspace, cx);
-        click_selector(cx, "show-grants-edit");
-        click_grant_cell(cx, "watchers", "SELECT");
-        click_grant_cell(cx, "watchers\u{1f}ana", "INSERT");
-        let history = workspace.read_with(cx, |workspace, _| {
-            workspace.profile().unwrap().session.history.len()
-        });
-
-        click_selector(cx, "show-grants-review");
-        assert_eq!(front_dialog(&workspace, cx), Some("apply-review"));
-        let shown = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                let session = &workspace.profile().unwrap().session;
-                let review = session.apply_review.as_ref().expect("the review is up");
-                (
-                    review.title,
-                    review.sql.clone(),
-                    review.error.clone(),
-                    review.grants.as_ref().map(|run| run.running.is_some()),
-                )
-            })
-        };
-        // Every statement, exactly as it runs: one database, so no heading.
-        let (title, sql, error, running) = shown(&workspace, cx);
-        assert_eq!(title, "Change grants");
-        assert_eq!(
-            sql,
-            "REVOKE SELECT ON TABLE \"main\".\"birds\" FROM \"watchers\";\n\
-             GRANT INSERT ON TABLE \"main\".\"birds\" TO \"ana\";"
-        );
-        assert_eq!((error, running), (None, Some(false)));
-        let unsent = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                let session = &workspace.profile().unwrap().session;
-                assert_eq!(session.history.len(), history, "nothing was run");
-                assert!(!matches!(
-                    session.active_query(),
-                    Some(QueryState::Running { .. })
-                ));
-                assert_eq!(workspace.grants_view.as_ref().unwrap().staged.len(), 2);
-            })
-        };
-        unsent(&workspace, cx);
-
-        // Read-write may not grant: Run asks for Full and sends nothing.
-        click_selector(cx, "apply-review-0");
-        assert_eq!(front_dialog(&workspace, cx), Some("pending-run"));
-        unsent(&workspace, cx);
-        press(cx, "escape");
-        assert_eq!(front_dialog(&workspace, cx), Some("apply-review"));
-
-        // In Full it runs, on SQLite, which reads no GRANT: the server's
-        // error stays in the review, with what was staged.
-        workspace.update(cx, |workspace, cx| {
-            workspace.set_mode(crate::sql::Mode::Full, cx)
-        });
-        settle(cx);
-        click_selector(cx, "apply-review-0");
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("apply-review"));
-        let (_, _, error, running) = shown(&workspace, cx);
-        let error = error.expect("the failure is said in the review");
-        assert!(
-            error.starts_with("Nothing was applied. In main, "),
-            "{error}"
-        );
-        assert!(error.contains("syntax error"), "{error}");
-        assert_eq!(running, Some(false));
-        assert!(cx.debug_bounds("apply-review-error").is_some());
-        unsent(&workspace, cx);
-
-        press(cx, "escape");
-        assert_eq!(front_dialog(&workspace, cx), Some("show-grants"));
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn show_grants_lists_a_role_picked_by_grant_to_and_stages_its_grant(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        as_postgres(&workspace, cx);
-        open_birds_grants(&workspace, cx);
-        assert!(cx.debug_bounds("show-grants-grant-to").is_none());
-        click_selector(cx, "show-grants-edit");
-        assert!(cx.debug_bounds("show-grants-grant-to").is_some());
-        // ana holds nothing of its own on birds: listed only as watchers'
-        // member until it is picked.
-        assert!(cx.debug_bounds("show-grants-cell-ana-SELECT").is_none());
-        workspace.update(cx, |workspace, cx| workspace.add_grant_role("ana", cx));
-        settle(cx);
-        click_grant_cell(cx, "ana", "SELECT");
-        workspace.read_with(cx, |workspace, _| {
-            let view = workspace.grants_view.as_ref().unwrap();
-            assert_eq!(view.added, ["ana"]);
-            let changes = view.staged.changes();
-            assert_eq!(changes.len(), 1);
-            assert_eq!(
-                (changes[0].grantee.as_str(), changes[0].privilege.as_str()),
-                ("ana", "SELECT")
-            );
-        });
-        // A role listed already is not picked twice, nor the owner at all.
-        workspace.update(cx, |workspace, cx| {
-            workspace.add_grant_role("ana", cx);
-            workspace.add_grant_role("keeper", cx);
-        });
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.grants_view.as_ref().unwrap().added, ["ana"]);
-        });
-        // Back to View lets the pick go with what was staged.
-        click_selector(cx, "show-grants-view");
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.grants_view.as_ref().unwrap().added.is_empty());
-        });
-        assert!(cx.debug_bounds("show-grants-cell-ana-SELECT").is_none());
-        press(cx, "escape");
-        quit(workspace, cx);
-    });
-}
-
-/// A Users and roles tab put behind the editor, which SQLite never opens
-/// itself, and its id.
-fn users_tab_on(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut gpui::Context<Workspace>,
-) -> u64 {
-    let view = cx.new(|cx| crate::users_view::UsersView::new("main".into(), true, cx));
-    let results = crate::result_grid::new_grid(window, cx);
-    let profile = workspace.profile_mut().expect("a connection is in front");
-    let id = profile.session.next_object_id;
-    profile.session.next_object_id += 1;
-    profile.session.objects.push(crate::session::ObjectTab {
-        id,
-        database: None,
-        schema: String::new(),
-        name: crate::sidebar::USERS_AND_ROLES.into(),
-        kind: None,
-        export_format: Default::default(),
-        body: ObjectBody::Users {
-            view,
-            query: QueryState::Idle,
-            results,
-            side: Default::default(),
-        },
-    });
-    id
-}
-
-/// A role of the Users and roles tests: `ana`'s kind by the flags given.
-fn test_role(name: &str, login: bool) -> crate::db::roles::Role {
-    crate::db::roles::Role {
-        name: name.into(),
-        login,
-        superuser: false,
-        password_expires: None,
-        expired: false,
-        connection_limit: None,
-        has_password: None,
-        last_login: None,
-    }
-}
-
-/// A Users and roles tab in front with `ana` and `bo` (logins) and
-/// `reporting` (a role) read, its events collected, and its list focused.
-fn users_tab_with_roles(
-    workspace: &Entity<Workspace>,
-    cx: &mut VisualTestContext,
-) -> (
-    Entity<crate::users_view::UsersView>,
-    std::rc::Rc<std::cell::RefCell<Vec<String>>>,
-) {
-    use crate::users_view::{Loaded, UsersEvent};
-    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let view = workspace.update_in(cx, |workspace, window, cx| {
-        let tab = users_tab_on(workspace, window, cx);
-        let profile = workspace.profile_mut().unwrap();
-        let roles = std::sync::Arc::new(crate::db::roles::Roles {
-            roles: vec![
-                test_role("ana", true),
-                test_role("bo", true),
-                test_role("reporting", false),
-            ],
-            ..Default::default()
-        });
-        profile.roles = crate::session::RolesState::Loaded(roles.clone());
-        let view = match &profile.session.objects.last().unwrap().body {
-            ObjectBody::Users { view, .. } => view.clone(),
-            _ => unreachable!(),
-        };
-        let log = events.clone();
-        cx.subscribe(&view, move |_, _, event: &UsersEvent, _| {
-            log.borrow_mut().push(match event {
-                UsersEvent::Select(name, _) => format!("select {name}"),
-                UsersEvent::Edit(name) => format!("edit {name}"),
-                UsersEvent::ShowGrants(name) => format!("grants {name}"),
-                _ => "other".into(),
-            })
-        })
-        .detach();
-        view.update(cx, |view, cx| view.set_roles(Loaded::Ready(roles), cx));
-        workspace.activate_tab(Tab::Object(tab), window, cx);
-        view
-    });
-    settle(cx);
-    settle(cx);
-    events.borrow_mut().clear();
-    (view, events)
-}
-
-#[gpui::test]
-fn the_arrow_keys_move_the_users_list_like_a_click_and_only_while_it_has_focus(
-    cx: &mut TestAppContext,
-) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let (view, events) = users_tab_with_roles(&workspace, cx);
-        let picked = |cx: &mut VisualTestContext| {
-            view.read_with(cx, |view, _| view.selected().map(str::to_string))
-        };
-        // Logins first, then roles: ana, bo, reporting. The first is picked.
-        assert_eq!(picked(cx).as_deref(), Some("ana"));
-        press(cx, "down");
-        assert_eq!(picked(cx).as_deref(), Some("bo"));
-        assert_eq!(*events.borrow(), ["select bo"], "a fresh read, as a click");
-        press(cx, "end");
-        assert_eq!(picked(cx).as_deref(), Some("reporting"));
-        press(cx, "down");
-        assert_eq!(picked(cx).as_deref(), Some("ana"), "Down wraps");
-        press(cx, "up");
-        assert_eq!(picked(cx).as_deref(), Some("reporting"), "Up wraps");
-        press(cx, "home");
-        assert_eq!(picked(cx).as_deref(), Some("ana"));
-
-        // With a form up, its field holds the keys and the list keeps its pick.
-        let profile =
-            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().id.clone());
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.open_role_form(
-                &profile,
-                super::users::RoleFormKind::New { login: true },
-                window,
-                cx,
-            )
-        });
-        settle(cx);
-        settle(cx);
-        press(cx, "down");
-        assert_eq!(picked(cx).as_deref(), Some("ana"));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn the_keys_stay_live_on_a_users_tab_with_no_list_to_show(cx: &mut TestAppContext) {
-    use crate::users_view::Loaded;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let palette_opens = |cx: &mut VisualTestContext| {
-            cx.simulate_keystrokes("secondary-shift-p");
-            settle(cx);
-            assert!(
-                workspace.read_with(cx, |workspace, _| workspace.palette.is_some()),
-                "the palette is up"
-            );
-            cx.simulate_keystrokes("escape");
-            settle(cx);
-        };
-        // Still reading the roles.
-        let view = workspace.update_in(cx, |workspace, window, cx| {
-            let tab = users_tab_on(workspace, window, cx);
-            workspace.activate_tab(Tab::Object(tab), window, cx);
-            match &workspace
-                .profile()
-                .unwrap()
-                .session
-                .objects
-                .last()
-                .unwrap()
-                .body
-            {
-                ObjectBody::Users { view, .. } => view.clone(),
-                _ => unreachable!(),
-            }
-        });
-        settle(cx);
-        palette_opens(cx);
-        // Refused the list, as a login without the privilege is.
-        view.update(cx, |view, cx| {
-            let denied = crate::db::roles::Roles {
-                denied: Some("This login has no privilege to list users.".into()),
-                ..Default::default()
-            };
-            view.set_roles(Loaded::Ready(std::sync::Arc::new(denied)), cx)
-        });
-        settle(cx);
-        assert!(cx.debug_bounds("users-denied").is_some());
-        palette_opens(cx);
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
-    cx: &mut TestAppContext,
-) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let (view, events) = users_tab_with_roles(&workspace, cx);
-        let menu_item = |cx: &mut VisualTestContext, row: &'static str, downs: usize| {
-            let at = cx.debug_bounds(row).expect("the row is drawn").center();
-            cx.simulate_event(gpui::MouseDownEvent {
-                position: at,
-                modifiers: gpui::Modifiers::default(),
-                button: gpui::MouseButton::Right,
-                click_count: 1,
-                first_mouse: false,
-            });
-            settle(cx);
-            cx.update(|window, _| {
-                assert!(
-                    window
-                        .context_stack()
-                        .iter()
-                        .any(|context| context.contains("PopupMenu")),
-                    "the row's menu is up"
-                )
-            });
-            // The first item is the first press.
-            for _ in 0..=downs {
-                cx.simulate_keystrokes("down");
-            }
-            press(cx, "enter");
-        };
-        // bo: Edit…, Reset Password…, Show Grants, Deactivate…. The right
-        // click picks the row first, as a left one does.
-        menu_item(cx, "users-row-bo", 0);
-        assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
-        events.borrow_mut().clear();
-        menu_item(cx, "users-row-bo", 2);
-        assert_eq!(*events.borrow(), ["grants bo"]);
-        events.borrow_mut().clear();
-        // A role has no password to reset: Edit…, Show Grants, Allow Login….
-        menu_item(cx, "users-row-reporting", 1);
-        assert_eq!(*events.borrow(), ["select reporting", "grants reporting"]);
-        view.read_with(cx, |view, _| assert_eq!(view.selected(), Some("reporting")));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_sidebar_role_row_brings_its_connection_and_tab_forward_and_asks_as_the_tab_does(
-    cx: &mut TestAppContext,
-) {
-    use crate::users_view::RoleAction;
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_connections(
-            cx,
-            "",
-            "",
-            &format!(
-                "{}[[profiles]]\nid = \"far\"\nname = \"Faraway\"\nhost = \"far.invalid\"\n\
-                 database = \"d\"\nuser = \"u\"\nengine = \"postgres\"\n",
-                sqlite_profile("e2e", "E2E", "")
-            ),
-        );
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_ne!(workspace.profile().unwrap().id, "far");
-            workspace.run_role_action("far", RoleAction::NewUser, None, window, cx);
-            let profile = workspace.profile().unwrap();
-            assert_eq!(profile.id, "far", "its connection came to the front");
-            assert!(
-                (profile.session.objects.iter())
-                    .any(|tab| matches!(tab.body, ObjectBody::Users { .. })),
-                "its Users and roles tab opened"
-            );
-            let form = workspace
-                .role_form
-                .as_ref()
-                .expect("New User… opened its form");
-            assert!(matches!(
-                form.kind,
-                super::users::RoleFormKind::New { login: true }
-            ));
-        });
-        // Bringing the connection forward forgets what it had read of its
-        // roles; with them read, Edit… names the role it was asked for.
-        workspace.update_in(cx, |workspace, window, cx| {
-            let far = workspace.profile_mut().unwrap();
-            far.roles =
-                crate::session::RolesState::Loaded(std::sync::Arc::new(crate::db::roles::Roles {
-                    roles: vec![test_role("ana", true)],
-                    ..Default::default()
-                }));
-            workspace.run_role_action("far", RoleAction::Edit, Some("ana"), window, cx);
-            let form = workspace.role_form.as_ref().expect("Edit… opened its form");
-            assert!(
-                matches!(&form.kind, super::users::RoleFormKind::Edit(role) if role.name == "ana")
-            );
-            // Copy DROP ROLE puts text on the clipboard and sends nothing:
-            // the connection's user, `u`, is offered to take over.
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
-            workspace.run_role_action("far", RoleAction::CopyDropRole, Some("ana"), window, cx);
-            let copied = cx.read_from_clipboard().and_then(|item| item.text());
-            let copied = copied.unwrap_or_default();
-            assert!(
-                copied.contains("REASSIGN OWNED BY \"ana\" TO \"u\";"),
-                "{copied}"
-            );
-            assert!(copied.ends_with("DROP ROLE \"ana\";"), "{copied}");
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_users_and_roles_tab_is_never_saved_with_the_session(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        workspace.update_in(cx, |workspace, window, cx| {
-            let tab = users_tab_on(workspace, window, cx);
-            workspace.activate_tab(Tab::Object(tab), window, cx);
-            let stored = workspace.profile().unwrap().stored(cx);
-            assert!(
-                !(stored.open_objects.iter())
-                    .any(|object| object.name == crate::sidebar::USERS_AND_ROLES),
-                "it is read again from the server, never restored"
-            );
-        });
-        quit(workspace, cx);
-    });
-}
-
-/// Each Users and roles tab numbers its own reads from one: a read the closed
-/// tab asked for lands on that tab, never on the one opened since, which has
-/// asked under the same number.
-#[gpui::test]
-fn a_reach_read_lands_on_the_tab_that_asked_for_it(cx: &mut TestAppContext) {
-    use crate::users_view::Loaded;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let fresh = workspace.update_in(cx, |workspace, window, cx| {
-            let closed = users_tab_on(workspace, window, cx);
-            let view = |workspace: &Workspace, tab| {
-                (workspace.profile().unwrap().session.objects.iter())
-                    .find(|object| object.id == tab)
-                    .and_then(|object| match &object.body {
-                        ObjectBody::Users { view, .. } => Some(view.clone()),
-                        _ => None,
-                    })
-                    .unwrap()
-            };
-            let asked = view(workspace, closed);
-            let id = workspace.profile().unwrap().id.clone();
-            workspace.read_reach(&id, asked.downgrade(), "ana".into(), 1, cx);
-            let profile = workspace.profile_mut().unwrap();
-            profile.session.objects.retain(|object| object.id != closed);
-            let opened = users_tab_on(workspace, window, cx);
-            let fresh = view(workspace, opened);
-            fresh.update(cx, |view, cx| view.select("bob", cx));
-            fresh
-        });
-        settle(cx);
-        fresh.read_with(cx, |view, _| {
-            assert!(matches!(view.reach(), Some(Loaded::Loading)));
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_role_change_whose_users_tab_closed_under_it_leaves_the_roles_to_be_read_again(
-    cx: &mut TestAppContext,
-) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        workspace.update_in(cx, |workspace, window, cx| {
-            let tab = users_tab_on(workspace, window, cx);
-            let profile = workspace.profile_mut().unwrap();
-            profile.roles = crate::session::RolesState::Loaded(Default::default());
-            // The change goes out; the tab is closed before it lands.
-            workspace.execute_and_then(
-                "SELECT 1".into(),
-                Tab::Object(tab),
-                Some(crate::session::Refresh::Roles),
-                false,
-                None,
-                cx,
-            );
-            let profile = workspace.profile_mut().unwrap();
-            profile.session.objects.retain(|object| object.id != tab);
-        });
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(matches!(
-                workspace.profile().unwrap().roles,
-                crate::session::RolesState::Unloaded
-            ));
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
-    cx: &mut TestAppContext,
-) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        workspace.update_in(cx, |workspace, window, cx| {
-            let tab = users_tab_on(workspace, window, cx);
-            let profile = workspace.profile_mut().unwrap();
-            let id = profile.id.clone();
-            let cancel = CancelToken::alongside();
-            let (state, _) = profile.session.slot(Tab::Object(tab)).unwrap();
-            *state = QueryState::Running {
-                started: std::time::Instant::now(),
-                cancelling: None,
-                cancel: cancel.clone(),
-            };
-            let refused = workspace.review_role_change(
-                &id,
-                "Deactivate login",
-                crate::db::roles::set_login("ana", false),
-                window,
-                cx,
-            );
-            assert_eq!(refused, Err(super::users::ROLE_CHANGE_RUNNING.into()));
-            let profile = workspace.profile_mut().unwrap();
-            assert!(profile.session.apply_review.is_none());
-            let (state, _) = profile.session.slot(Tab::Object(tab)).unwrap();
-            assert!(
-                matches!(state, QueryState::Running { cancel: kept, .. } if kept.is(&cancel)),
-                "the running change keeps its Cancel"
-            );
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_refused_role_form_stays_up_with_what_was_typed_and_says_why(cx: &mut TestAppContext) {
-    use crate::db::roles::{Role, Roles};
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        workspace.update_in(cx, |workspace, window, cx| {
-            users_tab_on(workspace, window, cx);
-            let profile = workspace.profile_mut().unwrap();
-            profile.roles = crate::session::RolesState::Loaded(std::sync::Arc::new(Roles {
-                roles: vec![Role {
-                    name: "root".into(),
-                    login: true,
-                    superuser: true,
-                    password_expires: None,
-                    expired: false,
-                    connection_limit: None,
-                    has_password: None,
-                    last_login: None,
-                }],
-                ..Roles::default()
-            }));
-            let id = profile.id.clone();
-            workspace.open_role_form(
-                &id,
-                super::users::RoleFormKind::New { login: true },
-                window,
-                cx,
-            );
-            let form = workspace.role_form.as_ref().unwrap();
-            let (name, member_of) = (form.name.clone(), form.member_of.clone());
-            name.update(cx, |input, cx| input.set_value("ana", window, cx));
-            member_of.update(cx, |input, cx| input.set_value("root", window, cx));
-            workspace.submit_role_form(window, cx);
-            let form = workspace.role_form.as_ref().expect("the form stays up");
-            let error = form.error.clone().unwrap_or_default();
-            assert!(error.contains("superuser"), "{error}");
-            assert_eq!(form.name.read(cx).value().to_string(), "ana");
-
-            // Refused further on, by the gate, which reads no role change on
-            // SQLite: still up, still holding what was typed.
-            member_of.update(cx, |input, cx| input.set_value("", window, cx));
-            workspace.submit_role_form(window, cx);
-            let form = workspace.role_form.as_ref().expect("the form stays up");
-            let error = form.error.clone().unwrap_or_default();
-            assert!(error.contains("not a role change"), "{error}");
-            assert_eq!(form.name.read(cx).value().to_string(), "ana");
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn the_role_form_opens_on_its_first_field_and_escape_puts_it_away(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        // The form belongs to a Users and roles tab.
-        workspace.update_in(cx, |workspace, window, cx| {
-            users_tab_on(workspace, window, cx);
-            let profile = workspace.profile().unwrap().id.clone();
-            workspace.open_role_form(
-                &profile,
-                super::users::RoleFormKind::New { login: true },
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("role-form"));
-
-        cx.simulate_input("ana");
-        settle(cx);
-        let typed = workspace.read_with(cx, |workspace, cx| {
-            let form = workspace.role_form.as_ref().expect("the form is up");
-            form.name.read(cx).value().to_string()
-        });
-        assert_eq!(typed, "ana", "the name field took the keystrokes");
-
-        // Enter in a field is Review…: refused here by the gate, which reads
-        // no role change on SQLite, so the form says so and stays up.
-        press(cx, "enter");
-        let error = workspace.read_with(cx, |workspace, _| {
-            workspace
-                .role_form
-                .as_ref()
-                .and_then(|form| form.error.clone())
-        });
-        assert!(
-            error
-                .as_deref()
-                .is_some_and(|error| error.contains("not a role change")),
-            "{error:?}"
-        );
-
-        press(cx, "escape");
-        assert_eq!(front_dialog(&workspace, cx), None);
-        assert!(workspace.read_with(cx, |workspace, _| workspace.role_form.is_none()));
-        assert!(editor_has_keyboard(&workspace, cx));
-        quit(workspace, cx);
-    });
-}
-
-/// Tab goes through the role form's fields and on to Review… and Cancel,
-/// as through any dialog's buttons, and `enter` presses the one it is on.
-#[gpui::test]
-fn tab_reaches_the_role_forms_buttons_after_its_fields(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        workspace.update_in(cx, |workspace, window, cx| {
-            users_tab_on(workspace, window, cx);
-            let profile = workspace.profile().unwrap().id.clone();
-            workspace.open_role_form(
-                &profile,
-                super::users::RoleFormKind::New { login: false },
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        settle(cx);
-        let field = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                let form = workspace.read(cx).role_form.as_ref().unwrap();
-                [&form.name, &form.member_of]
-                    .iter()
-                    .position(|input| input.focus_handle(cx).is_focused(window))
-            })
-        };
-        assert_eq!(field(&workspace, cx), Some(0), "Name");
-
-        press(cx, "tab");
-        assert_eq!(field(&workspace, cx), Some(1), "Member of");
-        press(cx, "tab");
-        assert!(dialog_has_keyboard(&workspace, cx));
-        assert_eq!(ringed_button(&workspace, cx), 0, "Review…");
-        press(cx, "tab");
-        assert_eq!(ringed_button(&workspace, cx), 1, "Cancel");
-        press(cx, "tab");
-        assert_eq!(field(&workspace, cx), Some(0), "round to Name");
-        press(cx, "shift-tab");
-        assert_eq!(ringed_button(&workspace, cx), 1, "back to Cancel");
-        press(cx, "shift-tab");
-        assert_eq!(ringed_button(&workspace, cx), 0);
-
-        // Review… on the ring, with no name typed: refused, said on the form.
-        press(cx, "enter");
-        let error = workspace.read_with(cx, |workspace, _| {
-            (workspace.role_form.as_ref()).and_then(|form| form.error.clone())
-        });
-        assert_eq!(error.as_deref(), Some("A role needs a name."));
-
-        press(cx, "tab");
-        press(cx, "enter");
-        assert!(workspace.read_with(cx, |workspace, _| workspace.role_form.is_none()));
-        assert_eq!(front_dialog(&workspace, cx), None);
         quit(workspace, cx);
     });
 }
@@ -7174,132 +5637,6 @@ fn a_pin_dropped_on_the_top_half_of_another_goes_before_it(cx: &mut TestAppConte
     });
 }
 
-/// Through the real restore and the real save: what `Profile::stored` writes
-/// for a plugin profile is the user's string, never its password, and it
-/// restores to the same connection.
-#[gpui::test]
-fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let odbc = store::tests::odbc_plugin();
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        // A SQLite profile in front, since launching connects the active one
-        // and a plugin profile would reach for the keychain.
-        let database = directory.join("e2e.db");
-        std::fs::write(&database, b"").unwrap();
-        let strings = [
-            "Db2Dev",
-            "DRIVER={PostgreSQL Unicode}; Server = pg.internal ;Port=5432;Opts={a;b}}c}",
-        ];
-        std::fs::write(
-            directory.join("profiles.toml"),
-            format!(
-                "active = \"e2e\"\n\
-                 [settings]\ncheck_for_updates = false\n\
-                 [[profiles]]\nid = \"e2e\"\nname = \"E2E\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"sqlite\"\npath = {:?}\n\
-                 [[profiles]]\nid = \"dsn\"\nname = \"DSN\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"a@b.example\"\nengine = \"plugin:odbc\"\nspeaks = \"generic\"\n\
-                 connection = {:?}\nstatement_timeout = 30\n\
-                 [[profiles]]\nid = \"tunnel\"\nname = \"Tunnel\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"u\"\nengine = \"plugin:odbc\"\nspeaks = \"postgres\"\n\
-                 connection = {:?}\n\
-                 [profiles.ssh]\nhost = \"bastion.example\"\nport = 2222\nuser = \"me\"\n",
-                database.display().to_string(),
-                strings[0],
-                strings[1],
-            ),
-        )
-        .unwrap();
-
-        let (workspace, cx) = launch_with(cx, vec![odbc]);
-        let external = |workspace: &Workspace| {
-            workspace
-                .profiles
-                .iter()
-                .filter(|profile| matches!(profile.config, ConnectionConfig::External(_)))
-                .map(|profile| profile.config.clone())
-                .collect::<Vec<_>>()
-        };
-        let restored = cx.update(|_, cx| external(workspace.read(cx)));
-        let expected = |connection: &str, speaks, user: &str, timeout, ssh| {
-            ConnectionConfig::External(ExternalConfig {
-                plugin: odbc,
-                speaks,
-                connection: connection.into(),
-                user: user.into(),
-                password: String::new(),
-                statement_timeout: timeout,
-                ssm: None,
-                proxy: None,
-                ssh,
-            })
-        };
-        assert_eq!(
-            restored,
-            [
-                expected(strings[0], Engine::Generic, "a@b.example", 30, None),
-                expected(
-                    strings[1],
-                    Engine::Postgres,
-                    "u",
-                    0,
-                    Some(SshTunnel {
-                        host: "bastion.example".into(),
-                        port: Some(2222),
-                        user: "me".into(),
-                        identity_file: None,
-                        run_as: None,
-                        passphrase: String::new(),
-                    })
-                ),
-            ]
-        );
-
-        workspace.update(cx, |workspace, cx| {
-            for profile in &mut workspace.profiles {
-                if let ConnectionConfig::External(config) = &mut profile.config {
-                    config.password = "hunter2".into();
-                }
-            }
-            workspace.remember_profiles(cx);
-        });
-        let saved = std::fs::read_to_string(directory.join("profiles.toml")).unwrap();
-        assert!(!saved.contains("hunter2"), "{saved}");
-        let list = store::decode_profiles(&saved, &[odbc]).unwrap();
-        let written = list
-            .profiles
-            .iter()
-            .filter_map(|stored| {
-                Some((
-                    stored.engine.as_deref()?,
-                    stored.speaks.as_deref()?,
-                    stored.connection.as_deref()?,
-                ))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            written,
-            [
-                ("plugin:odbc", "generic", strings[0]),
-                ("plugin:odbc", "postgres", strings[1]),
-            ]
-        );
-
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.profiles.clear();
-                for stored in list.profiles {
-                    workspace.restore_profile(stored, window, cx);
-                }
-            });
-        });
-        assert_eq!(cx.update(|_, cx| external(workspace.read(cx))), restored);
-
-        quit(workspace, cx);
-    });
-}
-
 /// Through the real restore, the edit form and the real save: a password
 /// command comes back as written, disables the Password field while it is
 /// there, and is dropped from an engine whose login never runs one.
@@ -7385,7 +5722,7 @@ fn a_password_command_restores_into_the_edit_form_and_saves_back(cx: &mut TestAp
 
         cx.update(|_, cx| workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx)));
         let saved = std::fs::read_to_string(directory.join("profiles.toml")).unwrap();
-        let list = store::decode_profiles(&saved, &[]).unwrap();
+        let list = store::decode_profiles(&saved).unwrap();
         let written = |id: &str| {
             let stored = list.profiles.iter().find(|stored| stored.id == id).unwrap();
             (stored.password_command.as_deref(), stored.password_expires)
@@ -7393,52 +5730,6 @@ fn a_password_command_restores_into_the_edit_form_and_saves_back(cx: &mut TestAp
         assert_eq!(written("rds"), (Some(command), Some(900)));
         assert_eq!(written("e2e"), (None, None));
 
-        quit(workspace, cx);
-    });
-}
-
-/// A duplicate has no Keychain entry of its own, so its Password field carries
-/// the original's, for an ODBC profile as for a server.
-#[gpui::test]
-fn duplicating_an_odbc_profile_keeps_its_password(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        let database = directory.join("e2e.db");
-        std::fs::write(&database, b"").unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            format!(
-                "active = \"e2e\"\n\
-                 [settings]\ncheck_for_updates = false\n\
-                 [[profiles]]\nid = \"e2e\"\nname = \"E2E\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"sqlite\"\npath = {:?}\n\
-                 [[profiles]]\nid = \"dsn\"\nname = \"DSN\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"a@b.example\"\nengine = \"plugin:odbc\"\nspeaks = \"generic\"\n\
-                 connection = \"Db2Dev\"\n",
-                database.display().to_string(),
-            ),
-        )
-        .unwrap();
-        let (workspace, cx) = launch_with(cx, vec![store::tests::odbc_plugin()]);
-        let password = cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let profile = workspace
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == "dsn")
-                    .unwrap();
-                let form = ConnectionForm::duplicating(
-                    profile,
-                    "DSN copy".into(),
-                    [Some("hunter2".into()), None, None],
-                    window,
-                    cx,
-                );
-                form.password.read(cx).unmask_value().to_string()
-            })
-        });
-        assert_eq!(password, "hunter2");
         quit(workspace, cx);
     });
 }
@@ -7559,67 +5850,6 @@ fn turning_the_tunnel_off_from_key_passphrase_hands_the_keyboard_to_password(
             cx.update(|_, cx| password.read(cx).unmask_value().to_string()),
             "hunter2"
         );
-
-        quit(workspace, cx);
-    });
-}
-
-/// The ODBC tile is picked from the engine picker by keyboard, and the
-/// keyboard goes on working through both field-set changes: the Connection
-/// field takes it, and Host takes it back once Postgres unmounts that field.
-#[gpui::test]
-fn picking_the_odbc_tile_puts_the_keyboard_in_its_connection_string(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_with(cx, vec![store::tests::odbc_plugin()]);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-            });
-        });
-        settle(cx);
-        let has_keyboard =
-            |cx: &mut VisualTestContext, field: fn(&ConnectionForm) -> &Entity<InputState>| {
-                cx.update(|window, cx| {
-                    let workspace = workspace.read(cx);
-                    let form = workspace.form.as_ref().expect("the form is open");
-                    field(form).focus_handle(cx).is_focused(window)
-                })
-            };
-        let pick = |cx: &mut VisualTestContext, typed: &str| {
-            cx.update(|window, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.open_palette(PaletteMode::Engine, window, cx);
-                });
-            });
-            settle(cx);
-            cx.simulate_input(typed);
-            cx.simulate_keystrokes("enter");
-            settle(cx);
-        };
-
-        pick(cx, "odbc");
-        assert!(palette_mode(&workspace, cx).is_none());
-        workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            assert_eq!(form.target().fields(), crate::db::Fields::ConnectionString);
-            assert_eq!(form.engine, Engine::Generic);
-            assert_eq!(form.mode, crate::sql::Mode::ReadOnly);
-        });
-        assert!(has_keyboard(cx, |form| &form.connection));
-        cx.simulate_input("Db2Dev");
-        let typed = cx.update(|_, cx| {
-            let workspace = workspace.read(cx);
-            let form = workspace.form.as_ref().unwrap();
-            form.connection.read(cx).value().to_string()
-        });
-        assert_eq!(typed, "Db2Dev");
-
-        pick(cx, "postgres");
-        workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            assert_eq!(form.target(), crate::db::Target::built_in(Engine::Postgres));
-        });
-        assert!(has_keyboard(cx, |form| &form.host));
 
         quit(workspace, cx);
     });
@@ -7795,249 +6025,6 @@ fn an_edited_or_imported_form_keeps_the_host_it_was_given(cx: &mut TestAppContex
         });
         settle(cx);
         assert_eq!(host(cx), "localhost");
-
-        quit(workspace, cx);
-    });
-}
-
-/// Read-only picked while a connect is under way finds no connection to hold
-/// (`set_mode`), so the session that lands is opened again under it rather
-/// than left as the Read-write it set out as, with Read-only on screen.
-#[gpui::test]
-fn a_mode_picked_while_connecting_is_the_one_the_session_holds(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let echo = crate::db::echo::plugin();
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        let database = directory.join("e2e.db");
-        std::fs::write(&database, b"").unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            format!(
-                "active = \"e2e\"\n\
-                 [settings]\ncheck_for_updates = false\n\
-                 [[profiles]]\nid = \"e2e\"\nname = \"E2E\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"sqlite\"\npath = {:?}\n\
-                 [[profiles]]\nid = \"echo\"\nname = \"Echo\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"plugin:echo\"\nspeaks = \"postgres\"\n\
-                 connection = \"DSN=echo\"\n",
-                database.display().to_string(),
-            ),
-        )
-        .unwrap();
-
-        let (workspace, cx) = launch_with(cx, vec![echo]);
-        workspace.update(cx, |workspace, cx| {
-            let index = workspace
-                .profiles
-                .iter()
-                .position(|profile| matches!(profile.config, ConnectionConfig::External(_)))
-                .expect("the echo profile is restored");
-            assert_eq!(workspace.profiles[index].mode, crate::sql::Mode::ReadWrite);
-            // Set so the connect never reaches for the keychain.
-            if let ConnectionConfig::External(config) = &mut workspace.profiles[index].config {
-                config.password = "x".into();
-            }
-            workspace.activate(index, cx);
-            workspace.set_mode(crate::sql::Mode::ReadOnly, cx);
-        });
-        cx.run_until_parked();
-
-        let connection = cx
-            .update(|_, cx| {
-                workspace
-                    .read(cx)
-                    .profile()
-                    .and_then(|profile| profile.connection())
-            })
-            .expect("the echo profile connects");
-        let last = connection
-            .query("last", &CancelToken::default(), Fetch::default())
-            .unwrap();
-        assert_eq!(
-            last.rows[0].get(0),
-            Some("SET default_transaction_read_only = on")
-        );
-
-        quit(workspace, cx);
-    });
-}
-
-/// A table whose own statement the gate cannot read says so where its rows
-/// would be, rather than spinning, and a visit does not ask again.
-#[gpui::test]
-fn a_relation_whose_query_dbdelve_cannot_read_says_so_once(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            "active = \"echo\"\n\
-             [settings]\ncheck_for_updates = false\n\
-             [[profiles]]\nid = \"echo\"\nname = \"Echo\"\nhost = \"\"\ndatabase = \"\"\n\
-             user = \"\"\nengine = \"plugin:echo\"\nspeaks = \"postgres\"\n\
-             connection = \"DSN=echo\"\n",
-        )
-        .unwrap();
-
-        let (workspace, cx) = launch_with(cx, vec![crate::db::echo::plugin()]);
-        cx.executor().allow_parking();
-        workspace.update(cx, |workspace, cx| {
-            let index = workspace
-                .profiles
-                .iter()
-                .position(|profile| matches!(profile.config, ConnectionConfig::External(_)))
-                .unwrap();
-            if let ConnectionConfig::External(config) = &mut workspace.profiles[index].config {
-                config.password = "x".into();
-            }
-            workspace.activate(index, cx);
-        });
-        cx.run_until_parked();
-
-        // `"it's `tick` ""dq"""` is one name to Postgres and unreadable to the grammar.
-        let visit = |id: Option<u64>, cx: &mut VisualTestContext| {
-            let id = cx.update(|window, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    let id = id.unwrap_or_else(|| {
-                        let opened = crate::session::OpenedObject::Relation {
-                            schema: "s".into(),
-                            name: "it's `tick` \"dq\"".into(),
-                            kind: Default::default(),
-                            filter: String::new(),
-                            filters: Vec::new(),
-                        };
-                        workspace.open_object(opened, None, window, cx).unwrap()
-                    });
-                    workspace.activate_tab(crate::session::Tab::Object(id), window, cx);
-                    id
-                })
-            });
-            cx.run_until_parked();
-            cx.update(|_, cx| {
-                let profile = workspace.read(cx).profile().unwrap();
-                let tab = profile.session.objects.iter().find(|tab| tab.id == id);
-                let ObjectBody::Relation { query, .. } = &tab.unwrap().body else {
-                    panic!("x`y opened as its rows");
-                };
-                let QueryState::Failed(error) = query else {
-                    panic!("the refused tab is not failed");
-                };
-                assert!(error.message.contains("its own query"), "{}", error.message);
-                (id, profile.session.last_structure_request)
-            })
-        };
-        let (id, asked) = visit(None, cx);
-        assert_eq!(visit(Some(id), cx), (id, asked));
-
-        quit(workspace, cx);
-    });
-}
-
-/// A bar edit Generic refuses is put back, so the bars the tab saves stay the
-/// ones its filter ran from.
-#[gpui::test]
-fn a_refused_bar_edit_leaves_the_bars_as_they_ran(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        let database = directory.join("e2e.db");
-        std::fs::write(&database, b"").unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            format!(
-                "active = \"e2e\"\n\
-                 [settings]\ncheck_for_updates = false\n\
-                 [[profiles]]\nid = \"e2e\"\nname = \"E2E\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"sqlite\"\npath = {:?}\n\
-                 [[profiles]]\nid = \"echo\"\nname = \"Echo\"\nhost = \"\"\ndatabase = \"\"\n\
-                 user = \"\"\nengine = \"plugin:echo\"\nspeaks = \"generic\"\n\
-                 connection = \"DSN=echo\"\n",
-                database.display().to_string(),
-            ),
-        )
-        .unwrap();
-
-        let (workspace, cx) = launch_with(cx, vec![crate::db::echo::plugin()]);
-        // The connect and the tab's query run on threads the scheduler does
-        // not own; echo answers both at once, so each wait below ends.
-        cx.executor().allow_parking();
-        workspace.update(cx, |workspace, cx| {
-            let index = workspace
-                .profiles
-                .iter()
-                .position(|profile| matches!(profile.config, ConnectionConfig::External(_)))
-                .unwrap();
-            if let ConnectionConfig::External(config) = &mut workspace.profiles[index].config {
-                config.password = "x".into();
-            }
-            workspace.activate(index, cx);
-        });
-        cx.run_until_parked();
-
-        let bar = |column: &str, operator, value: &str| crate::filter::FilterBar {
-            column: Some(column.into()),
-            operator,
-            value: value.into(),
-            ..Default::default()
-        };
-        let ran = vec![
-            bar("name", crate::filter::Operator::Contains, "ab"),
-            bar("id", crate::filter::Operator::Equals, "50%"),
-        ];
-        let id = cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let opened = crate::session::OpenedObject::Relation {
-                    schema: "public".into(),
-                    name: "accounts".into(),
-                    kind: Default::default(),
-                    filter: crate::filter::derived_filter(Engine::Generic, &ran, &[]),
-                    filters: ran.clone(),
-                };
-                let id = workspace.open_object(opened, None, window, cx).unwrap();
-                workspace.activate_tab(crate::session::Tab::Object(id), window, cx);
-                id
-            })
-        });
-        cx.run_until_parked();
-
-        let saved = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| {
-                let workspace = workspace.read(cx);
-                let profile = workspace.profile().unwrap();
-                let tab = profile
-                    .session
-                    .objects
-                    .iter()
-                    .find(|tab| tab.id == id)
-                    .unwrap();
-                let notice = profile.session.shown_notice().map(str::to_string);
-                (tab.filters(Engine::Generic), notice)
-            })
-        };
-        let as_ran: Vec<_> = ran.iter().map(crate::filter::stored_filter).collect();
-
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let input = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
-                input.update(cx, |input, cx| input.set_value("a%b", window, cx));
-                workspace.submit_filter(id, &input, cx);
-            })
-        });
-        let (bars, notice) = saved(cx);
-        assert_eq!(bars, as_ran);
-        assert!(notice.is_some_and(|notice| notice.contains("LIKE")));
-
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let action = crate::actions::SetFilterOperator {
-                    row: 1,
-                    operator: crate::filter::Operator::Contains,
-                };
-                workspace.set_filter_operator(&action, window, cx);
-            })
-        });
-        assert_eq!(saved(cx).0, as_ran);
 
         quit(workspace, cx);
     });
@@ -9452,17 +7439,6 @@ fn palette_labels(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> 
     })
 }
 
-fn assert_palette_matches(
-    workspace: &Entity<Workspace>,
-    cx: &mut VisualTestContext,
-    expected: &[&str],
-) {
-    workspace.read_with(cx, |workspace, cx| {
-        let palette = workspace.palette.as_ref().expect("the palette is up");
-        assert_eq!(palette.read(cx).matched_labels(), expected);
-    });
-}
-
 fn buffers_of(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
     workspace.read_with(cx, |workspace, cx| {
         workspace.profiles[0]
@@ -9472,47 +7448,6 @@ fn buffers_of(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<
             .map(|tab| tab.editor.read(cx).value().to_string())
             .collect()
     })
-}
-
-#[gpui::test]
-fn a_launch_copying_imported_passwords_connects_once_they_are_copied(cx: &mut TestAppContext) {
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        let database = directory.join("e2e.db");
-        std::fs::write(&database, b"").unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            format!(
-                "active = \"e2e\"\n[settings]\ncheck_for_updates = false\n[[profiles]]\n\
-                 id = \"e2e\"\nname = \"E2E\"\nhost = \"\"\ndatabase = \"\"\nuser = \"\"\n\
-                 engine = \"sqlite\"\npath = {:?}\n",
-                database.display().to_string()
-            ),
-        )
-        .unwrap();
-        let copy = directory.with_file_name("dbdelve-e2e-import");
-        std::fs::create_dir_all(&copy).unwrap();
-        store::stable_import::hand_over_an_empty_copy(&copy);
-
-        let (workspace, cx) = launch(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(
-                matches!(workspace.profiles[0].state, ProfileState::Idle),
-                "no connect before the passwords are copied"
-            );
-        });
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(matches!(
-                workspace.profiles[0].state,
-                ProfileState::Connected(_)
-            ));
-        });
-
-        quit(workspace, cx);
-    });
 }
 
 #[gpui::test]
@@ -9536,7 +7471,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
             assert!(matches!(workspace.profiles[0].state, ProfileState::Idle));
         });
         assert_eq!(buffers_of(&workspace, cx), ["select 1"]);
-        assert_eq!(store::peek_profiles(&[]).unwrap().active, None);
+        assert_eq!(store::peek_profiles().unwrap().active, None);
         cx.update(|window, cx| {
             assert!(
                 window.focused(cx).is_some(),
@@ -9560,7 +7495,7 @@ fn disconnect_leads_home_and_a_relaunch_stays_there(cx: &mut TestAppContext) {
         drop(workspace);
         let mut relaunched = None;
         let (_, cx) = cx.cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+            let entity = cx.new(|cx| Workspace::new(window, cx));
             relaunched = Some(entity.clone());
             Root::new(entity, window, cx)
         });
@@ -9592,7 +7527,7 @@ fn a_connection_picked_on_the_welcome_surface_comes_in_front_connected(cx: &mut 
             assert!(matches!(profile.state, ProfileState::Connected(_)));
         });
         assert_eq!(
-            store::peek_profiles(&[]).unwrap().active.as_deref(),
+            store::peek_profiles().unwrap().active.as_deref(),
             Some("e2e")
         );
 
@@ -10879,7 +8814,7 @@ fn a_diagram_card_resizes_from_its_corner_and_a_double_click_there_gives_its_siz
 fn relaunch(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -11356,82 +9291,6 @@ fn copy_as_mermaid_puts_the_diagram_on_the_clipboard_from_the_menu_and_the_palet
 }
 
 #[gpui::test]
-fn ssm_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx)
-            })
-        });
-        settle(cx);
-        let select = |cx: &mut VisualTestContext, id: &'static str| {
-            let bounds = cx.debug_bounds(id).expect("tunnel option drawn");
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            settle(cx);
-        };
-        select(cx, "tunnel-kind-2");
-        let target =
-            cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().ssm_target.clone());
-        assert!(cx.update(|window, cx| target.focus_handle(cx).is_focused(window)));
-        cx.simulate_input("i-0123456789abcdef0");
-        select(cx, "ssh-tunnel");
-        assert!(workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            form.transport == Transport::Ssh
-        }));
-        select(cx, "tunnel-kind-2");
-        assert_eq!(
-            cx.update(|_, cx| target.read(cx).value().to_string()),
-            "i-0123456789abcdef0"
-        );
-        select(cx, "tunnel-kind-0");
-        assert!(workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            form.transport == Transport::Direct
-        }));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |_, cx| {
-                let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
-                    server: crate::db::ServerConfig {
-                        host: "private.example.test".into(),
-                        user: "reader".into(),
-                        ssm: Some(crate::db::SsmTunnel {
-                            target: "i-0123456789abcdef0".into(),
-                            profile: Some("production".into()),
-                            region: Some("ap-northeast-1".into()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
-                let mut form =
-                    crate::connection_form::ConnectionForm::new(Some(&config), window, cx);
-                assert_eq!(form.transport, Transport::Ssm);
-                let (_, reopened) = form.config(cx).unwrap();
-                assert_eq!(reopened.ssm(), config.ssm());
-                assert_eq!(reopened.server().unwrap().host, "private.example.test");
-                form.ssm_target
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                assert!(form.config(cx).is_err());
-                form.transport = Transport::Direct;
-                assert!(form.config(cx).unwrap().1.ssm().is_none());
-            });
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
 fn a_url_fills_the_client_certificate_only_where_its_engine_takes_one(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
@@ -11504,13 +9363,13 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
                 (form.transport, form.proxy_kind)
             })
         };
-        select(cx, "tunnel-kind-3");
+        select(cx, "tunnel-kind-2");
         let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().proxy_host.clone());
         assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::Socks5));
         cx.simulate_input("proxy.internal");
         // The proxy kinds sit below the fold of the form's scroll area.
-        let fold = cx.debug_bounds("tunnel-kind-3").expect("option drawn");
+        let fold = cx.debug_bounds("tunnel-kind-2").expect("option drawn");
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: fold.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
@@ -11521,7 +9380,7 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         select(cx, "proxy-kind-1");
         select(cx, "ssh-tunnel");
         assert_eq!(picked(cx), (Transport::Ssh, ProxyKind::HttpConnect));
-        select(cx, "tunnel-kind-3");
+        select(cx, "tunnel-kind-2");
         assert_eq!(picked(cx), (Transport::Proxy, ProxyKind::HttpConnect));
         assert_eq!(
             cx.update(|_, cx| host.read(cx).value().to_string()),
@@ -11662,7 +9521,7 @@ fn turning_the_proxy_off_from_its_password_hands_the_keyboard_to_password(cx: &m
             cx.update(|_, cx| field(workspace.read(cx).form.as_ref().unwrap()).clone())
         };
 
-        select(cx, "tunnel-kind-3");
+        select(cx, "tunnel-kind-2");
         let proxy_password = field(cx, |form| &form.proxy_password);
         cx.update(|window, cx| proxy_password.focus_handle(cx).focus(window, cx));
         settle(cx);
@@ -11685,701 +9544,6 @@ fn turning_the_proxy_off_from_its_password_hands_the_keyboard_to_password(cx: &m
     });
 }
 
-#[gpui::test]
-fn ssm_setup_checks_missing_tools_and_discards_edited_paths(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.transport = Transport::Ssm;
-                form.ssm_aws_cli.update(cx, |input, cx| {
-                    input.set_value(
-                        std::env::temp_dir()
-                            .join("dbdelve-missing/aws")
-                            .to_string_lossy()
-                            .into_owned(),
-                        window,
-                        cx,
-                    )
-                });
-                form.ssm_plugin
-                    .update(cx, |input, cx| input.set_value("relative-path", window, cx));
-            })
-        });
-        settle(cx);
-        assert!(workspace.read_with(cx, |workspace, _| {
-            workspace.form.as_ref().unwrap().ssm_checking
-        }));
-        // Edit while the delayed check still owns the old paths.
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let input = workspace.form.as_ref().unwrap().ssm_aws_cli.clone();
-                input.update(cx, |input, cx| {
-                    input.set_value("changed-relative-path", window, cx)
-                });
-            })
-        });
-        settle(cx);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        settle(cx);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        settle(cx);
-        assert!(workspace.read_with(cx, |workspace, _| {
-            matches!(
-                workspace.form.as_ref().unwrap().ssm_dependencies,
-                Some([
-                    crate::db::ssm::dependencies::Status::Unavailable(_),
-                    crate::db::ssm::dependencies::Status::Unavailable(_)
-                ])
-            )
-        }));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_setup_recheck_preserves_detected_path_layout(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::ssm::dependencies::Status;
-        let (workspace, cx) = launch(cx);
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
-        let results = [
-            Status::Found("/previous/aws".into()),
-            Status::Found("/previous/session-manager-plugin".into()),
-        ];
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.transport = Transport::Ssm;
-                form.ssm_advanced = true;
-                // Invalid explicit paths keep this test independent of local tools.
-                for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
-                    input.update(cx, |input, cx| input.set_value("relative-path", window, cx));
-                }
-            });
-        });
-        settle(cx);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        settle(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.form.as_mut().unwrap().ssm_dependencies = Some(results.clone());
-            cx.notify();
-        });
-        settle(cx);
-        assert!(
-            cx.debug_bounds("ssm-path-0: Detected: /previous/aws")
-                .is_some()
-        );
-        let before = [
-            cx.debug_bounds("ssm-executable-0").unwrap(),
-            cx.debug_bounds("ssm-executable-1").unwrap(),
-        ];
-        let button = cx.debug_bounds("ssm-check-again").unwrap();
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
-        settle(cx);
-        assert!(workspace.read_with(cx, |workspace, _| {
-            workspace.form.as_ref().unwrap().ssm_checking
-        }));
-        for selector in ["ssm-path-0: Detecting…", "ssm-path-1: Detecting…"] {
-            assert!(cx.debug_bounds(selector).is_some());
-        }
-        assert!(
-            cx.debug_bounds("ssm-path-0: Detected: /previous/aws")
-                .is_none()
-        );
-        assert_eq!(
-            before,
-            [
-                cx.debug_bounds("ssm-executable-0").unwrap(),
-                cx.debug_bounds("ssm-executable-1").unwrap()
-            ]
-        );
-        assert!(workspace.read_with(cx, |workspace, _| {
-            workspace.form.as_ref().unwrap().ssm_dependencies == Some(results)
-        }));
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        settle(cx);
-        assert!(workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            !form.ssm_checking
-                && matches!(
-                    form.ssm_dependencies,
-                    Some([Status::Unavailable(_), Status::Unavailable(_)])
-                )
-        }));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_setup_first_expansion_keeps_detail_rows_through_detection(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::ssm::dependencies::Status;
-        let (workspace, cx) = launch(cx);
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.transport = Transport::Ssm;
-                for input in [&form.ssm_aws_cli, &form.ssm_plugin] {
-                    input.update(cx, |input, cx| input.set_value("relative-path", window, cx));
-                }
-            });
-        });
-        settle(cx);
-        let advanced = cx.debug_bounds("ssm-advanced").unwrap();
-        cx.simulate_click(advanced.center(), gpui::Modifiers::default());
-        settle(cx);
-        for selector in ["ssm-path-0: Detecting…", "ssm-path-1: Detecting…"] {
-            assert!(cx.debug_bounds(selector).is_some());
-        }
-        let before = [
-            cx.debug_bounds("ssm-executable-0").unwrap(),
-            cx.debug_bounds("ssm-executable-1").unwrap(),
-        ];
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        settle(cx);
-        assert!(workspace.read_with(cx, |workspace, _| {
-            !workspace.form.as_ref().unwrap().ssm_checking
-        }));
-        for results in [
-            [Status::Unavailable("invalid path".into()), Status::Missing],
-            [
-                Status::Found("/aws".into()),
-                Status::Found("/plugin".into()),
-            ],
-        ] {
-            workspace.update(cx, |workspace, cx| {
-                workspace.form.as_mut().unwrap().ssm_dependencies = Some(results);
-                cx.notify();
-            });
-            settle(cx);
-            // Missing tools add setup guidance above Advanced; the path rows
-            // themselves must retain their size.
-            assert_eq!(
-                before.map(|bounds| bounds.size),
-                [
-                    cx.debug_bounds("ssm-executable-0").unwrap().size,
-                    cx.debug_bounds("ssm-executable-1").unwrap().size
-                ]
-            );
-        }
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_setup_long_paths_keep_one_line_at_larger_ui_fonts(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::ssm::dependencies::Status;
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.transport = Transport::Ssm;
-                form.ssm_advanced = true;
-                form.ssm_dependencies = Some([
-                    Status::Found("/aws".into()),
-                    Status::Found("/plugin".into()),
-                ]);
-            });
-        });
-        for font_size in [13., 15., 17.] {
-            workspace.update(cx, |workspace, cx| {
-                workspace.set_font_size(super::FontSlot::Chrome, font_size, cx);
-            });
-            for width in [480., 1200.] {
-                cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(2400.)));
-                workspace.update(cx, |workspace, cx| {
-                    let form = workspace.form.as_mut().unwrap();
-                    form.ssm_checking = false;
-                    form.ssm_dependencies = Some([
-                        Status::Found("/aws".into()),
-                        Status::Found("/plugin".into()),
-                    ]);
-                    cx.notify();
-                });
-                settle(cx);
-                let short = [
-                    cx.debug_bounds("ssm-executable-0").unwrap(),
-                    cx.debug_bounds("ssm-executable-1").unwrap(),
-                ];
-                workspace.update(cx, |workspace, cx| {
-                    let long = format!(
-                        "/Applications/{}/aws",
-                        "A very long installation directory/".repeat(20)
-                    );
-                    workspace.form.as_mut().unwrap().ssm_dependencies = Some([
-                        Status::Found(long.clone().into()),
-                        Status::Found(long.into()),
-                    ]);
-                    cx.notify();
-                });
-                settle(cx);
-                assert_eq!(
-                    short,
-                    [
-                        cx.debug_bounds("ssm-executable-0").unwrap(),
-                        cx.debug_bounds("ssm-executable-1").unwrap()
-                    ],
-                    "long paths at font {font_size}, width {width}"
-                );
-                workspace.update(cx, |workspace, cx| {
-                    workspace.form.as_mut().unwrap().ssm_checking = true;
-                    cx.notify();
-                });
-                settle(cx);
-                assert_eq!(
-                    short,
-                    [
-                        cx.debug_bounds("ssm-executable-0").unwrap(),
-                        cx.debug_bounds("ssm-executable-1").unwrap()
-                    ],
-                    "detecting at font {font_size}, width {width}"
-                );
-            }
-        }
-        workspace.update(cx, |workspace, cx| {
-            workspace.set_font_size(
-                super::FontSlot::Chrome,
-                crate::theme::layout::BODY_FONT_SIZE,
-                cx,
-            );
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_setup_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
-        let (input, target) = cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.transport = Transport::Ssm;
-                form.ssm_advanced = true;
-                // Keep this focus test independent of installed tools.
-                form.ssm_dependencies = Some([
-                    crate::db::ssm::dependencies::Status::Missing,
-                    crate::db::ssm::dependencies::Status::Missing,
-                ]);
-                form.ssm_aws_cli.update(cx, |input, cx| {
-                    input.set_value("keep-this-path", window, cx)
-                });
-                (form.ssm_aws_cli.clone(), form.ssm_target.clone())
-            })
-        });
-        settle(cx);
-        cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
-        let bounds = cx.debug_bounds("ssm-advanced").expect("Advanced drawn");
-        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-        settle(cx);
-        assert!(cx.update(|window, cx| target.focus_handle(cx).is_focused(window)));
-        assert_eq!(
-            cx.update(|_, cx| input.read(cx).value().to_string()),
-            "keep-this-path"
-        );
-        assert!(!workspace.read_with(cx, |workspace, _| {
-            workspace.form.as_ref().unwrap().ssm_advanced
-        }));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_picker_selection_rechecks_tools_but_cancel_keeps_the_result(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::ssm::dependencies::Status;
-        let (workspace, cx) = launch(cx);
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
-        let input = cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.transport = Transport::Ssm;
-                form.ssm_dependencies = Some([Status::Missing, Status::Missing]);
-                form.ssm_aws_cli.clone()
-            })
-        });
-        settle(cx);
-        let choose = |cx: &mut VisualTestContext| {
-            let bounds = cx.debug_bounds("ssm-choose-0").unwrap();
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            settle(cx);
-            assert!(cx.did_prompt_for_paths());
-        };
-        choose(cx);
-        cx.simulate_path_prompt_response(|_| None);
-        settle(cx);
-        assert!(cx.update(|_, cx| input.read(cx).value().is_empty()));
-        assert!(workspace.read_with(cx, |workspace, _| {
-            let form = workspace.form.as_ref().unwrap();
-            !form.ssm_checking && form.ssm_dependencies == Some([Status::Missing, Status::Missing])
-        }));
-        choose(cx);
-        let selected = std::env::temp_dir().join("dbdelve-picker-test/missing-aws");
-        cx.simulate_path_prompt_response(|_| Some(vec![selected.clone()]));
-        settle(cx);
-        assert_eq!(
-            cx.update(|_, cx| input.read(cx).value().to_string()),
-            selected.to_string_lossy()
-        );
-        assert!(
-            workspace.read_with(cx, |workspace, _| {
-                let form = workspace.form.as_ref().unwrap();
-                form.ssm_checking && form.ssm_dependencies.is_none()
-            }),
-            "choosing a path must invalidate the previous tool result"
-        );
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_wrong_executable_offers_picker_before_installation_guide(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        use crate::db::ssm::dependencies::Status;
-        let (workspace, cx) = launch(cx);
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx);
-                let form = workspace.form.as_mut().unwrap();
-                form.opened = std::time::Instant::now() - std::time::Duration::from_secs(2);
-                form.transport = Transport::Ssm;
-                form.ssm_dependencies = Some([
-                    Status::WrongExecutable("Choose the aws executable.".into()),
-                    Status::Unavailable("Version check timed out.".into()),
-                ]);
-            });
-        });
-        settle(cx);
-        assert!(cx.debug_bounds("ssm-status-0: Wrong executable").is_some());
-        assert!(cx.debug_bounds("ssm-status-1: Couldn’t run").is_some());
-        let picker = cx.debug_bounds("ssm-choose-0").unwrap();
-        let guide = cx.debug_bounds("ssm-install-0").unwrap();
-        assert!(picker.origin.x < guide.origin.x);
-        assert_eq!(picker.center().y, guide.center().y);
-        cx.simulate_click(picker.center(), gpui::Modifiers::default());
-        settle(cx);
-        assert!(cx.did_prompt_for_paths());
-        cx.simulate_path_prompt_response(|_| None);
-        settle(cx);
-        assert!(cx.debug_bounds("ssm-status-0: Wrong executable").is_some());
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_copies_only_session_id_and_preserves_other_notice(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.welcome_notice = Some("Existing notice".into());
-            workspace.cleanup.add(ssm_cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                Some("alice-123".into()),
-                Some("development".into()),
-                None,
-            ));
-            cx.notify();
-        });
-        settle(cx);
-        let copy = cx.debug_bounds("cleanup-copy-0").expect("copy action");
-        cx.simulate_click(copy.center(), gpui::Modifiers::default());
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("alice-123".into())
-        );
-        let dismiss = cx
-            .debug_bounds("cleanup-dismiss-0")
-            .expect("dismiss action");
-        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices().is_empty());
-            assert_eq!(workspace.welcome_notice.as_deref(), Some("Existing notice"));
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_without_session_has_no_copy_action(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                None,
-            ));
-            cx.notify();
-        });
-        settle(cx);
-        assert!(cx.debug_bounds("cleanup-copy-0").is_none());
-        assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_survives_form_and_connected_workspace(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                Some("alice-123"),
-            ));
-            cx.notify();
-        });
-        settle(cx);
-        assert!(
-            cx.debug_bounds("cleanup-copy-0").is_some(),
-            "connected workspace"
-        );
-        assert!(
-            cx.debug_bounds("cleanup-profile: Profile: AWS CLI configuration")
-                .is_some(),
-            "profile wording"
-        );
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.new_connection_in(None, window, cx)
-        });
-        settle(cx);
-        assert!(
-            cx.debug_bounds("cleanup-copy-0").is_some(),
-            "connection form"
-        );
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_keyboard_dismiss_keeps_actions_available(cx: &mut TestAppContext) {
-    dismiss_after_tab_keeps_actions_available(cx, true);
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_mouse_dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext) {
-    dismiss_after_tab_keeps_actions_available(cx, false);
-}
-
-/// Tab onto the notice's Dismiss, press it from the keyboard or the mouse, and
-/// the window still answers its shortcuts.
-fn dismiss_after_tab_keeps_actions_available(cx: &mut TestAppContext, keyboard: bool) {
-    // CI's PG* settings must not replace this welcome-screen fixture.
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        workspace.update(cx, |workspace, cx| {
-            workspace.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                None,
-            ));
-            cx.notify();
-        });
-        settle(cx);
-        cx.update(|window, cx| {
-            window.blur(cx);
-            window.focus_next(cx);
-            window.draw(cx).clear(cx);
-        });
-        if keyboard {
-            press(cx, "enter");
-        } else {
-            let dismiss = cx
-                .debug_bounds("cleanup-dismiss-0")
-                .expect("dismiss action");
-            cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        }
-        // Focus restoration happens during rendering. Draw its dispatch path
-        // before sending the next shortcut on the headless platform.
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices().is_empty());
-            assert!(workspace.form.is_none());
-        });
-        cx.update(|window, cx| {
-            assert!(
-                window.focused(cx).is_some(),
-                "dismiss must retain a keyboard dispatch path"
-            )
-        });
-        cx.simulate_keystrokes("secondary-shift-p");
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| assert!(workspace.palette.is_some()));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_disconnect_delivers_failed_cleanup_notice(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        attempt.finish().unwrap();
-        let profile_index = workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, cx);
-            let index = workspace.active.unwrap();
-            let profile = &mut workspace.profiles[index];
-            assert!(matches!(profile.state, ProfileState::Connected(_)));
-            index
-        });
-        disconnect(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.active.is_none());
-            assert!(matches!(
-                workspace.profiles[profile_index].state,
-                ProfileState::Idle
-            ));
-            assert!(workspace.cleanup_notices().is_empty());
-        });
-        // Deliver after disconnect returns, as the background AWS request does.
-        let result = ssm_cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            Some("alice-123".into()),
-            Some("development".into()),
-            Some("test-region".into()),
-        );
-        attempt.report_cleanup(result.clone());
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices(), vec![result]);
-        });
-        assert!(cx.debug_bounds("cleanup-copy-0").is_some());
-        assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_disconnect_does_not_warn_after_successful_cleanup(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        attempt.finish().unwrap();
-        workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, cx);
-            let index = workspace.active.unwrap();
-            let profile = &mut workspace.profiles[index];
-            assert!(matches!(profile.state, ProfileState::Connected(_)));
-            index
-        });
-        disconnect(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.active.is_none());
-        });
-        attempt.report_cleanup(ssm_cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Confirmed,
-            Some("alice-123".into()),
-            Some("development".into()),
-            Some("test-region".into()),
-        ));
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices().is_empty())
-        });
-        assert!(cx.debug_bounds("cleanup-copy-0").is_none());
-        assert!(cx.debug_bounds("cleanup-dismiss-0").is_none());
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_disconnect_while_connecting_delivers_missing_session_notice(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, cx);
-            let profile = workspace.profile_mut().unwrap();
-            profile.state = ProfileState::Connecting {
-                _attempt: attempt.guard(),
-            };
-        });
-        disconnect(cx);
-        assert!(attempt.is_cancelled());
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.active.is_none());
-            assert!(workspace.cleanup_notices().is_empty());
-        });
-        let result = ssm_cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            None,
-            Some("development".into()),
-            Some("test-region".into()),
-        );
-        attempt.report_cleanup(result.clone());
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices(), vec![result]);
-        });
-        assert!(cx.debug_bounds("cleanup-copy-0").is_none());
-        let dismiss = cx
-            .debug_bounds("cleanup-dismiss-0")
-            .expect("dismiss action");
-        cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.cleanup_notices().is_empty());
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_disconnect_delivers_cleanup_completed_before_subscription(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        workspace.update(cx, |workspace, _| {
-            let profile = workspace.profile_mut().unwrap();
-            profile.state = ProfileState::Connecting {
-                _attempt: attempt.guard(),
-            };
-        });
-        // The worker can finish cleanup before the UI processes its connect failure.
-        let result = ssm_cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            None,
-            Some("development".into()),
-            Some("test-region".into()),
-        );
-        attempt.report_cleanup(result.clone());
-        workspace.update(cx, |workspace, cx| {
-            workspace.observe_ssm_cleanup(&attempt, cx)
-        });
-        disconnect(cx);
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.active.is_none());
-            assert_eq!(workspace.cleanup_notices(), vec![result]);
-        });
-        assert!(cx.debug_bounds("cleanup-copy-0").is_none());
-        assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
-        quit(workspace, cx);
-    });
-}
-
-/// Whether the sidebar draws the connections tree: only it draws rows named
-/// `connections-row-{n}`.
 fn connections_tree_drawn(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds("connections-row-0").is_some()
 }
@@ -12444,7 +9608,7 @@ fn a_project_can_show_every_connection_while_the_global_setting_stays_simple(
         assert_eq!(view_mode_in_effect(&workspace, cx), ViewMode::Complex);
         assert!(connections_tree_drawn(cx), "the connections tree is drawn");
 
-        let saved = store::peek_profiles(&[]).expect("the file reads");
+        let saved = store::peek_profiles().expect("the file reads");
         assert_eq!(saved.projects[0].view_mode.as_deref(), Some("complex"));
         let global = saved.settings.and_then(|settings| settings.view_mode);
         assert!(
@@ -12539,7 +9703,7 @@ fn the_every_connection_switch_flips_the_sidebar_and_persists(cx: &mut TestAppCo
             settle(cx);
         };
         let saved = || {
-            store::peek_profiles(&[])
+            store::peek_profiles()
                 .and_then(|list| list.settings)
                 .expect("the settings are saved")
         };
@@ -12587,7 +9751,7 @@ fn a_project_can_list_only_its_own_connections_while_the_setting_lists_all(
             [(0, connection_row("b"))],
             "Zoo lists its own connections, with no group row"
         );
-        let saved = store::peek_profiles(&[]).expect("the file reads");
+        let saved = store::peek_profiles().expect("the file reads");
         assert_eq!(saved.projects[0].listing_scope.as_deref(), Some("current"));
 
         // A connection in no project follows the setting, which lists all.
@@ -12954,7 +10118,7 @@ fn the_density_setting_sets_the_connections_trees_row_height(cx: &mut TestAppCon
             settle(cx);
             assert_eq!(height(cx, "explorer-row-0"), simple, "{density:?}");
         }
-        let saved = store::peek_profiles(&[]).expect("the file reads");
+        let saved = store::peek_profiles().expect("the file reads");
         let saved = saved.settings.and_then(|settings| settings.sidebar_density);
         assert_eq!(saved.as_deref(), Some(Density::ALL[2].slug()));
         quit(workspace, cx);
@@ -12970,7 +10134,7 @@ fn hiding_the_host_drops_it_from_connection_rows(cx: &mut TestAppContext) {
         settle(cx);
         assert!(connection_part(cx, "host", "a").is_none());
         assert!(connection_part(cx, "host", "b").is_none());
-        let saved = store::peek_profiles(&[]).expect("the file reads");
+        let saved = store::peek_profiles().expect("the file reads");
         assert_eq!(
             saved
                 .settings
@@ -13023,7 +10187,7 @@ fn close_window(workspace: Entity<Workspace>, cx: &mut VisualTestContext) {
 fn launch_again(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut relaunched = None;
     let (_, cx) = cx.cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(window, cx));
         relaunched = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -14328,7 +11492,7 @@ fn removing_a_connection_takes_its_stored_rows_and_leaves_the_others(cx: &mut Te
             gpui::Modifiers::default(),
         );
         let stored = |id: &str| {
-            let profile = store::peek_profiles(&[])
+            let profile = store::peek_profiles()
                 .expect("profiles.toml reads back")
                 .profiles
                 .into_iter()
@@ -15922,7 +13086,7 @@ fn the_files_groups_menu_sorts_its_rows_by_name_or_date_added(cx: &mut TestAppCo
             })
         };
         let saved = || {
-            store::peek_profiles(&[])
+            store::peek_profiles()
                 .unwrap()
                 .settings
                 .unwrap()
@@ -20414,74 +17578,6 @@ fn a_filter_asked_for_while_a_tabs_edits_are_being_sent_puts_its_bars_back(
     });
 }
 
-/// A table read through a plugin that writes its rows, which a Row send is
-/// never made on: the menu offers Classic and Draft, so a view in Draft can
-/// go back to Classic.
-#[gpui::test]
-fn a_plugin_table_offers_classic_and_draft_but_not_row(cx: &mut TestAppContext) {
-    use crate::session::EditMode;
-
-    store::tests::with_home(|| {
-        let directory = store::dbdelve_directory().unwrap();
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join("profiles.toml"),
-            "active = \"echo\"\n\
-             [settings]\ncheck_for_updates = false\nedit_mode = \"draft\"\n\
-             [[profiles]]\nid = \"echo\"\nname = \"Echo\"\nhost = \"\"\ndatabase = \"\"\n\
-             user = \"\"\nengine = \"plugin:echo\"\nspeaks = \"postgres\"\n\
-             connection = \"DSN=echo\"\n",
-        )
-        .unwrap();
-
-        let (workspace, cx) = launch_with(cx, vec![crate::db::echo::plugin()]);
-        cx.executor().allow_parking();
-        workspace.update(cx, |workspace, cx| {
-            let index = workspace
-                .profiles
-                .iter()
-                .position(|profile| matches!(profile.config, ConnectionConfig::External(_)))
-                .unwrap();
-            if let ConnectionConfig::External(config) = &mut workspace.profiles[index].config {
-                config.password = "x".into();
-            }
-            workspace.activate(index, cx);
-        });
-        cx.run_until_parked();
-        let id = cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let opened = crate::session::OpenedObject::Relation {
-                    schema: "s".into(),
-                    name: "t".into(),
-                    kind: Default::default(),
-                    filter: String::new(),
-                    filters: Vec::new(),
-                };
-                let id = workspace.open_object(opened, None, window, cx).unwrap();
-                workspace.activate_tab(Tab::Object(id), window, cx);
-                id
-            })
-        });
-        settle(cx);
-
-        assert_eq!(edit_mode_of(&workspace, cx, id), EditMode::Draft);
-        assert_eq!(front_edit_mode(&workspace, cx), Some(EditMode::Draft));
-        let rows = palette_listing(&workspace, cx);
-        assert!(
-            rows.iter().any(|row| row == "Edit in Classic mode"),
-            "{rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|row| row == "Edit in Row mode"),
-            "{rows:?}"
-        );
-
-        pick_edit_mode(&workspace, cx, EditMode::Classic);
-        assert_eq!(front_edit_mode(&workspace, cx), Some(EditMode::Classic));
-        quit(workspace, cx);
-    });
-}
-
 #[gpui::test]
 fn a_profile_saved_onto_a_target_without_row_mode_takes_its_tables_out_of_it(
     cx: &mut TestAppContext,
@@ -24925,7 +22021,7 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
-                workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed(None));
+                workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed);
             });
         });
         settle(cx);
@@ -24950,7 +22046,7 @@ fn editing_connection_fields_clears_completed_test_results(cx: &mut TestAppConte
         ];
         for (label, pick) in fields {
             for result in [
-                ConnectionTest::Passed(None),
+                ConnectionTest::Passed,
                 ConnectionTest::Failed("timed out".into()),
             ] {
                 let input = cx.update(|_, cx| {
@@ -25037,7 +22133,7 @@ fn changing_sslmode_invalidates_connection_test_results(cx: &mut TestAppContext)
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
                 let form = workspace.form.as_mut().unwrap();
-                form.test = Some(ConnectionTest::Passed(None));
+                form.test = Some(ConnectionTest::Passed);
                 let current = form.sslmode;
                 form.set_sslmode(current);
                 assert!(form.test.is_some());
@@ -25059,7 +22155,6 @@ fn changing_sslmode_invalidates_connection_test_results(cx: &mut TestAppContext)
 fn editing_form_cancels_in_flight_connection_test(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
-        let attempt = crate::db::ConnectAttempt::default();
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
@@ -25068,24 +22163,21 @@ fn editing_form_cancels_in_flight_connection_test(cx: &mut TestAppContext) {
                     executor.timer(std::time::Duration::from_millis(50)).await;
                     _ = workspace.update(cx, |workspace, cx| {
                         if let Some(form) = &mut workspace.form {
-                            form.test = Some(ConnectionTest::Passed(None));
+                            form.test = Some(ConnectionTest::Passed);
                             cx.notify();
                         }
                     });
                 });
-                workspace.form.as_mut().unwrap().test =
-                    Some(ConnectionTest::Running(task, attempt.guard()));
+                workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Running(task));
             });
         });
         settle(cx);
-        assert!(!attempt.is_cancelled());
 
         let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().host.clone());
         cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
         settle(cx);
         cx.simulate_input("edited.example.com");
         settle(cx);
-        assert!(attempt.is_cancelled());
 
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(1));
@@ -25152,7 +22244,7 @@ fn editing_display_name_preserves_connection_test_results(cx: &mut TestAppContex
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.new_connection_in(None, window, cx);
-                workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed(None));
+                workspace.form.as_mut().unwrap().test = Some(ConnectionTest::Passed);
             });
         });
         settle(cx);
@@ -25166,7 +22258,7 @@ fn editing_display_name_preserves_connection_test_results(cx: &mut TestAppContex
         assert!(workspace.read_with(cx, |workspace, _| {
             matches!(
                 workspace.form.as_ref().unwrap().test,
-                Some(ConnectionTest::Passed(None))
+                Some(ConnectionTest::Passed)
             )
         }));
         quit(workspace, cx);
@@ -25847,10 +22939,10 @@ fn about_copies_its_version_from_the_keyboard(cx: &mut TestAppContext) {
         settle(cx);
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
-            3
+            1
         );
         assert!(
-            cx.debug_bounds("about-3").is_some(),
+            cx.debug_bounds("about-1").is_some(),
             "the copy wears the ring"
         );
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
@@ -25869,11 +22961,11 @@ fn about_copies_its_version_from_the_keyboard(cx: &mut TestAppContext) {
             )
         );
         assert_eq!(front_dialog(&workspace, cx), Some("about"));
-        cx.simulate_keystrokes("tab tab tab tab");
+        cx.simulate_keystrokes("tab tab");
         settle(cx);
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.dialog_choice.get()),
-            3,
+            1,
             "Tab comes round to it again"
         );
         quit(workspace, cx);
@@ -25898,124 +22990,6 @@ fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContex
         cx.simulate_keystrokes("escape");
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), None);
-        quit(workspace, cx);
-    });
-}
-
-/// A check for updates can outlast a confirmation's few seconds, so its
-/// "Checking" line stays up, in the status bar and in the form's footer, until
-/// the answer replaces it; the answer goes by itself.
-#[gpui::test]
-fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
-    use crate::ui::Status;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_a_writable_t(cx);
-        let status_bar = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                workspace.profile().unwrap().session.notice.clone()
-            })
-        };
-        let wait = |cx: &mut VisualTestContext| {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_secs(10));
-            settle(cx);
-        };
-        let footer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                workspace
-                    .form
-                    .as_ref()
-                    .unwrap()
-                    .notice
-                    .as_ref()
-                    .map(|(_, notice)| notice.clone())
-            })
-        };
-        let check = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-            wait(cx);
-            posted
-        };
-        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.answer_check(
-                    Some((Status::Connected, "Up to date.".into())),
-                    Some(posted),
-                    cx,
-                )
-            });
-            settle(cx);
-        };
-
-        let posted = check(&workspace, cx);
-        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
-        answer(&workspace, cx, posted);
-        assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
-        wait(cx);
-        assert_eq!(status_bar(&workspace, cx), None);
-
-        run_command(&workspace, cx, Command::NewConnection);
-        let posted = check(&workspace, cx);
-        assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
-        answer(&workspace, cx, posted);
-        assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
-        wait(cx);
-        assert_eq!(footer(&workspace, cx), None);
-        quit(workspace, cx);
-    });
-}
-
-/// A check started on one connection and answered on another takes its
-/// "Checking" line down where it went up, and leaves a notice that has
-/// replaced it alone.
-#[gpui::test]
-fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
-    use crate::ui::Status;
-    store::tests::with_home(|| {
-        let (workspace, cx) = zoo_and_a(cx, "");
-        let notice_of = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str| {
-            workspace.read_with(cx, |workspace, _| {
-                let profile = workspace.profiles.iter().find(|profile| profile.id == id);
-                profile.unwrap().session.notice.clone()
-            })
-        };
-        let answer = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, posted| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.answer_check(
-                    Some((Status::Connected, "Up to date.".into())),
-                    Some(posted),
-                    cx,
-                )
-            });
-            settle(cx);
-        };
-
-        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        assert_eq!(notice_of(&workspace, cx, "b").as_deref(), Some(CHECKING));
-        activate_by_id(&workspace, cx, "a");
-        answer(&workspace, cx, posted);
-        assert_eq!(notice_of(&workspace, cx, "b"), None);
-        assert_eq!(
-            notice_of(&workspace, cx, "a").as_deref(),
-            Some("Up to date.")
-        );
-
-        let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        workspace.update(cx, |workspace, cx| {
-            workspace.note("Something else.".into(), cx)
-        });
-        activate_by_id(&workspace, cx, "b");
-        answer(&workspace, cx, posted);
-        assert_eq!(
-            notice_of(&workspace, cx, "a").as_deref(),
-            Some("Something else.")
-        );
-        assert_eq!(
-            notice_of(&workspace, cx, "b").as_deref(),
-            Some("Up to date.")
-        );
         quit(workspace, cx);
     });
 }
@@ -26088,29 +23062,6 @@ fn a_quit_with_no_window_to_take_it_asks_first(cx: &mut TestAppContext) {
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), Some("quit"));
         assert!(in_transaction(&workspace, cx), "nothing was ended");
-        quit(workspace, cx);
-    });
-}
-
-/// A restart ends every session as a quit does, so it asks the same question,
-/// and Cancel forgets it: a Quit after that quits rather than restarts.
-#[gpui::test]
-fn a_restart_asks_first_while_a_transaction_is_open(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_a_writable_t(cx);
-        manual_with_open_transaction(&workspace, cx, "INSERT INTO t VALUES (1)");
-        workspace.update(cx, |workspace, cx| {
-            workspace.leave(super::Leaving::Restart(None), cx)
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("quit"));
-        assert!(in_transaction(&workspace, cx), "nothing was ended");
-        cx.simulate_keystrokes("escape");
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), None);
-        workspace.read_with(cx, |workspace, _| {
-            assert!(matches!(workspace.leaving, super::Leaving::Quit));
-        });
         quit(workspace, cx);
     });
 }
@@ -26730,7 +23681,7 @@ fn test_connection_runs_the_startup_script(cx: &mut TestAppContext) {
             settle(cx);
             workspace.read_with(cx, |workspace, _| {
                 match workspace.form.as_ref().and_then(|form| form.test.as_ref()) {
-                    Some(ConnectionTest::Passed(_)) => None,
+                    Some(ConnectionTest::Passed) => None,
                     Some(ConnectionTest::Failed(message)) => Some(message.clone()),
                     _ => panic!("the test did not finish"),
                 }
@@ -27130,7 +24081,7 @@ fn a_mode_lowered_while_connecting_regates_the_script(cx: &mut TestAppContext) {
             workspace.begin_connect(0, cx);
             assert!(matches!(
                 workspace.profiles[0].state,
-                ProfileState::Connecting { .. }
+                ProfileState::Connecting
             ));
             workspace.set_mode(Mode::ReadWrite, cx);
         });
@@ -27631,7 +24582,7 @@ fn state_of(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: &str)
             .state
         {
             ProfileState::Idle => "idle",
-            ProfileState::Connecting { .. } => "connecting",
+            ProfileState::Connecting => "connecting",
             ProfileState::Connected(_) => "connected",
             ProfileState::Failed(_) => "failed",
         }
@@ -27816,7 +24767,7 @@ fn a_front_profile_that_went_idle_reconnects_on_run(cx: &mut TestAppContext) {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.run_query(&crate::RunQuery, window, cx);
             let profile = workspace.profile().expect("in front");
-            assert!(matches!(profile.state, ProfileState::Connecting { .. }));
+            assert!(matches!(profile.state, ProfileState::Connecting));
             let tab = profile.session.active_query_tab().expect("a query tab").id;
             assert_eq!(
                 workspace.runs_on_connect,
@@ -27867,44 +24818,6 @@ fn gone_idle_again(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     });
     settle(cx);
     assert_eq!(state_of(workspace, cx, "orders"), "idle");
-}
-
-#[gpui::test]
-fn the_idle_close_and_a_disconnect_let_the_users_tabs_session_go(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = closing_after_a_minute(cx, "");
-        // The tab's side session, opened as its first read opens it.
-        let open_side = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            workspace.update_in(cx, |workspace, window, cx| {
-                let tab = users_tab_on(workspace, window, cx);
-                let profile = workspace.profile().expect("in front");
-                let connection = profile.connection().expect("connected");
-                let side = profile
-                    .session
-                    .objects
-                    .iter()
-                    .find_map(|object| match &object.body {
-                        ObjectBody::Users { side, .. } if object.id == tab => Some(side.clone()),
-                        _ => None,
-                    })
-                    .expect("the tab is there");
-                side.read(&connection, profile.generation, |_| Ok(()))
-                    .unwrap();
-                assert!(side.is_open());
-                side
-            })
-        };
-
-        let side = open_side(&workspace, cx);
-        gone_idle_again(&workspace, cx);
-        assert!(!side.is_open(), "the idle close lets it go");
-
-        connect_profile(&workspace, cx, "orders");
-        let side = open_side(&workspace, cx);
-        disconnect(cx);
-        assert!(!side.is_open(), "a disconnect lets it go");
-        quit(workspace, cx);
-    });
 }
 
 #[gpui::test]
@@ -28036,7 +24949,7 @@ fn a_relation_visited_on_an_idle_profile_reconnects_first(cx: &mut TestAppContex
             workspace.load_relation(id, cx);
             assert!(matches!(
                 workspace.profile().map(|profile| &profile.state),
-                Some(ProfileState::Connecting { .. })
+                Some(ProfileState::Connecting)
             ));
         });
         settle(cx);
@@ -28927,20 +25840,11 @@ fn the_export_questions_buttons_sit_inside_its_card(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[derive(Clone, Copy, Debug)]
-enum SsmCleanupScenario {
-    FailedConnect,
-    FailedFormTest,
-    ClosedFormTest,
-    Reconnect,
-    Disconnect,
-}
-
 // Opt in only for lifecycle tests that must act while a real process is running.
 thread_local! {
     pub(super) static THREADED_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
 pub(super) fn threaded_work<T: Send + 'static>(
     executor: &gpui::BackgroundExecutor,
     work: impl FnOnce() -> T + Send + 'static,
@@ -28959,387 +25863,6 @@ pub(super) fn threaded_work<T: Send + 'static>(
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("test worker panicked"),
     }))
-}
-
-// These tests run only disposable shell tools: no AWS credentials or network.
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-fn ssm_cleanup_lifecycle(cx: &mut TestAppContext, scenario: SsmCleanupScenario) {
-    use std::os::unix::fs::PermissionsExt;
-    struct ThreadedBlocking;
-    impl ThreadedBlocking {
-        fn new() -> Self {
-            THREADED_BLOCKING.set(true);
-            Self
-        }
-    }
-    impl Drop for ThreadedBlocking {
-        fn drop(&mut self) {
-            THREADED_BLOCKING.set(false);
-        }
-    }
-    // Left alone, CI's live job would open a real connection from `PG*`
-    // before the fake tools are in place.
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        cx.executor().allow_parking();
-        let _threaded = ThreadedBlocking::new();
-        let root = store::dbdelve_directory().unwrap().join("fake-ssm");
-        std::fs::create_dir_all(&root).unwrap();
-        let aws = root.join("aws");
-        let plugin = root.join("session-manager-plugin");
-        let started = root.join("started");
-        let release = root.join("release-cleanup");
-        let terminated = root.join("terminated");
-        let opening = matches!(
-            scenario,
-            SsmCleanupScenario::ClosedFormTest
-                | SsmCleanupScenario::Reconnect
-                | SsmCleanupScenario::Disconnect
-        );
-        let startup = if opening {
-            "while :; do sleep 1; done"
-        } else {
-            "exit 1"
-        };
-        std::fs::write(&aws, format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo aws-cli/2.0.0; exit; fi\nif [ \"$2\" = terminate-session ]; then echo \"$3 $4\" >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 1; fi\necho 'Starting session with SessionId: lifecycle-session'\ntouch '{}'\n{startup}\n",
-            terminated.display().to_string().replace('\'', "'\\''"),
-            release.display().to_string().replace('\'', "'\\''"),
-            started.display().to_string().replace('\'', "'\\''"),
-        )).unwrap();
-        std::fs::write(&plugin, "#!/bin/sh\necho 1.2.3.4\n").unwrap();
-        for tool in [&aws, &plugin] {
-            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let config = ConnectionConfig::Postgres(crate::db::PostgresConfig {
-            server: crate::db::ServerConfig {
-                host: "never-contacted.example.test".into(),
-                user: "reader".into(),
-                password: "fake".into(),
-                ssm: Some(crate::db::SsmTunnel {
-                    target: "i-0123456789abcdef0".into(),
-                    aws_cli: Some(aws),
-                    session_manager_plugin: Some(plugin),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let form_test = matches!(
-            scenario,
-            SsmCleanupScenario::FailedFormTest | SsmCleanupScenario::ClosedFormTest
-        );
-        let original = workspace.update_in(cx, |workspace, window, cx| {
-            let index = workspace.active.unwrap();
-            let original = workspace.profiles[index].config.clone();
-            if form_test {
-                workspace.form = Some(ConnectionForm::new(Some(&config), window, cx));
-                workspace.test_connection(&gpui::ClickEvent::default(), window, cx);
-            } else {
-                workspace.profiles[index].config = config;
-                workspace.begin_connect(index, cx);
-            }
-            cx.notify();
-            original
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !started.exists() {
-            // Drain one task at a time: run_until_parked waits for the deliberately
-            // running connect job, preventing the test from cancelling it.
-            cx.executor().tick();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fake CLI did not start"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        workspace.update_in(cx, |workspace, window, cx| {
-            if opening {
-                if form_test {
-                    assert!(matches!(
-                        workspace.form.as_ref().unwrap().test,
-                        Some(crate::connection_form::ConnectionTest::Running(..))
-                    ));
-                } else {
-                    assert!(matches!(
-                        workspace.profile().unwrap().state,
-                        ProfileState::Connecting { .. }
-                    ));
-                }
-            }
-            match scenario {
-                SsmCleanupScenario::ClosedFormTest => {
-                    workspace.form = None;
-                }
-                SsmCleanupScenario::Reconnect => {
-                    let index = workspace.active.unwrap();
-                    workspace.profiles[index].config = original;
-                    workspace.reconnect(index, cx);
-                }
-                SsmCleanupScenario::Disconnect => workspace.disconnect(&Disconnect, window, cx),
-                SsmCleanupScenario::FailedConnect | SsmCleanupScenario::FailedFormTest => {}
-            }
-            cx.notify();
-        });
-        std::fs::write(release, "").unwrap();
-        loop {
-            cx.executor().tick();
-            if workspace.read_with(cx, |workspace, _| !workspace.cleanup_notices().is_empty()) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "cleanup notice missing for {scenario:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices().len(), 1);
-            assert_eq!(
-                workspace.cleanup_notices()[0].session.as_deref(),
-                Some("lifecycle-session")
-            );
-        });
-        // A later disconnect must not subscribe again or repeat the notice.
-        if workspace.read_with(cx, |workspace, _| workspace.active.is_some()) {
-            disconnect(cx);
-            settle(cx);
-        }
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices().len(), 1)
-        });
-        // The fake fails every termination alike, so only this proves the
-        // notice is about the session that was actually asked to end.
-        assert_eq!(
-            std::fs::read_to_string(&terminated).unwrap(),
-            "--session-id lifecycle-session\n"
-        );
-        quit(workspace, cx);
-    });
-}
-
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[gpui::test]
-fn ssm_cleanup_after_failed_connect(cx: &mut TestAppContext) {
-    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::FailedConnect);
-}
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[gpui::test]
-fn ssm_cleanup_after_failed_form_test(cx: &mut TestAppContext) {
-    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::FailedFormTest);
-}
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[gpui::test]
-fn ssm_cleanup_after_closed_form_test(cx: &mut TestAppContext) {
-    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::ClosedFormTest);
-}
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[gpui::test]
-fn ssm_cleanup_after_reconnect(cx: &mut TestAppContext) {
-    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::Reconnect);
-}
-#[cfg(all(unix, any(target_os = "macos", target_env = "gnu")))]
-#[gpui::test]
-fn ssm_cleanup_after_disconnect(cx: &mut TestAppContext) {
-    ssm_cleanup_lifecycle(cx, SsmCleanupScenario::Disconnect);
-}
-
-#[gpui::test]
-fn ssm_cleanup_survives_cancelling_a_running_form_test(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.observe_ssm_cleanup(&attempt, cx);
-            let mut form = ConnectionForm::new(None, window, cx);
-            let task = cx.spawn(async move |_, _| std::future::pending::<()>().await);
-            form.test = Some(crate::connection_form::ConnectionTest::Running(
-                task,
-                attempt.guard(),
-            ));
-            workspace.form = Some(form);
-        });
-        workspace.update(cx, |workspace, _| workspace.form = None);
-        assert!(attempt.is_cancelled());
-        attempt.report_cleanup(cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            None,
-        ));
-        settle(cx);
-        workspace.read_with(cx, |workspace, _| {
-            assert_eq!(workspace.cleanup_notices().len(), 1);
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_retry_press_held_while_the_notice_moves_on_does_not_retry_the_next(cx: &mut TestAppContext) {
-    use crate::db::ssm::cleanup::{Manager, Outcome, Phase};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    // This fixture needs the welcome surface, independent of the runner's PG* settings.
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let manager = Manager::with_runner(
-            move |_: &crate::db::ssm::CleanupResult| {
-                count.fetch_add(1, Ordering::SeqCst);
-                Outcome::Confirmed
-            },
-            [std::time::Duration::from_secs(60); 3],
-        );
-        cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
-        let (workspace, cx) = launch(cx);
-        for session in ["a", "b"] {
-            manager.add(cleanup_result(Outcome::PermissionDenied, Some(session)));
-        }
-        settle(cx);
-        let retry = cx.debug_bounds("cleanup-retry").unwrap().center();
-        cx.simulate_mouse_down(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
-        // Another window dismisses A, and this one draws B under the press.
-        manager.dismiss(0);
-        settle(cx);
-        cx.simulate_mouse_up(retry, gpui::MouseButton::Left, gpui::Modifiers::default());
-        settle(cx);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(manager.records()[1].phase, Phase::Paused);
-        // A press and release on B is B's Retry.
-        click_selector(cx, "cleanup-retry");
-        drive_until(cx, |_| manager.records()[1].phase == Phase::Confirmed);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_retry_dismiss_reopen_and_confirm_from_shared_state(cx: &mut TestAppContext) {
-    use crate::db::ssm::{
-        CleanupResult,
-        cleanup::{Manager, Outcome, Phase},
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    // This fixture needs the welcome surface, independent of the runner's PG* settings.
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let manager = Manager::with_runner(
-            move |result: &CleanupResult| {
-                assert_eq!(result.profile.as_deref(), Some("original"));
-                assert_eq!(result.session.as_deref(), Some("test-session"));
-                count.fetch_add(1, Ordering::SeqCst);
-                Outcome::Confirmed
-            },
-            [std::time::Duration::from_secs(60); 3],
-        );
-        cx.update(|cx| cx.set_global(super::cleanup::SharedCleanup(manager.clone())));
-        let (workspace, cx) = launch(cx);
-        workspace.read_with(cx, |w, _| {
-            assert!(w.form.is_none() && w.profiles.is_empty(), "welcome fixture");
-        });
-        manager.add(ssm_cleanup_result(
-            Outcome::AuthenticationRequired,
-            Some("test-session".into()),
-            Some("original".into()),
-            None,
-        ));
-        settle(cx);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        click_selector(cx, "cleanup-dismiss-0");
-        // Rebuild the dispatch path after focus returns from the dismissed button.
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        settle(cx);
-        assert!(manager.records()[0].dismissed);
-        let pending = cx.debug_bounds("cleanup-pending").unwrap();
-        assert!(
-            pending.size.width < gpui::px(400.),
-            "pending entry should be compact"
-        );
-        show_pending_cleanup_from_palette(&workspace, cx);
-        assert!(!manager.records()[0].dismissed);
-        click_selector(cx, "cleanup-retry");
-        drive_until(cx, |_| manager.records()[0].phase == Phase::Confirmed);
-        settle(cx);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // The same control stays mounted but cannot start another attempt after success.
-        click_selector(cx, "cleanup-retry");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
-        manager.add(ssm_cleanup_result(
-            Outcome::PermissionDenied,
-            Some("pending-session".into()),
-            Some("pending".into()),
-            None,
-        ));
-        manager.dismiss(1);
-        settle(cx);
-        show_pending_cleanup_from_palette(&workspace, cx);
-        assert!(
-            cx.debug_bounds("cleanup-profile: Configured profile: pending")
-                .is_some(),
-            "pending work takes precedence over the earlier confirmation"
-        );
-        cx.simulate_keystrokes("secondary-shift-p");
-        settle(cx);
-        assert!(
-            palette_mode(&workspace, cx).is_some(),
-            "keyboard dispatch remains available"
-        );
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_reopens_from_the_keyboard_during_row_import(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let file = store::dbdelve_directory().unwrap().join("birds.csv");
-        std::fs::write(&file, "name\nwren\n").unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::MissingId,
-                None,
-            ));
-            w.cleanup.dismiss(0);
-            w.open_import_file(
-                front_id(w),
-                None,
-                "main".into(),
-                "birds".into(),
-                file,
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        show_pending_cleanup_from_palette(&workspace, cx);
-        workspace.read_with(cx, |w, _| assert!(!w.cleanup.records()[0].dismissed));
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        for font in [13., 17.] {
-            workspace.update(cx, |w, cx| {
-                w.set_font_size(super::FontSlot::Chrome, font, cx)
-            });
-            settle(cx);
-            click_selector(cx, "cleanup-dismiss-0");
-            workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
-            assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-            click_selector(cx, "cleanup-pending");
-            workspace.read_with(cx, |w, _| assert!(!w.cleanup.records()[0].dismissed));
-            assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        }
-        quit(workspace, cx);
-    });
 }
 
 #[gpui::test]
@@ -29401,39 +25924,6 @@ fn the_export_status_shows_while_exporting_and_a_click_cancels_it(cx: &mut TestA
             cx.debug_bounds("status-notice").is_some(),
             "the earlier notice shows again once the export ends"
         );
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn the_titlebar_waits_on_a_dialog_while_the_cleanup_notice_does_not(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let file = store::dbdelve_directory().unwrap().join("birds.csv");
-        std::fs::write(&file, "name\nwren\n").unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                None,
-            ));
-            w.open_import_file(
-                front_id(w),
-                None,
-                "main".into(),
-                "birds".into(),
-                file,
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        let hidden = workspace.read_with(cx, |w, _| w.sidebar_hidden);
-        click_selector(cx, "toggle-sidebar");
-        workspace.read_with(cx, |w, _| assert_eq!(w.sidebar_hidden, hidden));
-        click_selector(cx, "cleanup-dismiss-0");
-        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
         quit(workspace, cx);
     });
 }
@@ -29530,428 +26020,6 @@ fn a_cancelled_export_of_every_row_leaves_no_file(cx: &mut TestAppContext) {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "the export left {left:?} behind");
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn tab_reaches_the_cleanup_notice_from_the_row_import(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let file = store::dbdelve_directory().unwrap().join("birds.csv");
-        std::fs::write(&file, "name\nwren\n").unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                Some("tabbed"),
-            ));
-            w.open_import_file(
-                front_id(w),
-                None,
-                "main".into(),
-                "birds".into(),
-                file,
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        // Where each `tab` lands: in the notice, in the dialog, or (never)
-        // in the preview grid or the SQL behind their own `tab`.
-        let step = |keys: &str, cx: &mut VisualTestContext| {
-            cx.simulate_keystrokes(keys);
-            settle(cx);
-            cx.update(|window, cx| {
-                let w = workspace.read(cx);
-                let dialog = w.profile().unwrap().session.import_rows.as_ref().unwrap();
-                assert!(!dialog.preview.focus_handle(cx).contains_focused(window, cx));
-                assert!(!dialog.sql.focus_handle(cx).contains_focused(window, cx));
-                if w.cleanup_focus.contains_focused(window, cx) {
-                    "notice"
-                } else {
-                    assert!(
-                        w.dialog_focus.contains_focused(window, cx),
-                        "focus left both"
-                    );
-                    "dialog"
-                }
-            })
-        };
-        let mut reached = false;
-        for _ in 0..40 {
-            if step("tab", cx) == "notice" {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "tab never reached the cleanup notice");
-        // A render does not take it back into the dialog.
-        settle(cx);
-        cx.update(|window, cx| {
-            assert!(
-                workspace
-                    .read(cx)
-                    .cleanup_focus
-                    .contains_focused(window, cx)
-            )
-        });
-        // Tab goes on through the notice and back into the dialog, and
-        // shift-tab comes back to the notice.
-        let mut back = false;
-        for _ in 0..10 {
-            if step("tab", cx) == "dialog" {
-                back = true;
-                break;
-            }
-        }
-        assert!(back, "tab never left the notice");
-        assert_eq!(step("shift-tab", cx), "notice");
-        assert_eq!(front_dialog(&workspace, cx), Some("import-rows"));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_delivery_survives_originating_workspace_release(cx: &mut TestAppContext) {
-    use crate::db::ssm::cleanup::Outcome;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        let other = cx.update(|window, cx| cx.new(|cx| Workspace::new(Vec::new(), window, cx)));
-        let weak = other.downgrade();
-        other.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
-        drop(other);
-        settle(cx);
-        assert!(weak.upgrade().is_none(), "originating workspace released");
-        attempt.report_cleanup(cleanup_result(Outcome::MissingId, None));
-        settle(cx);
-        workspace.read_with(cx, |w, _| {
-            assert_eq!(w.pending_cleanup_count(), 1);
-            assert_eq!(w.cleanup_notices()[0].outcome, Outcome::MissingId);
-        });
-        assert!(cx.debug_bounds("cleanup-dismiss-0").is_some());
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_notice_actions_fit_large_fonts_and_wrapped_metadata(cx: &mut TestAppContext) {
-    use crate::db::ssm::cleanup::Outcome;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        workspace.update(cx, |w, _| {
-            w.cleanup.add(ssm_cleanup_result(
-                Outcome::PermissionDenied,
-                Some(format!("{}-123", "long-session-".repeat(8))),
-                Some("long profile with spaces ".repeat(12)),
-                Some("ap-northeast-1".into()),
-            ))
-        });
-        for font in [13., 17.] {
-            workspace.update(cx, |w, cx| {
-                w.set_font_size(super::FontSlot::Chrome, font, cx)
-            });
-            for width in [480., 1200.] {
-                cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1600.)));
-                settle(cx);
-                let status = cx.debug_bounds("cleanup-status").unwrap();
-                let progress = cx.debug_bounds("cleanup-progress").unwrap();
-                assert!(progress.top() >= status.bottom());
-                for selector in [
-                    "cleanup-copy-0",
-                    "cleanup-retry",
-                    "cleanup-stop",
-                    "cleanup-dismiss-0",
-                ] {
-                    let bounds = cx.debug_bounds(selector).unwrap();
-                    assert!(
-                        bounds.left() >= gpui::px(0.) && bounds.right() <= gpui::px(width),
-                        "{selector} at {font}/{width}: {bounds:?}"
-                    );
-                    assert!(bounds.top() >= progress.bottom());
-                    assert!(bounds.size.height >= gpui::px(font));
-                }
-            }
-        }
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_observer_does_not_keep_early_failed_attempt_alive(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        let attempt = crate::db::ConnectAttempt::default();
-        // As a connect's config holds it until validation or a missing tool
-        // fails before a Tunnel exists to report cleanup.
-        let config = crate::db::ssm::SsmTunnel {
-            attempt: Some(attempt.clone()),
-            ..Default::default()
-        };
-        workspace.update(cx, |w, cx| w.observe_ssm_cleanup(&attempt, cx));
-        settle(cx);
-        let mut probe = std::pin::pin!(attempt.observe_cleanup());
-        drop(config);
-        drop(attempt);
-        // The watch closes only once every handle on the attempt is gone, so
-        // a closed watch, not a quiet one, proves the observer holds none.
-        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
-        assert_eq!(
-            std::future::Future::poll(probe.as_mut(), &mut poll),
-            std::task::Poll::Ready(None)
-        );
-        settle(cx);
-        assert_eq!(workspace.read_with(cx, |w, _| w.pending_cleanup_count()), 0);
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_the_connection_form(cx: &mut TestAppContext) {
-    use crate::db::ssm::cleanup::Outcome;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx)
-            })
-        });
-        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        // No session ID, so nothing can be retried: Enter on Retry must not
-        // reach the AWS CLI on the machine running the tests.
-        for _ in 0..3 {
-            manager.add(cleanup_result(Outcome::Unconfirmed, None));
-        }
-        settle(cx);
-        let (host, lead) = cx.update(|_, cx| {
-            let form = workspace.read(cx).form.as_ref().unwrap();
-            (form.host.clone(), form.lead_field())
-        });
-        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
-        settle(cx);
-        // A click never moves focus, so the field being typed in keeps it.
-        click_selector(cx, "cleanup-dismiss-0");
-        assert!(manager.records()[0].dismissed);
-        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
-        // Once Tab has put it in the notice, Dismiss hands it back to the form
-        // however it is pressed: clicked, or with `enter` from the keyboard.
-        let in_notice = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                workspace
-                    .read(cx)
-                    .cleanup_focus
-                    .contains_focused(window, cx)
-            })
-        };
-        for record in [1, 2] {
-            let mut tabs = 0;
-            while !in_notice(cx) {
-                assert!(tabs < 60, "tab never reached the cleanup notice");
-                press(cx, "tab");
-                tabs += 1;
-            }
-            if record == 1 {
-                click_selector(cx, "cleanup-dismiss-0");
-            } else {
-                // Retry and Stop come first, disabled; only Dismiss ends the record.
-                let mut stops = 0;
-                while !manager.records()[record].dismissed {
-                    assert!(stops < 4, "enter never reached Dismiss");
-                    assert!(in_notice(cx), "tab left the notice before Dismiss");
-                    press(cx, "enter");
-                    if !manager.records()[record].dismissed {
-                        press(cx, "tab");
-                    }
-                    stops += 1;
-                }
-            }
-            assert!(manager.records()[record].dismissed);
-            cx.update(|window, cx| assert!(lead.focus_handle(cx).is_focused(window)));
-        }
-        cx.simulate_input("x");
-        cx.update(|_, cx| assert_eq!(lead.read(cx).value(), "x"));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn reopening_cleanup_with_a_click_leaves_the_keyboard_in_the_form_field(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        cx.update(|window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.new_connection_in(None, window, cx)
-            })
-        });
-        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        manager.add(cleanup_result(
-            crate::db::ssm::cleanup::Outcome::Unconfirmed,
-            None,
-        ));
-        manager.dismiss(0);
-        settle(cx);
-        let host = cx.update(|_, cx| workspace.read(cx).form.as_ref().unwrap().host.clone());
-        cx.update(|window, cx| host.focus_handle(cx).focus(window, cx));
-        settle(cx);
-        click_selector(cx, "cleanup-pending");
-        assert!(!manager.records()[0].dismissed, "the notice reopened");
-        cx.update(|window, cx| assert!(host.focus_handle(cx).is_focused(window)));
-        let before = cx.update(|_, cx| host.read(cx).value().to_string());
-        cx.simulate_input("x");
-        cx.update(|_, cx| {
-            assert_ne!(
-                host.read(cx).value().as_ref(),
-                before,
-                "typing reached the field"
-            )
-        });
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn dismissing_a_cleanup_notice_leaves_the_keyboard_in_a_dialog_field(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(cx, "create table birds (name text);");
-        let file = store::dbdelve_directory().unwrap().join("birds.csv");
-        std::fs::write(&file, "name\nwren\n").unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.cleanup.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                None,
-            ));
-            w.open_import_file(
-                front_id(w),
-                None,
-                "main".into(),
-                "birds".into(),
-                file,
-                window,
-                cx,
-            );
-        });
-        settle(cx);
-        let skip_lines = workspace.read_with(cx, |workspace, _| {
-            let dialog = workspace.profile().unwrap().session.import_rows.as_ref();
-            dialog.unwrap().inputs.skip_lines.clone()
-        });
-        cx.update(|window, cx| skip_lines.focus_handle(cx).focus(window, cx));
-        settle(cx);
-        click_selector(cx, "cleanup-dismiss-0");
-        workspace.read_with(cx, |w, _| assert!(w.cleanup.records()[0].dismissed));
-        cx.update(|window, cx| assert!(skip_lines.focus_handle(cx).is_focused(window)));
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn a_dismissal_in_another_window_hands_this_one_its_keyboard_back(cx: &mut TestAppContext) {
-    // This fixture needs the welcome surface, independent of the runner's PG* settings.
-    crate::IGNORE_ENVIRONMENT.set(true);
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        for session in ["a", "b"] {
-            manager.add(cleanup_result(
-                crate::db::ssm::cleanup::Outcome::Unconfirmed,
-                Some(session),
-            ));
-        }
-        settle(cx);
-        let in_notice = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                workspace
-                    .read(cx)
-                    .cleanup_focus
-                    .contains_focused(window, cx)
-            })
-        };
-        for _ in 0..40 {
-            if in_notice(cx) {
-                break;
-            }
-            cx.update(|window, cx| window.focus_next(cx));
-            settle(cx);
-        }
-        assert!(in_notice(cx), "the keyboard never reached the notice");
-        // Another window dismisses the record whose button holds the keyboard.
-        // A real frame runs its callbacks before it draws, while the test
-        // platform draws first, so run them here before the draw.
-        cx.update(|window, cx| {
-            manager.dismiss(0);
-            workspace.update(cx, |w, cx| w.redraw_cleanup(window, cx));
-            window.simulate_next_frame(cx);
-        });
-        settle(cx);
-        cx.update(|window, cx| {
-            assert!(
-                workspace.read(cx).focus.contains_focused(window, cx),
-                "the keyboard went with the unmounted button"
-            )
-        });
-        cx.simulate_keystrokes("secondary-shift-p");
-        settle(cx);
-        assert!(
-            palette_mode(&workspace, cx).is_some(),
-            "bindings still dispatch"
-        );
-        quit(workspace, cx);
-    });
-}
-
-#[gpui::test]
-fn ssm_cleanup_stale_dismiss_does_not_hide_the_next_record(cx: &mut TestAppContext) {
-    use crate::db::ssm::cleanup::Outcome;
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch(cx);
-        let manager = workspace.read_with(cx, |w, _| w.cleanup.clone());
-        for session in ["a", "b"] {
-            manager.add(cleanup_result(Outcome::Unconfirmed, Some(session)));
-        }
-        settle(cx);
-        let dismiss = cx.debug_bounds("cleanup-dismiss-0").unwrap();
-        // Another window dismissed A, but this window still displays its old button.
-        let changes = cx.update(|window, cx| {
-            use gpui::InputEvent;
-            manager.dismiss(0);
-            // Subscribed after the direct dismissal, so a change seen below
-            // can only be the click's own.
-            let changes = manager.subscribe();
-            // Dispatch against the rendered frame before processing the shared-state
-            // notification, exactly the stale-window interval under test.
-            window.dispatch_event(
-                gpui::MouseDownEvent {
-                    position: dismiss.center(),
-                    modifiers: gpui::Modifiers::default(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                gpui::MouseUpEvent {
-                    position: dismiss.center(),
-                    modifiers: gpui::Modifiers::default(),
-                    button: gpui::MouseButton::Left,
-                    click_count: 1,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            changes
-        });
-        settle(cx);
-        // Dismissing an already dismissed record still notifies: without this,
-        // a click that never reached the button would pass as well.
-        assert!(
-            changes.has_changed().unwrap(),
-            "the click never reached Dismiss"
-        );
-        assert!(manager.records()[0].dismissed);
-        assert!(!manager.records()[1].dismissed);
         quit(workspace, cx);
     });
 }

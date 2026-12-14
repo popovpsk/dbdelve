@@ -222,9 +222,6 @@ impl Workspace {
                 .any(|tab| session.running(Tab::Object(tab.id)))
             || self.running_import_into(&profile.id).is_some()
             || session.exporting.is_some()
-            || (session.apply_review.as_ref())
-                .and_then(|review| review.grants.as_ref())
-                .is_some_and(|run| run.running.is_some())
             || unapplied_edits_of(profile, cx).is_some()
     }
 

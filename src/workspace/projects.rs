@@ -200,11 +200,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Nothing is named while the import is asking which project it joins,
-        // and the welcome surface's field below is not the palette's to stop.
-        if self.pending_import.is_some() {
-            return;
-        }
         if self.profile().is_some() {
             self.open_palette(PaletteMode::NameProject(None), window, cx);
             return;

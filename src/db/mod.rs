@@ -25,42 +25,31 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
-mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 mod include;
 mod mssql;
-pub(crate) mod odbc_string;
 mod password_command;
-pub(crate) mod plugin;
 mod postgres;
 mod properties;
 pub(crate) mod proxy;
 mod redis;
 mod rewrites;
-pub mod roles;
 mod spec;
 mod sqlite;
 mod ssh;
-pub(crate) mod ssm;
-mod tunnel;
-pub use ssm::helper as ssm_helper;
-pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
 mod target;
+mod tunnel;
 
 pub use builtins::{Builtin, BuiltinKind};
 #[cfg(test)]
 pub(crate) use clickhouse::mock as clickhouse_mock;
-pub use external::ExternalConfig;
-#[cfg(test)]
-pub(crate) use external::echo;
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
 pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
 pub use password_command::{PasswordCommand, loggable_error};
-pub use plugin::Plugin;
 pub use properties::{Properties, Property};
 #[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
@@ -80,7 +69,7 @@ pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
     UnreadableFloor,
 };
-pub use target::{Driver, Levels, Target, cancel_cost, is_cancel};
+pub use target::{Levels, Target, cancel_cost, is_cancel};
 
 /// One run's claim on Cancel: [`Connection::query`] runs under it, and
 /// [`Connection::cancel`] stops only what ran under it.
@@ -335,9 +324,6 @@ pub enum Engine {
     ClickHouse,
     SqlServer,
     Redis,
-    /// SQL with no dialect of its own, reached through a plugin. No built-in
-    /// driver: nothing in DBDelve opens a connection to it.
-    Generic,
 }
 
 /// The shape of a connection's details. The form draws one of these and never
@@ -348,9 +334,6 @@ pub enum Fields {
     Server,
     /// A path and nothing else.
     File,
-    /// A plugin driver's own connection string, a user and a password: the
-    /// address is in the string, in keys only the driver knows.
-    ConnectionString,
 }
 
 /// What a query buffer is written in: what the editor highlights it as, what
@@ -427,10 +410,6 @@ impl ExplainMode {
     }
 }
 
-/// Why a profile cannot be made for `Engine::Generic` from anything but a plugin.
-pub(crate) const GENERIC_REFUSAL: &str =
-    "Generic SQL has no driver of its own; connect through ODBC.";
-
 impl Engine {
     /// Everything that sets this engine apart, as data.
     pub fn spec(self) -> &'static EngineSpec {
@@ -440,23 +419,7 @@ impl Engine {
             Self::ClickHouse => &spec::CLICKHOUSE,
             Self::SqlServer => &spec::SQL_SERVER,
             Self::Redis => &spec::REDIS,
-            Self::Generic => &spec::GENERIC,
         }
-    }
-
-    /// Whether DBDelve opens connections to this engine itself, which the
-    /// pickers that make a profile list it by.
-    pub fn has_built_in_driver(self) -> bool {
-        self.spec().built_in_driver
-    }
-
-    /// Whether a plugin driver may carry this dialect: SQL whose Read-only
-    /// hold, where it has one, is a statement the plugin can run on its one
-    /// session. ClickHouse's hold rides on each request, which nothing a
-    /// plugin is sent can carry, so offering it would hold nothing.
-    pub fn speaks_through_plugins(self) -> bool {
-        self.syntax() == Syntax::Sql
-            && self.spec().sql.read_only_session != ReadOnlySession::PerRequest
     }
 
     /// The engine's brand logo.
@@ -470,13 +433,12 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Postgres,
         Self::Sqlite,
         Self::ClickHouse,
         Self::SqlServer,
         Self::Redis,
-        Self::Generic,
     ];
 
     pub fn label(self) -> &'static str {
@@ -510,20 +472,6 @@ impl Engine {
             .find(|(spelling, _)| *spelling == value)
             .map(|(_, engine)| engine)
             .ok_or_else(|| format!("{value} is not a database engine dbdelve speaks."))
-    }
-
-    /// The engine a driver's reported DBMS name (`SQL_DBMS_NAME`) belongs to,
-    /// by prefix and whatever its case. Read only by the connection form's
-    /// dialect suggestion.
-    pub fn from_dbms_name(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|engine| {
-            engine
-                .spec()
-                .dbms_names
-                .iter()
-                .any(|known| name.starts_with(&known.to_ascii_lowercase()))
-        })
     }
 
     /// The engine whose files end in `extension`, whatever its case.
@@ -605,7 +553,7 @@ impl Engine {
     pub fn verifies_applies(self) -> bool {
         match self {
             Self::Sqlite | Self::Postgres | Self::SqlServer => true,
-            Self::ClickHouse | Self::Redis | Self::Generic => false,
+            Self::ClickHouse | Self::Redis => false,
         }
     }
 
@@ -632,9 +580,6 @@ impl Engine {
             // Its spec says `transactions: false`: no statement opens one that
             // a later submission could close, so there is nothing to drive.
             Self::ClickHouse => None,
-            // A plugin's server is not known to read `BEGIN` as opening a
-            // transaction (Db2 has no such statement), so none is driven.
-            Self::Generic => None,
         }
     }
 
@@ -1149,7 +1094,6 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         // A URL has nowhere to say it; the form is where it is set.
         statement_timeout: 0,
         // Same reason: a URL has nowhere to say it either.
-        ssm: None,
         proxy: None,
         ssh: None,
         schema: None,
@@ -1261,7 +1205,6 @@ pub struct ServerConfig {
     /// A local port forward to dial through instead of connecting to `host`
     /// directly. None is the ordinary direct connection.
     pub ssh: Option<SshTunnel>,
-    pub ssm: Option<SsmTunnel>,
     pub proxy: Option<proxy::Proxy>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
@@ -1307,15 +1250,13 @@ pub fn check_time_zone(zone: &str) -> Result<(), String> {
 
 impl ServerConfig {
     pub fn has_tunnel(&self) -> bool {
-        self.ssh.is_some() || self.ssm.is_some() || self.proxy.is_some()
+        self.ssh.is_some() || self.proxy.is_some()
     }
 
     /// What a refusal calls the way in, where [`Self::has_tunnel`].
     pub(super) fn transport(&self) -> &'static str {
         if self.proxy.is_some() {
             "a proxy"
-        } else if self.ssm.is_some() {
-            "an SSM tunnel"
         } else {
             "an SSH tunnel"
         }
@@ -1346,9 +1287,6 @@ pub enum ConnectionConfig {
     ClickHouse(ServerConfig),
     /// `database` is the database's number, blank for 0.
     Redis(ServerConfig),
-    /// Through a plugin driver. Its host, port and database are inside its
-    /// connection string, so it has no [`ServerConfig`].
-    External(ExternalConfig),
 }
 
 impl ConnectionConfig {
@@ -1367,18 +1305,11 @@ impl ConnectionConfig {
             Self::Sqlite { .. } => Engine::Sqlite,
             Self::ClickHouse(_) => Engine::ClickHouse,
             Self::Redis(_) => Engine::Redis,
-            Self::External(external) => external.speaks,
         }
     }
 
     pub fn target(&self) -> Target {
-        match self {
-            Self::External(external) => Target {
-                engine: external.speaks,
-                driver: Driver::Plugin(external.plugin),
-            },
-            _ => Target::built_in(self.engine()),
-        }
+        Target::built_in(self.engine())
     }
 
     /// The server half, for the callers that only have something to say when
@@ -1389,7 +1320,7 @@ impl ConnectionConfig {
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
-            Self::Sqlite { .. } | Self::External(_) => None,
+            Self::Sqlite { .. } => None,
         }
     }
 
@@ -1401,56 +1332,27 @@ impl ConnectionConfig {
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
-            Self::Sqlite { .. } | Self::External(_) => None,
+            Self::Sqlite { .. } => None,
         }
     }
 
     /// The tunnel the profile connects through, where it has one.
     pub fn ssh(&self) -> Option<&SshTunnel> {
-        match self {
-            Self::External(external) => external.ssh.as_ref(),
-            _ => self.server()?.ssh.as_ref(),
-        }
-    }
-
-    pub fn ssm(&self) -> Option<&SsmTunnel> {
-        match self {
-            Self::External(c) => c.ssm.as_ref(),
-            _ => self.server()?.ssm.as_ref(),
-        }
+        self.server()?.ssh.as_ref()
     }
 
     pub fn proxy(&self) -> Option<&proxy::Proxy> {
-        match self {
-            Self::External(external) => external.proxy.as_ref(),
-            _ => self.server()?.proxy.as_ref(),
-        }
+        self.server()?.proxy.as_ref()
     }
 
     pub fn proxy_mut(&mut self) -> Option<&mut proxy::Proxy> {
-        match self {
-            Self::External(external) => external.proxy.as_mut(),
-            _ => self.server_mut()?.proxy.as_mut(),
-        }
-    }
-
-    pub fn set_connect_attempt(&mut self, attempt: ConnectAttempt) {
-        let ssm = match self {
-            Self::External(c) => c.ssm.as_mut(),
-            _ => self.server_mut().and_then(|s| s.ssm.as_mut()),
-        };
-        if let Some(ssm) = ssm {
-            ssm.attempt = Some(attempt);
-        }
+        self.server_mut()?.proxy.as_mut()
     }
 
     /// The same, for the callers that fill its passphrase in from the Keychain
     /// or take it out to save there.
     pub fn ssh_mut(&mut self) -> Option<&mut SshTunnel> {
-        match self {
-            Self::External(external) => external.ssh.as_mut(),
-            _ => self.server_mut()?.ssh.as_mut(),
-        }
+        self.server_mut()?.ssh.as_mut()
     }
 
     /// The command a login runs in place of the Keychain's password.
@@ -1460,19 +1362,13 @@ impl ConnectionConfig {
 
     /// The password the Keychain holds for this profile, where it has one.
     pub fn password(&self) -> Option<&str> {
-        match self {
-            Self::External(external) => Some(&external.password),
-            _ => self.server().map(|server| server.password.as_str()),
-        }
+        self.server().map(|server| server.password.as_str())
     }
 
     /// The same, for the callers that fill it in from the Keychain or take it
     /// out to save there.
     pub fn password_mut(&mut self) -> Option<&mut String> {
-        match self {
-            Self::External(external) => Some(&mut external.password),
-            _ => self.server_mut().map(|server| &mut server.password),
-        }
+        self.server_mut().map(|server| &mut server.password)
     }
 
     /// Move the profile onto another database on the same server.
@@ -1488,7 +1384,7 @@ impl ConnectionConfig {
             Self::Redis(server) => {
                 server.database = name.strip_prefix("db").unwrap_or(&name).to_string();
             }
-            Self::Sqlite { .. } | Self::External(_) => {}
+            Self::Sqlite { .. } => {}
         }
     }
 
@@ -1562,7 +1458,6 @@ impl ConnectionConfig {
                 // A URL has nowhere to say it; the form is where it is set.
                 statement_timeout: 0,
             }),
-            Engine::Generic => Err(GENERIC_REFUSAL.to_string()),
         }
     }
 
@@ -1578,7 +1473,6 @@ impl ConnectionConfig {
             Self::Sqlite {
                 statement_timeout, ..
             } => *statement_timeout,
-            Self::External(external) => external.statement_timeout,
         }
     }
 
@@ -1631,8 +1525,6 @@ impl ConnectionConfig {
         let tunnel = [
             self.ssh()
                 .map(|ssh| format!("ssh {}:{:?}", ssh.host, ssh.port)),
-            self.ssm()
-                .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
             self.proxy()
                 .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port)),
         ];
@@ -1649,9 +1541,6 @@ impl ConnectionConfig {
                 server.user.clone(),
             ],
             Self::Sqlite { path, .. } => vec![path.clone()],
-            Self::External(external) => {
-                vec![external.plugin.id.to_string(), external.connection.clone()]
-            }
         };
         place
             .into_iter()
@@ -1672,26 +1561,12 @@ impl ConnectionConfig {
                 server.endpoint()
             }
             Self::Sqlite { path, .. } => path.clone(),
-            // The string can carry a password of its own, so only a DSN,
-            // which is a name and nothing else, is shown.
-            Self::External(external) if !external.connection.contains('=') => {
-                external.connection.trim().to_string()
-            }
-            Self::External(_) => "an ODBC connection string".to_string(),
         }
     }
 
-    /// Where a connection points, and for one through a plugin what carries it,
-    /// which its logo, one plug for every plugin, cannot say.
+    /// Where a connection points.
     pub fn listed_endpoint(&self) -> String {
-        let target = self.target();
-        match (target.driver, self) {
-            (Driver::BuiltIn, _) => self.endpoint(),
-            (Driver::Plugin(_), Self::External(external)) if !external.connection.contains('=') => {
-                format!("{} · {}", self.endpoint(), target.label())
-            }
-            (Driver::Plugin(_), _) => target.label(),
-        }
+        self.endpoint()
     }
 }
 
@@ -1704,12 +1579,11 @@ pub enum Connection {
     Sqlite(sqlite::Connection),
     ClickHouse(clickhouse::Connection),
     Redis(redis::Connection),
-    External(external::Connection),
 }
 
 impl Connection {
     pub fn open(config: ConnectionConfig) -> Result<Self, DbError> {
-        tunnel::selected(config.ssh(), config.ssm(), config.proxy())?;
+        tunnel::selected(config.ssh(), config.proxy())?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
                 .resolved()
@@ -1726,9 +1600,6 @@ impl Connection {
                 clickhouse::Connection::open(&server).map(Self::ClickHouse)
             }
             ConnectionConfig::Redis(server) => redis::Connection::open(&server).map(Self::Redis),
-            ConnectionConfig::External(external) => {
-                external::Connection::open(&external).map(Self::External)
-            }
         }
     }
 
@@ -1744,7 +1615,6 @@ impl Connection {
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::ClickHouse(connection) => connection.query(sql, cancel, fetch),
             Self::Redis(connection) => connection.query(sql, fetch),
-            Self::External(connection) => connection.query(sql, cancel, fetch),
         }
     }
 
@@ -1900,7 +1770,7 @@ impl Connection {
                 Self::Sqlite(connection) => connection.apply_verified(steps, &proceed),
                 Self::Postgres(connection) => connection.apply_verified(steps, &proceed),
                 Self::SqlServer(connection) => connection.apply_verified(steps, &proceed),
-                Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => unverifiable(),
+                Self::ClickHouse(_) | Self::Redis(_) => unverifiable(),
             }
         })
     }
@@ -1913,11 +1783,6 @@ impl Connection {
         read_only: bool,
     ) -> Result<QueryResult, DbError> {
         let opened = match self {
-            Self::External(_) => {
-                return self.query(sql, cancel, fetch);
-            }
-            // Never joined to the arm above: that would put every statement
-            // of a queue run at once on the session's mutex, one after another.
             Self::ClickHouse(connection) => {
                 return connection.query_alongside(sql, cancel, fetch, read_only);
             }
@@ -1960,41 +1825,6 @@ impl Connection {
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
-            Self::External(connection) => connection.apart().map(Self::External),
-        }
-    }
-
-    /// [`Self::generated`] on a session of its own ([`Self::apart`]), for a
-    /// statement that must not run inside a transaction open on this one: a
-    /// role change, which is the server's and not the database's. It fails
-    /// rather than fall back to this session. Run under a
-    /// [`CancelToken::alongside`], a Cancel stops it there.
-    pub fn generated_apart(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
-        let side = self.apart()?;
-        running_on(cancel, &side, |hold, _| match hold() {
-            true => side.generated(sql, cancel, None, None),
-            false => Err(plain_error("Cancelled before it was sent.".into())),
-        })
-    }
-
-    /// [`Self::generated_apart`] for a batch whose outcome the caller has to
-    /// tell apart: a failure says whether the side session was lost with
-    /// the batch out, when a `COMMIT` may have landed with no answer back,
-    /// rather than rolled back or never sent.
-    pub fn generated_apart_settled(&self, sql: &str, cancel: &CancelToken) -> ApartOutcome {
-        let side = match self.apart() {
-            Ok(side) => side,
-            Err(error) => return ApartOutcome::Failed(error),
-        };
-        let result = running_on(cancel, &side, |hold, _| match hold() {
-            true => side.generated(sql, cancel, None, None).map(|_| true),
-            false => Ok(false),
-        });
-        match result {
-            Ok(true) => ApartOutcome::Applied,
-            Ok(false) => ApartOutcome::Failed(plain_error("Cancelled before it was sent.".into())),
-            Err(error) if side.is_lost() => ApartOutcome::Unknown(error),
-            Err(error) => ApartOutcome::Failed(error),
         }
     }
 
@@ -2023,7 +1853,7 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Sqlite(_) | Self::External(_) => Err(plain_error(
+            Self::Sqlite(_) => Err(plain_error(
                 "This connection has no other database to open a session on.".into(),
             )),
         }
@@ -2081,15 +1911,6 @@ impl Connection {
                     ..Fetch::default()
                 },
             ),
-            Self::External(connection) => connection.generated(
-                sql,
-                cancel,
-                Fetch {
-                    feed,
-                    limit,
-                    ..Fetch::default()
-                },
-            ),
             Self::Postgres(_) | Self::Sqlite(_) => self.query(
                 sql,
                 cancel,
@@ -2109,7 +1930,6 @@ impl Connection {
             Self::Sqlite(connection) => connection.catalog(),
             Self::ClickHouse(connection) => connection.catalog(shown),
             Self::Redis(connection) => connection.catalog(),
-            Self::External(connection) => connection.catalog(),
         }?;
         Ok(shown.narrow_catalog(catalog))
     }
@@ -2127,7 +1947,7 @@ impl Connection {
                 })
             }
             Self::Sqlite(connection) => connection.routines(),
-            Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
+            Self::ClickHouse(_) | Self::Redis(_) => Ok(Catalog::default()),
         }?;
         Ok(shown.narrow_routines(routines))
     }
@@ -2135,11 +1955,9 @@ impl Connection {
     pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
         let sizes = match self {
             Self::Postgres(connection) => connection.sizes(),
-            Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::ClickHouse(_)
-            | Self::Redis(_)
-            | Self::External(_) => Ok(Sizes::new()),
+            Self::SqlServer(_) | Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) => {
+                Ok(Sizes::new())
+            }
         }?;
         Ok(shown.narrow_sizes(sizes))
     }
@@ -2157,7 +1975,6 @@ impl Connection {
             Self::Postgres(connection) => connection.references(schema, relation),
             Self::SqlServer(connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
-            Self::External(connection) => connection.references(schema, relation),
             Self::ClickHouse(_) | Self::Redis(_) => Ok(Vec::new()),
         }
     }
@@ -2168,7 +1985,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases(),
-            Self::Sqlite(_) | Self::External(_) => Ok(Databases::default()),
+            Self::Sqlite(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
         Ok(shown.narrow_databases(databases))
@@ -2177,11 +1994,9 @@ impl Connection {
     pub fn catalog_databases(&self, engine: Engine) -> Result<Databases, DbError> {
         match self {
             Self::ClickHouse(connection) => connection.catalog_databases(),
-            Self::Postgres(_)
-            | Self::SqlServer(_)
-            | Self::Sqlite(_)
-            | Self::Redis(_)
-            | Self::External(_) => self.databases(engine, &Shown::everything()),
+            Self::Postgres(_) | Self::SqlServer(_) | Self::Sqlite(_) | Self::Redis(_) => {
+                self.databases(engine, &Shown::everything())
+            }
         }
     }
 
@@ -2229,7 +2044,6 @@ impl Connection {
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::ClickHouse(connection) => connection.structure(schema, relation),
             Self::Redis(connection) => connection.structure(schema, relation),
-            Self::External(connection) => connection.structure(schema, relation),
         }
     }
 
@@ -2240,8 +2054,7 @@ impl Connection {
                 distinct.push(schema.clone());
             }
         }
-        // Most engines would send `IN ()`, a syntax error, and a plugin would
-        // spend a pending Cancel on a read that sends nothing.
+        // Most engines would send `IN ()`, a syntax error.
         if distinct.is_empty() {
             return Ok(SchemaGraph::default());
         }
@@ -2253,57 +2066,11 @@ impl Connection {
             Self::ClickHouse(_) | Self::Redis(_) => Err(plain_error(
                 "This engine declares no foreign keys to draw.".into(),
             )),
-            Self::External(connection) => connection.schema_graph(schemas),
-        }
-    }
-
-    pub fn roles(&self) -> Result<roles::Roles, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.roles(),
-            _ => Err(plain_error("This connection lists no roles.".into())),
-        }
-    }
-
-    pub fn object_grants(&self, schema: &str, name: &str) -> Result<roles::ObjectGrants, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.object_grants(schema, name),
-            _ => Err(plain_error("This connection lists no grants.".into())),
-        }
-    }
-
-    pub fn role_reach(&self, name: &str) -> Result<roles::Reach, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.role_reach(name),
-            _ => Err(plain_error("This connection lists no grants.".into())),
-        }
-    }
-
-    pub fn role_access(&self, name: &str) -> Result<roles::RoleAccess, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.role_access(name),
-            _ => Err(plain_error("This connection lists no grants.".into())),
-        }
-    }
-
-    pub fn role_grants(&self, name: &str) -> Result<roles::RoleGrants, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.role_grants(name),
-            _ => Err(plain_error("This connection lists no grants.".into())),
-        }
-    }
-
-    pub fn role_reports(&self, roles: &roles::Roles) -> Result<roles::Reports, DbError> {
-        match self {
-            Self::Postgres(connection) => connection.role_reports(roles),
-            _ => Err(plain_error("This connection lists no roles.".into())),
         }
     }
 
     pub fn draws_diagrams(&self, target: Target) -> bool {
-        match self {
-            Self::External(connection) => connection.draws_diagrams(),
-            _ => target.draws_diagrams(),
-        }
+        target.draws_diagrams()
     }
 
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
@@ -2313,9 +2080,6 @@ impl Connection {
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::ClickHouse(connection) => connection.ddl(schema, relation, kind),
             Self::Redis(connection) => connection.ddl(schema, relation),
-            Self::External(_) => Err(plain_error(
-                "Copy DDL is not offered through a plugin driver.".into(),
-            )),
         }
     }
 
@@ -2323,9 +2087,9 @@ impl Connection {
         match self {
             Self::Postgres(connection) => connection.sequence_ddl(schema, name),
             Self::SqlServer(connection) => connection.sequence_ddl(schema, name),
-            Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) | Self::External(_) => Err(
-                plain_error("This connection lists no sequences to show a definition of.".into()),
-            ),
+            Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) => Err(plain_error(
+                "This connection lists no sequences to show a definition of.".into(),
+            )),
         }
     }
 
@@ -2384,7 +2148,7 @@ impl Connection {
     /// a query already returning gigabytes is past the point where stopping the
     /// server helps.
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
-        let stops_alongside = !matches!(self, Self::ClickHouse(_) | Self::External(_));
+        let stops_alongside = !matches!(self, Self::ClickHouse(_));
         if let Some(Some(sent)) = cancel.stop_alongside(|alongside| {
             stops_alongside.then(|| {
                 alongside
@@ -2401,14 +2165,12 @@ impl Connection {
             Self::Sqlite(connection) => connection.cancel(),
             Self::ClickHouse(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
-            Self::External(connection) => connection.cancel(cancel),
         }
     }
 
     pub fn is_lost(&self) -> bool {
         match self {
             Self::Postgres(connection) => connection.is_lost(),
-            Self::External(connection) => connection.is_lost(),
             Self::SqlServer(_) | Self::Sqlite(_) | Self::ClickHouse(_) | Self::Redis(_) => false,
         }
     }
@@ -2418,15 +2180,13 @@ impl Connection {
             Self::Postgres(connection) => connection.ping(idle),
             Self::SqlServer(connection) => connection.ping(idle),
             Self::Redis(connection) => connection.ping(),
-            Self::Sqlite(_) | Self::ClickHouse(_) | Self::External(_) => Ok(()),
+            Self::Sqlite(_) | Self::ClickHouse(_) => Ok(()),
         }
     }
 
     pub fn set_read_only(&self, read_only: bool) -> Result<(), DbError> {
-        match self {
-            Self::ClickHouse(connection) => return connection.set_read_only(read_only),
-            Self::External(connection) => return connection.set_read_only(read_only),
-            _ => {}
+        if let Self::ClickHouse(connection) = self {
+            return connection.set_read_only(read_only);
         }
         let engine = match self {
             Self::Postgres(_) => Engine::Postgres,
@@ -2434,7 +2194,6 @@ impl Connection {
             Self::Sqlite(_) => Engine::Sqlite,
             Self::ClickHouse(_) => Engine::ClickHouse,
             Self::Redis(_) => Engine::Redis,
-            Self::External(connection) => connection.speaks(),
         };
         let Some(statement) = read_only_statement(engine, read_only) else {
             return Ok(());
@@ -2448,34 +2207,14 @@ impl Connection {
         Ok(())
     }
 
-    /// The database the driver says it reached, where a plugin driver
-    /// carries the connection: the form suggests a dialect from it.
-    pub fn reported_dbms(&self) -> Option<&str> {
-        match self {
-            Self::External(connection) => Some(&connection.opened().dbms_name),
-            _ => None,
-        }
-    }
-
-    /// The plugin's driver by its own name, beside [`Self::reported_dbms`].
-    pub fn reported_driver(&self) -> Option<&str> {
-        match self {
-            Self::External(connection) => Some(&connection.opened().driver),
-            _ => None,
-        }
-    }
-
     /// Whether a read stopped at the row limit can end there rather than be
-    /// drained to its end. Every built-in driver can; a plugin says.
+    /// drained to its end.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the conformance suite reads it")
     )]
     pub fn stops_at_limit(&self) -> bool {
-        match self {
-            Self::External(connection) => connection.stops_at_limit(),
-            _ => true,
-        }
+        true
     }
 }
 
@@ -3626,17 +3365,6 @@ pub enum UpdateSpelling {
     AlterUpdate,
 }
 
-/// How a batch run on a side session of its own ended.
-#[derive(Debug)]
-pub enum ApartOutcome {
-    Applied,
-    /// The server refused it, or it was never sent: nothing of it applied.
-    Failed(DbError),
-    /// The session was lost with the batch out: whether it committed is not
-    /// known.
-    Unknown(DbError),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbError {
     pub message: String,
@@ -4547,25 +4275,6 @@ pub(super) fn assemble_databases(result: &QueryResult) -> Result<Databases, DbEr
     Ok(databases)
 }
 
-/// A result with columns named `names`, for a catalog read assembled from
-/// several answers rather than taken from one statement.
-pub(super) fn named<S: AsRef<str>>(
-    names: &[&str],
-    rows: impl IntoIterator<Item = Vec<Option<S>>>,
-) -> Result<QueryResult, DbError> {
-    Ok(QueryResult {
-        columns: names
-            .iter()
-            .map(|name| Column {
-                name: (*name).to_owned(),
-                ..Column::default()
-            })
-            .collect(),
-        rows: rows.into_iter().map(Row::new).collect::<Result<_, _>>()?,
-        ..QueryResult::default()
-    })
-}
-
 pub(super) fn required_cell<'a>(
     result: &'a QueryResult,
     row: &'a Row,
@@ -4928,18 +4637,11 @@ pub(super) mod at_once {
 
 /// Every child `src/db/` starts goes through here. macOS has no `pipe2`: std
 /// creates a child's pipes and only then marks them close-on-exec, so a child
-/// another thread forks in between inherits them for life. A plugin whose
-/// stdout an ssh watchdog holds never reads as closed, and a watchdog whose
-/// stdin a plugin holds never sees DBDelve go.
-///
-/// The lock cannot reach a spawn inside a dependency, so it narrows the race
-/// rather than closing it: the defence is that a plugin's death is read from
-/// its exit, not from its stdout closing (`external::host`).
-///
-/// The lock itself is `ssm_tunnel::spawn`'s, so the SSM watchdog's spawns and
-/// DBDelve's take turns under one lock rather than racing under two.
+/// another thread forks in between inherits them for life.
 pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    ssm_tunnel::spawn(command)
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
 }
 
 #[cfg(test)]
@@ -5729,7 +5431,7 @@ mod tests {
     fn every_built_in_engine_takes_inserts_and_sql_engines_take_imports() {
         // Generic SQL is left out: it has no abilities of its own, since a
         // plugin target forces every write off.
-        for engine in Target::tiles(&[]).map(|target| target.engine) {
+        for engine in Target::tiles().map(|target| target.engine) {
             assert!(
                 Target::built_in(engine).takes_inserts(RelationKind::Table),
                 "{engine:?}"
@@ -5748,7 +5450,7 @@ mod tests {
 
     #[test]
     fn an_emptied_new_row_field_is_sent_only_where_the_engine_writes_one() {
-        for engine in Target::tiles(&[]).map(|target| target.engine) {
+        for engine in Target::tiles().map(|target| target.engine) {
             assert!(engine.new_row_sends_empty("name"), "{engine:?}");
         }
         assert!(Engine::Redis.new_row_sends_empty("value"));
@@ -6028,16 +5730,6 @@ mod tests {
                 ..SshTunnel::default()
             })
         })));
-        assert!(stored.retargets(&edited(|server| {
-            server.ssm = Some(SsmTunnel {
-                target: "i-0123456789abcdef0".into(),
-                profile: None,
-                region: None,
-                aws_cli: None,
-                session_manager_plugin: None,
-                attempt: None,
-            })
-        })));
         assert!(stored.retargets(&ConnectionConfig::ClickHouse(
             stored.server().unwrap().clone()
         )));
@@ -6073,7 +5765,6 @@ mod tests {
             ..SshTunnel::default()
         };
         let config = ConnectionConfig::ClickHouse(ServerConfig {
-            ssm: None,
             ssh: Some(tunnel),
             ..ServerConfig::default()
         });
@@ -6088,7 +5779,6 @@ mod tests {
         let tunnelled = |passphrase: &str| {
             ConnectionConfig::ClickHouse(ServerConfig {
                 host: "db.internal".into(),
-                ssm: None,
                 ssh: Some(SshTunnel {
                     host: "bastion".into(),
                     passphrase: passphrase.into(),
@@ -6316,7 +6006,6 @@ mod tests {
             (Engine::SqlServer, Some("0x6869FF00"), None),
             (Engine::ClickHouse, None, None),
             (Engine::Redis, None, None),
-            (Engine::Generic, None, None),
         ] {
             assert_eq!(engine.binary_literal(hi).as_deref(), literal, "{engine:?}");
             assert_eq!(engine.binary_literal(b"").as_deref(), empty, "{engine:?}");
@@ -6343,7 +6032,6 @@ mod tests {
         for (engine, empty, upper, lower) in [
             (Engine::Postgres, "\\x", "\\xDEADBEEF", "\\xdeadbeef"),
             (Engine::SqlServer, "0x", "0xDEADBEEF", "0xdeadbeef"),
-            (Engine::Generic, "0x", "0xDEADBEEF", "0xdeadbeef"),
             (Engine::Sqlite, "x''", "x'DEADBEEF'", "x'deadbeef'"),
         ] {
             assert_eq!(engine.bytes_of(empty, 64), Some(Vec::new()), "{engine:?}");
@@ -6474,25 +6162,6 @@ mod tests {
     }
 
     #[test]
-    fn generic_sql_is_an_engine_with_no_way_to_connect_to_it() {
-        assert_eq!(Engine::parse("generic"), Ok(Engine::Generic));
-        assert_eq!(
-            ConnectionConfig::from_url("generic://x").unwrap_err(),
-            GENERIC_REFUSAL
-        );
-        assert!(!Target::tiles(&[]).any(|target| target.engine == Engine::Generic));
-        assert_eq!(
-            Engine::from_dbms_name("PostgreSQL 16.2"),
-            Some(Engine::Postgres)
-        );
-        assert_eq!(
-            Engine::from_dbms_name("microsoft sql server"),
-            Some(Engine::SqlServer)
-        );
-        assert_eq!(Engine::from_dbms_name("DB2/LINUXX8664"), None);
-    }
-
-    #[test]
     fn merging_the_second_half_brings_its_sequences_with_its_routines() {
         let mut screen = Catalog {
             schemas: vec![schema("main", &["t"], &[])],
@@ -6612,12 +6281,6 @@ mod tests {
 
     #[test]
     fn only_the_engines_that_have_sequences_list_them() {
-        let plugin: &'static plugin::Plugin = Box::leak(Box::new(plugin::Plugin {
-            id: "odbc".into(),
-            name: "ODBC".into(),
-            version: "1".into(),
-            executable: "dbdelve-odbc".into(),
-        }));
         for engine in Engine::ALL {
             let lists = matches!(engine, Engine::Postgres | Engine::SqlServer);
             assert_eq!(
@@ -6625,11 +6288,6 @@ mod tests {
                 lists,
                 "{engine:?}"
             );
-            let through_a_plugin = Target {
-                engine,
-                driver: Driver::Plugin(plugin),
-            };
-            assert!(!through_a_plugin.abilities().lists_sequences, "{engine:?}");
         }
     }
 
@@ -7293,25 +6951,6 @@ mod tests {
              CONSTRAINT \"pk\" PRIMARY KEY (id),\n    \
              CONSTRAINT \"by_note\" CHECK (note <> N'')\n);\nCREATE INDEX by_note;"
         );
-    }
-
-    #[test]
-    fn a_plugin_is_offered_only_dialects_whose_hold_it_can_carry() {
-        let offered: Vec<_> = Engine::ALL
-            .into_iter()
-            .filter(|engine| engine.speaks_through_plugins())
-            .collect();
-        for engine in &offered {
-            assert_eq!(
-                engine.holds_read_only(),
-                read_only_statement(*engine, true).is_some(),
-                "{engine:?}"
-            );
-        }
-        for engine in [Engine::ClickHouse, Engine::Redis] {
-            assert!(!offered.contains(&engine), "{engine:?}");
-        }
-        assert!(offered.contains(&Engine::Generic));
     }
 
     #[test]

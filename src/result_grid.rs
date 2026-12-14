@@ -8164,14 +8164,12 @@ mod tests {
         assert!(!every.editable(0, 1));
 
         // Where nothing writes bytes back, they stay as they are.
-        for engine in [db::Engine::ClickHouse, db::Engine::Generic] {
-            let grid = bytes_grid(engine, "blob", &["6869"], vec![0]);
-            assert!(!grid.editable(0, 1), "{engine:?}");
-            assert_eq!(
-                grid.bytes_refusal(0, 1),
-                Some("Binary values cannot be edited on this connection.")
-            );
-        }
+        let grid = bytes_grid(db::Engine::ClickHouse, "blob", &["6869"], vec![0]);
+        assert!(!grid.editable(0, 1));
+        assert_eq!(
+            grid.bytes_refusal(0, 1),
+            Some("Binary values cannot be edited on this connection.")
+        );
         // The engine alone, as a plugin's grid has it.
         let mut grid = bytes_grid(db::Engine::Postgres, "bytea", &[r"\x6869"], vec![0]);
         grid.edits_bytes = false;

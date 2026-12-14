@@ -32,7 +32,6 @@ body:
         - SQL Server
         - Redis
         - ClickHouse
-        - ODBC plugin
     validations:
       required: true
   - type: input
@@ -47,7 +46,7 @@ body:
     attributes:
       label: Diagnostics
       description: |
-        Use **Help → Copy Diagnostics** (or Copy diagnostics in the command palette) and paste here. It copies the version, OS, plugins and the end of today's log.
+        Use **Help → Copy Diagnostics** (or Copy diagnostics in the command palette) and paste here. It copies the version, OS and the end of today's log.
 
         Or attach the log file. **Help → Open Logs Folder** opens the folder, or find it at:
         - macOS: `~/Library/Logs/dbdelve/`

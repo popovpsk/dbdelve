@@ -26,32 +26,29 @@ use gpui_component::input::ShowCompletions;
 
 use crate::{
     actions::{
-        About, AcceptCompletion, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter,
-        CloseAllTabs, CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction,
-        ConfirmDialog, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows,
-        CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
-        DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
-        Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram, FocusSidebar,
-        FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers,
-        ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
-        MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
-        NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
-        OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
-        PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious, PalettePreviousScope,
-        PaletteRowActions, PaletteScopeLeft, PaletteScopeRight, PreviousDialogButton, PreviousEdit,
-        PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
-        RefreshRelation, ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery,
-        SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-        SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
-        ShowReferences, SortActiveColumn, SubmitConnection, SwitchConnection, TickDialogBox,
-        ToggleAutoCommit, ToggleComment, ToggleNextJoin, TogglePinColumn, ToggleResults,
-        ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure,
-        UsersListFirst, UsersListLast, UsersListNext, UsersListPrevious, ZoomEditorIn,
-        ZoomEditorOut,
+        About, AcceptCompletion, AddFilter, ApplyEdits, CancelQuery, ClearFilter, CloseAllTabs,
+        CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, ConfirmDialog, CopyCell,
+        CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CycleMode,
+        DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious, DiagramFocusDown,
+        DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits, Disconnect, EditCell,
+        ExpandAllSchemas, ExplainQuery, FindInDiagram, FocusSidebar, FollowForeignKey, FormatQuery,
+        FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportRows, ImportRowsFromClipboard,
+        Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow,
+        NextDialogButton, NextEdit, NextPage, NextProfile, NextResult, NextTab,
+        OpenDiagramStructure, OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem,
+        OpenSqlFiles, PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope,
+        PalettePrevious, PalettePreviousScope, PaletteRowActions, PaletteScopeLeft,
+        PaletteScopeRight, PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile,
+        PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations,
+        ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything,
+        SelectDatabase, SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll,
+        ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
+        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment,
+        ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit,
+        ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::FixedCopy,
-    import::Source,
     sql::Mode,
 };
 
@@ -274,7 +271,6 @@ registry! {
     ("reset_confirmations", "Reset Silenced Confirmations", None, [], ResetConfirmations),
     ("open_logs_folder", "Open Logs Folder", None, [], OpenLogsFolder),
     ("copy_diagnostics", "Copy Diagnostics", None, [], CopyDiagnostics),
-    ("check_for_updates", "Check for Updates", None, [], CheckForUpdates),
     ("about", "About", None, [], About),
     ("next_result", "Next Result", None, [], NextResult),
     ("previous_result", "Previous Result", None, [], PreviousResult),
@@ -311,8 +307,6 @@ registry! {
     ("discard_edits", "Discard Edits", None, [], DiscardEdits),
     ("next_edit", "Next Edit", None, [], NextEdit),
     ("previous_edit", "Previous Edit", None, [], PreviousEdit),
-    ("import_dbeaver", "Import Connections from DBeaver", None, [], ImportConnections { source: Source::DBeaver }),
-    ("import_tableplus", "Import Connections from TablePlus", None, [], ImportConnections { source: Source::TablePlus }),
     ("diagram_open_table", "Diagram: Open Table", Some("Diagram"), ["enter"], OpenDiagramTable),
     // Run Query's chord, which a diagram hands on: see `INERT_IN`.
     ("diagram_open_structure", "Diagram: Open Structure", Some("Diagram"), ["secondary-enter"], OpenDiagramStructure),
@@ -331,12 +325,6 @@ registry! {
     // Its own rather than the input's submit, which hands the keystroke on to
     // Open Table behind it.
     ("diagram_find_pick", "Diagram: Pick Match", Some("DiagramFind > Input"), ["enter"], DiagramFindPick),
-    // The Users and roles list's own context, so a form's field or a dialog
-    // on top keeps its arrows. Up and Down wrap, as the palette's do.
-    ("users_list_previous", "Users: Previous Role", Some("UsersList"), ["up"], UsersListPrevious),
-    ("users_list_next", "Users: Next Role", Some("UsersList"), ["down"], UsersListNext),
-    ("users_list_first", "Users: First Role", Some("UsersList"), ["home"], UsersListFirst),
-    ("users_list_last", "Users: Last Role", Some("UsersList"), ["end"], UsersListLast),
 }
 
 /// The bindings that exist on this platform. macOS-only actions stay out of

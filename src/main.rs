@@ -13,8 +13,6 @@ mod explorer;
 mod export;
 mod filter;
 mod fuzzy;
-mod grants;
-mod import;
 mod import_rows;
 mod palette;
 mod prompt;
@@ -40,8 +38,6 @@ mod logging;
 mod theme;
 mod tls;
 mod ui;
-mod update;
-mod users_view;
 
 use std::{borrow::Cow, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -60,23 +56,23 @@ use gpui_component::{
 };
 
 use actions::{
-    About, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter, CloseAllTabs,
-    CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics,
-    CopyPlan, CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
+    About, AddFilter, ApplyEdits, CancelQuery, ClearFilter, CloseAllTabs, CloseTab,
+    CollapseAllSchemas, CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics, CopyPlan,
+    CopyResults, CopyRow, CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow,
     DiscardEdits, Disconnect, EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey,
-    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportConnections,
-    ImportRows, ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize,
-    MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage,
-    NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
-    PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
-    RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
-    ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
-    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
-    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
-    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
-    SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
-    ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, ImportRows,
+    ImportRowsFromClipboard, LimitTarget, MenuImportRowsFromClipboard, Minimize, MoveTabLeft,
+    MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextEdit, NextPage, NextProfile,
+    NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit,
+    PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
+    RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode, ResetConfirmations,
+    ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything,
+    SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty, SetFilterColumn,
+    SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit, ShowAll,
+    ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SortColumn,
+    SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment, ToggleFilterJoin,
+    ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
+    ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -95,8 +91,8 @@ use palette::{Command, Mode as PaletteMode, Palette, PaletteEvent, Scope, Stroke
 use result_grid::{NewValue, ResultGrid};
 use session::{
     ApplyReview, CatalogState, EditMode, Explained, Focus, InsertField, InsertForm, ObjectBody,
-    ObjectTab, OpenedObject, Profile, ProfileState, QueryState, QueryTab, Refresh, RolesState,
-    Routines, RowCount, Session, Sorting, StructureState, Tab, TabKey, insert_value, matching_tab,
+    ObjectTab, OpenedObject, Profile, ProfileState, QueryState, QueryTab, Refresh, Routines,
+    RowCount, Session, Sorting, StructureState, Tab, TabKey, insert_value, matching_tab,
     relation_kind, restored_state, show_snapshot,
 };
 use sql::{Buffer, SortKey};
@@ -205,7 +201,6 @@ fn connection_config_from(
         client_key: path("PGSSLKEY"),
         // No `PG*` variable means it, and dbdelve is not inventing one.
         statement_timeout: 0,
-        ssm: None,
         proxy: None,
         ssh: None,
         schema: None,
@@ -215,9 +210,6 @@ fn connection_config_from(
 }
 
 fn main() {
-    if let Some(code) = db::ssm_helper() {
-        std::process::exit(code);
-    }
     // ssh runs this executable as its askpass to fetch a key's passphrase,
     // which must answer and exit before anything else starts.
     if let Some(status) = db::askpass(std::env::args_os().nth(1).as_deref()) {
@@ -225,13 +217,6 @@ fn main() {
     }
     logging::install_panic_log();
     logging::install();
-    // Ahead of everything that reads the data directory: the plugins below,
-    // the themes and the profiles.
-    store::stable_import::settle_at_launch();
-    update::remember_install();
-    // Manifests only, ahead of the profiles that name them: no plugin process
-    // starts until one of its connections opens.
-    let plugins = db::plugin::discover();
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
@@ -260,7 +245,7 @@ fn main() {
             // here, rather than reused from `Workspace::new`'s own read of the
             // same file: nothing here can wait for a window and an entity to
             // exist first.
-            let overrides = store::peek_profiles(&plugins)
+            let overrides = store::peek_profiles()
                 .and_then(|list| list.settings)
                 .and_then(|settings| settings.custom_keybindings)
                 .unwrap_or_default();
@@ -337,7 +322,7 @@ fn main() {
             // Root must be the window's first layer or dialog and notification
             // layers panic when they look for it.
             cx.open_window(options, |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(plugins, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
             })
             .expect("failed to open window");
@@ -373,14 +358,11 @@ fn main() {
 pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     let name = channel::Channel::current().display_name();
     let about = || MenuItem::action(format!("About {name}"), About);
-    // A Mac app's About and update check lead its own menu; elsewhere they
-    // close the Help menu.
+    // A Mac app's About leads its own menu; elsewhere it closes the Help menu.
     let (app_about, help_about) = if cfg!(target_os = "macos") {
-        let check = MenuItem::action("Check for Updates…", CheckForUpdates);
-        (vec![about(), check, MenuItem::separator()], Vec::new())
+        (vec![about(), MenuItem::separator()], Vec::new())
     } else {
-        let check = MenuItem::action("Check for Updates", CheckForUpdates);
-        (Vec::new(), vec![MenuItem::separator(), check, about()])
+        (Vec::new(), vec![MenuItem::separator(), about()])
     };
     vec![
         Menu {
@@ -419,20 +401,6 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("New Project", NewProject),
             ]
             .into_iter()
-            .chain({
-                let sources = import::Source::ALL
-                    .into_iter()
-                    .filter(|source| source.found())
-                    .map(|source| {
-                        MenuItem::action(
-                            format!("Import from {}…", source.label()),
-                            ImportConnections { source },
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let separator = (!sources.is_empty()).then(MenuItem::separator);
-                separator.into_iter().chain(sources)
-            })
             .chain(
                 [
                     MenuItem::separator(),
@@ -521,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn about_and_the_update_check_sit_where_the_platform_puts_them() {
+    fn about_sits_where_the_platform_puts_it() {
         let name = channel::Channel::current().display_name();
         let about = format!("About {name}");
         let menus = app_menus(false);
@@ -529,22 +497,13 @@ mod tests {
         let help = item_names(menus.last().unwrap());
         assert_eq!(menus.last().unwrap().name, "Help");
         if cfg!(target_os = "macos") {
-            assert_eq!(
-                app[..4],
-                [about.as_str(), "Check for Updates…", "-", "Settings…"]
-            );
+            assert_eq!(app[..3], [about.as_str(), "-", "Settings…"]);
             assert_eq!(help, ["Copy Diagnostics", "Open Logs Folder"]);
         } else {
             assert_eq!(app[0], "Settings…");
             assert_eq!(
                 help,
-                [
-                    "Copy Diagnostics",
-                    "Open Logs Folder",
-                    "-",
-                    "Check for Updates",
-                    about.as_str()
-                ]
+                ["Copy Diagnostics", "Open Logs Folder", "-", about.as_str()]
             );
         }
     }

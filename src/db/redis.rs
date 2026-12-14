@@ -129,7 +129,6 @@ pub fn config_from_url(url: &str) -> Result<ServerConfig, String> {
         client_key: None,
         // A URL has nowhere to say either; the form is where they are set.
         statement_timeout: 0,
-        ssm: None,
         proxy: None,
         ssh: None,
         schema: None,
@@ -4307,7 +4306,6 @@ mod tests {
         let connection = Connection::open(&ServerConfig {
             host: "redis".into(),
             port: Some(DEFAULT_PORT),
-            ssm: None,
             ssh: live_bastion("dbdelve-bastion"),
             ..live_config()
         })

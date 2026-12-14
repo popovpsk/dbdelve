@@ -3931,7 +3931,6 @@ mod tests {
         ServerConfig {
             host: "mssql".into(),
             port: Some(1433),
-            ssm: None,
             ssh: crate::db::ssh::live_bastion("dbdelve-bastion"),
             ..live_config()
         }

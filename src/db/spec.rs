@@ -17,12 +17,6 @@ pub struct EngineSpec {
     /// profile already written with it.
     pub id: &'static str,
     pub label: &'static str,
-    /// Whether DBDelve connects to this engine itself. Without one, a profile
-    /// reaches it through a plugin and nothing here can open a connection.
-    pub built_in_driver: bool,
-    /// What a driver reports as the DBMS name for this engine, compared
-    /// case-insensitively as a prefix.
-    pub dbms_names: &'static [&'static str],
     /// Every spelling [`Engine::parse`](super::Engine::parse) reads: the URL
     /// schemes as well as `id`.
     pub schemes: &'static [&'static str],
@@ -844,14 +838,6 @@ pub struct Abilities {
     /// The catalog declares foreign keys that
     /// [`Connection::schema_graph`](super::Connection::schema_graph) reads.
     pub draws_diagrams: bool,
-    /// The server's logins, roles and grants can be read and changed through
-    /// [`Connection::roles`](super::Connection::roles) and the statements
-    /// [`super::roles`] writes.
-    pub manages_roles: bool,
-    /// The server's logins, roles and grants can be read through
-    /// [`Connection::roles`](super::Connection::roles), whether or not
-    /// DBDelve writes changes to them ([`Self::manages_roles`]).
-    pub lists_roles: bool,
     /// Why no transaction spans an import's chunks.
     pub chunk_refusal: Option<&'static str>,
 }
@@ -873,8 +859,6 @@ impl Abilities {
         lists_sequences: false,
         schema_switch_waits_for_transaction: false,
         draws_diagrams: false,
-        manages_roles: false,
-        lists_roles: false,
         chunk_refusal: None,
     };
 
@@ -909,8 +893,6 @@ impl Hooks {
 
 pub(crate) const POSTGRES: EngineSpec = EngineSpec {
     id: "postgres",
-    built_in_driver: true,
-    dbms_names: &["PostgreSQL"],
     label: "Postgres",
     schemes: &["postgres", "postgresql"],
     file_extensions: &[],
@@ -972,8 +954,6 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         lists_sequences: true,
         schema_switch_waits_for_transaction: true,
         draws_diagrams: true,
-        manages_roles: true,
-        lists_roles: true,
         ..Abilities::NONE
     },
     hooks: Hooks::NONE,
@@ -989,8 +969,6 @@ const SQLITE_GENERATED: &[DefaultMarker] = &[
 
 pub(crate) const SQLITE: EngineSpec = EngineSpec {
     id: "sqlite",
-    built_in_driver: true,
-    dbms_names: &["SQLite"],
     label: "SQLite",
     schemes: &["sqlite", "sqlite3", "file"],
     file_extensions: &["db", "sqlite", "sqlite3", "db3"],
@@ -1045,8 +1023,6 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
 
 pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     id: "mssql",
-    built_in_driver: true,
-    dbms_names: &["Microsoft SQL Server"],
     label: "SQL Server",
     schemes: &["mssql", "sqlserver"],
     file_extensions: &[],
@@ -1133,8 +1109,6 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
 
 pub(crate) const REDIS: EngineSpec = EngineSpec {
     id: "redis",
-    built_in_driver: true,
-    dbms_names: &[],
     label: "Redis",
     schemes: &["redis", "rediss"],
     file_extensions: &[],
@@ -1178,8 +1152,6 @@ pub(crate) const REDIS: EngineSpec = EngineSpec {
 
 pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
     id: "clickhouse",
-    built_in_driver: true,
-    dbms_names: &["ClickHouse"],
     label: "ClickHouse",
     schemes: &["clickhouse"],
     file_extensions: &[],
@@ -1307,48 +1279,4 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         match_value: Some(clickhouse::match_value),
         ..Hooks::NONE
     },
-};
-
-pub(crate) const GENERIC: EngineSpec = EngineSpec {
-    id: "generic",
-    built_in_driver: false,
-    dbms_names: &[],
-    label: "Generic SQL",
-    schemes: &["generic"],
-    file_extensions: &[],
-    logo: "icons/engine-generic.svg",
-    brand: 0x7A8594,
-    syntax: Syntax::Sql,
-    layout: Fields::Server,
-    default_port: None,
-    takes_service: false,
-    takes_startup_script: false,
-    keeps_alive: false,
-    driver_properties: &[],
-    system_databases: &[],
-    binary_types: &[],
-    binary_text: Some(BinaryText::ZeroX),
-    // Db2's decimal float, which right-aligns like any number.
-    numeric_types: &["decfloat"],
-    type_wrappers: &[],
-    hints: Hints::DEFAULT,
-    sql: SqlSpec {
-        // Db2's `TRUNCATE TABLE` alone is a syntax error; `DELETE FROM` is the
-        // one spelling every SQL database accepts.
-        truncate: Truncate::DeleteFrom,
-        // Db2, like the standard, has no default `LIKE` escape.
-        substring: SubstringMatch::LikePlain,
-        // `literal_offsets` only feeds Import Rows' date values, which no
-        // plugin target admits yet; false is the answer that cannot send an
-        // offset to a server whose timestamp literal takes none (Db2).
-        literal_offsets: false,
-        // Db2 and Oracle spell a line break `chr(10)`. Another driver's
-        // dialect may not, but a One-Row line that is wrong there is better
-        // than one that is two lines everywhere.
-        break_text: BreakText::PipedChrLinesOnly,
-        builtins: builtins::ansi::BUILTINS,
-        ..SqlSpec::ANSI
-    },
-    abilities: Abilities::NONE,
-    hooks: Hooks::NONE,
 };

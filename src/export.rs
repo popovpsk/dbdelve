@@ -1724,10 +1724,6 @@ mod tests {
                 Engine::SqlServer,
                 "CAST(N'a''b\\c' AS nvarchar(max)) + NCHAR(10) + N'd' + NCHAR(13) + N'e'",
             ),
-            (
-                Engine::Generic,
-                "'a''b\\c' || chr(10) || 'd' || chr(13) || 'e'",
-            ),
         ];
         let columns = vec![column("v")];
         let data = rows(vec![vec![Some(tricky.into())]]);

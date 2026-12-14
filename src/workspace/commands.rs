@@ -5,32 +5,10 @@
 
 use super::*;
 use crate::actions::{
-    About, CheckForUpdates, CopyDiagnostics, FocusSidebar, OpenLogsFolder, ToggleResults,
-    ToggleResultsFocus,
+    About, CopyDiagnostics, FocusSidebar, OpenLogsFolder, ToggleResults, ToggleResultsFocus,
 };
-use crate::channel::{self, Channel};
 use crate::keybindings;
 use crate::ui::Status;
-
-pub(super) const CHECKING: &str = "Checking for updates\u{2026}";
-
-/// Where a check's "Checking" line went up: a connection's status bar, by
-/// its id, the connection form opened at that instant, or the welcome
-/// surface.
-pub(super) enum Posted {
-    Profile(String),
-    Form(std::time::Instant),
-    Welcome,
-}
-
-/// A found update as the status bar says it, in the pill's words for the
-/// state it is in.
-fn found_note(update: &update::Update) -> String {
-    match update.state {
-        update::State::Running(_) => installing_note(&update.release.version),
-        _ => format!("{}.", update_label(update)),
-    }
-}
 
 impl Workspace {
     /// Help > Open Logs Folder: the diagnostic log and `panic.log`, in the
@@ -69,130 +47,12 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        views::copy_to_clipboard(
-            ClipboardItem::new_string(crate::logging::diagnostics(&self.plugins)),
-            cx,
-        );
+        views::copy_to_clipboard(ClipboardItem::new_string(crate::logging::diagnostics()), cx);
         self.help_notice(
             Status::Idle,
             "Diagnostics copied. Remove anything sensitive before posting.".into(),
             cx,
         );
-    }
-
-    /// Help > Check for Updates: the launch check's question, asked now and
-    /// answered whatever it finds, the Check for updates setting aside. A
-    /// second ask while one is out is the same question, so it waits on that.
-    pub(crate) fn check_now(
-        &mut self,
-        _: &CheckForUpdates,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.manual_check.is_some() {
-            return;
-        }
-        let posted = match &mut self.about {
-            Some(about) => {
-                about.answer = None;
-                cx.notify();
-                None
-            }
-            None => Some(self.post_checking(cx)),
-        };
-        self.manual_check = Some(cx.spawn(async move |workspace, cx| {
-            let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
-            _ = workspace.update(cx, |workspace, cx| {
-                workspace.manual_check = None;
-                let name = Channel::current().display_name();
-                let answer = match check {
-                    update::Check::Newer(found) => {
-                        workspace.offer_update(found, cx);
-                        None
-                    }
-                    update::Check::UpToDate => Some((
-                        Status::Connected,
-                        format!("{name} {} is up to date.", channel::VERSION),
-                    )),
-                    update::Check::Failed => Some((
-                        Status::Failed,
-                        "Could not check for updates. Check your connection and try again."
-                            .to_string(),
-                    )),
-                };
-                workspace.answer_check(answer, posted, cx);
-            });
-        }));
-    }
-
-    /// The "Checking" line, with no timer on it: a check can take longer than
-    /// a confirmation's few seconds, and while it runs another is refused, so
-    /// the line stays until the answer takes it down.
-    pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) -> Posted {
-        if let Some(form) = &mut self.form {
-            form.notice = Some((Status::Idle, CHECKING.into()));
-            cx.notify();
-            return Posted::Form(form.opened);
-        }
-        self.note(CHECKING.into(), cx);
-        match self.profile() {
-            Some(profile) => Posted::Profile(profile.id.clone()),
-            None => Posted::Welcome,
-        }
-    }
-
-    /// Where a check's answer goes: the About dialog, when it is the one that
-    /// asked or is up by the time the answer is in, else the status bar. None
-    /// is a found update, which the dialog reads off `update` as it changes.
-    pub(super) fn answer_check(
-        &mut self,
-        answer: Option<(Status, String)>,
-        posted: Option<Posted>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(posted) = posted {
-            self.take_down_checking(posted);
-        }
-        if let Some(about) = &mut self.about {
-            about.answer = answer;
-            cx.notify();
-            return;
-        }
-        let answer = answer.or_else(|| Some((Status::Idle, found_note(self.update.as_ref()?))));
-        if let Some((status, message)) = answer {
-            self.help_notice(status, message, cx);
-        }
-    }
-
-    /// The "Checking" line, where it went up rather than what is in front
-    /// now: no timer takes it down, and an answer that goes to the About
-    /// dialog or another connection would leave it there.
-    fn take_down_checking(&mut self, posted: Posted) {
-        let checking = |notice: Option<&str>| notice == Some(CHECKING);
-        match posted {
-            // By id alone: a reconnect moves the generation but keeps the
-            // status bar's notice.
-            Posted::Profile(id) => {
-                if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id)
-                    && checking(profile.session.notice.as_deref())
-                {
-                    profile.session.notice = None;
-                }
-            }
-            Posted::Form(opened) => {
-                if let Some(form) = &mut self.form
-                    && form.opened == opened
-                    && checking(form.notice.as_ref().map(|(_, notice)| notice.as_str()))
-                {
-                    form.notice = None;
-                }
-            }
-            Posted::Welcome => {
-                if checking(self.welcome_notice.as_deref()) {
-                    self.welcome_notice = None;
-                }
-            }
-        }
     }
 
     /// The Help commands answer from the connection form too, which hides the
@@ -405,22 +265,6 @@ impl Workspace {
         } else {
             mode
         };
-        // The palette draws over the import's question, and would let the
-        // project it picked be renamed or deleted under it. Its own rows for
-        // these are left out meanwhile (`palette::waits_for_import`); this
-        // stops the keystrokes and menus that open them directly.
-        let names_projects = matches!(
-            mode,
-            PaletteMode::NameProject(_)
-                | PaletteMode::Projects(_)
-                | PaletteMode::MoveToProject(_)
-                | PaletteMode::ConnectionActions(_)
-                | PaletteMode::ProjectActions(_)
-                | PaletteMode::Confirm(_)
-        );
-        if names_projects && self.pending_import.is_some() {
-            return;
-        }
         let stroke = self
             .palette
             .as_ref()
@@ -487,7 +331,6 @@ impl Workspace {
             PaletteMode::RowLimit => self
                 .profile()
                 .and_then(crate::palette::active_row_limit_row),
-            PaletteMode::ImportProject => crate::palette::picked_import_row(self),
             _ => None,
         };
         // A list put up in place of one opened from the panel, or by a row
@@ -584,12 +427,12 @@ impl Workspace {
             return;
         }
         let searching = matches!(palette.read(cx).mode(), PaletteMode::Search(_));
-        let (command, scope) = match event {
+        let command = match event {
             PaletteEvent::Dismiss => {
                 self.close_palette(window, cx);
                 return;
             }
-            PaletteEvent::Act { command, scope } => (command.clone(), *scope),
+            PaletteEvent::Act { command, .. } => command.clone(),
             PaletteEvent::Confirm {
                 command,
                 scope,
@@ -601,17 +444,11 @@ impl Workspace {
                     self.palette_recents.insert(0, recent);
                     self.palette_recents.truncate(palette::RECENTS_KEPT);
                 }
-                (command.clone(), *scope)
+                command.clone()
             }
         };
         let from_settings = self.palette_from_settings;
         self.take_palette(true, window, cx);
-        // The palette leaves out these rows while an import asks, but this
-        // one may have opened before the import began asking.
-        if self.pending_import.is_some() && palette::waits_for_import(scope, &command) {
-            self.note("Choose where the imported connections go first.".into(), cx);
-            return;
-        }
         self.palette_from_settings = from_settings;
         self.run_command(command, window, cx);
         // Kept only for a list the command put up in the palette's place.
@@ -908,7 +745,6 @@ impl Workspace {
             }
             Command::SwitchProfile(index) => self.activate(index, cx),
             Command::SwitchConnection => self.open_connections(window, cx),
-            Command::ShowSsmCleanup => self.show_pending_cleanup(window, cx),
             Command::Disconnect => self.disconnect(&Disconnect, window, cx),
             Command::ConnectionActions(index) => {
                 self.open_palette(PaletteMode::ConnectionActions(index), window, cx)
@@ -942,8 +778,6 @@ impl Workspace {
             Command::PreviousProfile => self.cycle_profile(-1, cx),
             Command::NewConnection => self.open_connection_form(&NewConnection, window, cx),
             Command::NewProject => self.new_project(&NewProject, window, cx),
-            Command::ImportConnections(source) => self.import_connections(source, window, cx),
-            Command::ImportFromStable => self.import_from_stable(cx),
             Command::RefreshConnection => {
                 self.clear_notice();
                 self.refresh_schema(cx);
@@ -1032,7 +866,6 @@ impl Workspace {
             }
             Command::OpenLogsFolder => self.open_logs_folder(&OpenLogsFolder, window, cx),
             Command::CopyDiagnostics => self.copy_diagnostics(&CopyDiagnostics, window, cx),
-            Command::CheckForUpdates => self.check_now(&CheckForUpdates, window, cx),
             Command::About => self.show_about(&About, window, cx),
             Command::HideColumn => self.hide_column(&HideColumn, window, cx),
             Command::TogglePinColumn => self.toggle_pin_column(&TogglePinColumn, window, cx),
@@ -1075,10 +908,6 @@ impl Workspace {
             Command::OpenReference(source, index) => {
                 self.open_listed_reference(&source, index, window, cx)
             }
-            Command::SetImportProject(project) => {
-                self.set_import_project(project);
-                cx.notify();
-            }
             Command::PickRowLimit => self.open_palette(PaletteMode::RowLimit, window, cx),
             Command::SetRowLimit(rows) => {
                 match self
@@ -1109,11 +938,6 @@ impl Workspace {
             Command::ToggleMessages => self.toggle_messages(&ShowMessages, window, cx),
             Command::CopyPlan => self.copy_plan(cx),
             Command::ShowStructureSection(section) => self.show_structure_section(section, cx),
-            Command::DownloadUpdate(url) => cx.open_url(&url),
-            Command::InstallUpdate => self.install_update(cx),
-            Command::RestartIntoUpdate(installed) => {
-                self.leave(Leaving::Restart(Some(installed)), cx)
-            }
         }
     }
 }

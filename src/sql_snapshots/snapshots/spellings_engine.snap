@@ -36,10 +36,3 @@ source: src/sql_snapshots.rs
 [redis] all_or_nothing => error: |Redis has no transaction that rolls back, so each chunk is kept as it goes.|
 [redis] explain_prefix Plan => (none)
 [redis] explain_prefix Analyze => (none)
-[generic] boolean_literal true => |true|
-[generic] boolean_literal false => |false|
-[generic] count_all => |COUNT(*)|
-[generic] transaction_start => |BEGIN|
-[generic] all_or_nothing => |BEGIN|
-[generic] explain_prefix Plan => (none)
-[generic] explain_prefix Analyze => (none)

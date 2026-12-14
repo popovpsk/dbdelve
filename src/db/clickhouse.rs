@@ -4956,7 +4956,6 @@ mod live {
         let connection = Connection::open(&ServerConfig {
             host: "clickhouse".into(),
             port: Some(DEFAULT_PORT),
-            ssm: None,
             ssh: crate::db::ssh::live_bastion("dbdelve-bastion"),
             ..live_config()
         })

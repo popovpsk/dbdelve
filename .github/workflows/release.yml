@@ -149,17 +149,14 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
 
       # The same list the README tells a Linux user to install before building
-      # from source, plus unixodbc-dev for the ODBC bridge to link against.
+      # from source.
       # If CI needs something more, the README is wrong too.
       - run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config cmake \
             libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libdbus-1-dev unixodbc-dev
+            libwayland-dev libdbus-1-dev
 
-      # Builds the ODBC bridge too (`cargo build --release -p
-      # dbdelve-plugin-odbc`, through dev/plugins.sh) and puts it beside the
-      # binary.
       - run: dev/package-linux.sh
 
       # Second, not instead: the tarball installs a desktop entry and icons,
@@ -266,69 +263,8 @@ jobs:
             target/windows/dbdelve-*-setup.exe
           if-no-files-found: error
 
-  # Its own job, and not gated on publishing, so an unticked run proves the
-  # secret signs what the app will accept before a release depends on it.
-  sign:
-    needs: [linux, macos, windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-
-      # Every asset gets a minisign signature beside it, `<asset>.minisig`,
-      # which is what the app checks an update against before installing it.
-      # All of them, not only the DMG, so the other platforms' updaters need
-      # nothing new here. UPDATE_SIGNING_KEY is an unencrypted minisign secret
-      # key; without it nothing is published, since a release without
-      # signatures is one no installed app will update to.
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      - run: |
-          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
-            echo "the UPDATE_SIGNING_KEY secret is not set -- releases must be signed" >&2
-            exit 1
-          fi
-          # The key the app is built with, so a secret that does not match it
-          # fails here instead of in every installed app.
-          PUBLIC_KEY="$(sed -n 's/^const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' src/update/download.rs)"
-          if ! grep -qxF "PUBLIC_KEY=\"$PUBLIC_KEY\"" install.sh; then
-            echo "install.sh does not check downloads against the app's release key" >&2
-            exit 1
-          fi
-          KEY="$RUNNER_TEMP/update.key"
-          trap 'rm -f "$KEY"' EXIT
-          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
-          for ASSET in dist/*; do
-            minisign -S -s "$KEY" -m "$ASSET" -x "$ASSET.minisig" < /dev/null
-            # The app verifies prehashed signatures only (algorithm "ED");
-            # a minisign old enough to make the legacy kind must fail here.
-            if [[ "$(sed -n 2p "$ASSET.minisig" | base64 -d | head -c 2)" != ED ]]; then
-              echo "$ASSET.minisig is not a prehashed signature" >&2
-              exit 1
-            fi
-            # The app requires the trusted comment, which the signature covers,
-            # to name the asset it downloaded: minisign's default
-            # `file:<basename>` is what binds a signature to one release.
-            if [[ "$(sed -n 3p "$ASSET.minisig")"$'\t' != *$'\t'"file:${ASSET##*/}"$'\t'* ]]; then
-              echo "$ASSET.minisig does not name ${ASSET##*/} in its trusted comment" >&2
-              exit 1
-            fi
-            minisign -V -q -P "$PUBLIC_KEY" -m "$ASSET" -x "$ASSET.minisig"
-          done
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: signatures
-          path: dist/*.minisig
-          if-no-files-found: error
-
   release:
-    needs: [version, sign]
+    needs: [version, linux, macos, windows]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -360,13 +296,11 @@ jobs:
             "$SLUG-$VERSION-linux-aarch64.tar.gz" "$SLUG-$VERSION-aarch64.AppImage" \
             "$SLUG-$VERSION-windows-x86_64.zip" \
             "$SLUG-$VERSION-windows-x86_64-setup.exe"; do
-            for FILE in "$ASSET" "$ASSET.minisig"; do
-              if [[ ! -f "dist/$FILE" ]]; then
-                echo "no $FILE among the built assets" >&2
-                ls dist >&2
-                exit 1
-              fi
-            done
+            if [[ ! -f "dist/$ASSET" ]]; then
+              echo "no $ASSET among the built assets" >&2
+              ls dist >&2
+              exit 1
+            fi
           done
           FLAGS=()
           [[ "$PRERELEASE" == true ]] && FLAGS+=(--prerelease)

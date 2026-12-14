@@ -1203,232 +1203,6 @@ pub fn is_generated_write_on(engine: Engine, statement: &str) -> bool {
     }
 }
 
-/// The gate every role change DBDelve writes passes before it is shown for
-/// review: `CREATE ROLE` and `ALTER ROLE`, one or more, in the shapes
-/// `db::roles` writes and no other. A
-/// password is admitted only as a SCRAM verifier, so a statement that would
-/// carry one in the clear is refused here whoever wrote it. Never a
-/// superuser, a privilege on an object, or a change of anything else.
-pub fn is_generated_role_change(engine: Engine, sql: &str) -> bool {
-    let spec = &engine.spec().sql;
-    if engine.syntax() != Syntax::Sql || spec.parser_dialect != ParserDialect::PostgreSql {
-        return false;
-    }
-    let dialect = parser(spec.parser_dialect);
-    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
-        return false;
-    };
-    !statements.is_empty() && statements.iter().all(role_change)
-}
-
-/// The gate every grant change DBDelve writes passes before it is shown for
-/// review: `GRANT` and `REVOKE` of named privileges on one database, schema,
-/// table or sequence to one role, in the shapes `db::roles::grant_statements`
-/// writes and no other. Never `ALL`, `PUBLIC`, a grant option, `CASCADE`, a
-/// column list, a bulk `ALL TABLES IN SCHEMA`, nor a role's membership.
-pub fn is_generated_grant_change(engine: Engine, sql: &str) -> bool {
-    let spec = &engine.spec().sql;
-    if engine.syntax() != Syntax::Sql || spec.parser_dialect != ParserDialect::PostgreSql {
-        return false;
-    }
-    let dialect = parser(spec.parser_dialect);
-    let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) else {
-        return false;
-    };
-    !statements.is_empty()
-        && statements.iter().all(|statement| match statement {
-            Statement::Grant(grant) => {
-                !grant.with_grant_option
-                    && grant.as_grantor.is_none()
-                    && grant.granted_by.is_none()
-                    && grant.current_grants.is_none()
-                    && grant_shape(&grant.privileges, grant.objects.as_ref(), &grant.grantees)
-            }
-            Statement::Revoke(revoke) => {
-                !revoke.grant_option_for
-                    && revoke.granted_by.is_none()
-                    && revoke.cascade.is_none()
-                    && grant_shape(
-                        &revoke.privileges,
-                        revoke.objects.as_ref(),
-                        &revoke.grantees,
-                    )
-            }
-            _ => false,
-        })
-}
-
-/// The part `GRANT` and `REVOKE` share: named privileges the object takes
-/// (`db::roles::grant_applies`, so the builder and the gate cannot drift),
-/// one object, one plain role.
-fn grant_shape(
-    privileges: &sqlparser::ast::Privileges,
-    objects: Option<&sqlparser::ast::GrantObjects>,
-    grantees: &[sqlparser::ast::Grantee],
-) -> bool {
-    use crate::db::roles::{GrantObject, grant_applies};
-    use sqlparser::ast::{Action, GrantObjects, GranteeName, GranteesType, Privileges};
-    let single = |names: &[sqlparser::ast::ObjectName], parts: usize| -> Option<Vec<String>> {
-        let [name] = names else { return None };
-        let idents: Vec<String> = name
-            .0
-            .iter()
-            .map(|part| part.as_ident().map(|ident| ident.value.clone()))
-            .collect::<Option<_>>()?;
-        (idents.len() == parts).then_some(idents)
-    };
-    let object = match objects {
-        Some(GrantObjects::Databases(names)) => {
-            single(names, 1).map(|n| GrantObject::Database(n[0].clone()))
-        }
-        Some(GrantObjects::Schemas(names)) => {
-            single(names, 1).map(|n| GrantObject::Schema(n[0].clone()))
-        }
-        Some(GrantObjects::Tables(names)) => single(names, 2).map(|n| GrantObject::Relation {
-            schema: n[0].clone(),
-            name: n[1].clone(),
-            sequence: false,
-        }),
-        Some(GrantObjects::Sequences(names)) => single(names, 2).map(|n| GrantObject::Relation {
-            schema: n[0].clone(),
-            name: n[1].clone(),
-            sequence: true,
-        }),
-        _ => None,
-    };
-    let Some(object) = object else { return false };
-    let Privileges::Actions(actions) = privileges else {
-        return false;
-    };
-    let named = |action: &Action| match action {
-        Action::Connect => Some("CONNECT"),
-        Action::Temporary => Some("TEMPORARY"),
-        Action::Create { obj_type: None } => Some("CREATE"),
-        Action::Usage => Some("USAGE"),
-        Action::Select { columns: None } => Some("SELECT"),
-        Action::Insert { columns: None } => Some("INSERT"),
-        Action::Update { columns: None } => Some("UPDATE"),
-        Action::Delete => Some("DELETE"),
-        Action::Truncate => Some("TRUNCATE"),
-        Action::References { columns: None } => Some("REFERENCES"),
-        Action::Trigger => Some("TRIGGER"),
-        _ => None,
-    };
-    let [grantee] = grantees else { return false };
-    // `TO "r"` reads as a bare name; `TO PUBLIC` as the PUBLIC type, and a
-    // role named `public` is refused too: `TO public` is the keyword.
-    let plain_role = grantee.grantee_type == GranteesType::None
-        && matches!(
-            &grantee.name,
-            Some(GranteeName::ObjectName(name))
-                if matches!(name.0.as_slice(), [part]
-                    if part.as_ident().is_some_and(|ident| !ident.value.eq_ignore_ascii_case("public")))
-        );
-    plain_role
-        && !actions.is_empty()
-        && actions
-            .iter()
-            .all(|action| named(action).is_some_and(|privilege| grant_applies(&object, privilege)))
-}
-
-/// Whether `text` is a SCRAM-SHA-256 verifier the server takes as one,
-/// `SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`: an
-/// iteration count above 0 that fits an `int`, a salt that is base64, and
-/// two keys that are base64 of 32 bytes each, as Postgres's
-/// `parse_scram_secret` reads it.
-/// The server takes a string of any other shape, a prefix-alike or one
-/// that only looks like base64 included, as the password itself.
-fn is_scram_verifier(text: &str) -> bool {
-    use base64::Engine as _;
-    const KEY_LEN: usize = 32;
-    let decoded = |part: &str| base64::engine::general_purpose::STANDARD.decode(part).ok();
-    let Some(rest) = text.strip_prefix("SCRAM-SHA-256$") else {
-        return false;
-    };
-    let Some((head, keys)) = rest.split_once('$') else {
-        return false;
-    };
-    let (Some((iterations, salt)), Some((stored, server))) =
-        (head.split_once(':'), keys.split_once(':'))
-    else {
-        return false;
-    };
-    iterations.bytes().all(|b| b.is_ascii_digit())
-        && iterations.parse::<i32>().is_ok_and(|count| count > 0)
-        && decoded(salt).is_some_and(|salt| !salt.is_empty())
-        && decoded(stored).is_some_and(|key| key.len() == KEY_LEN)
-        && decoded(server).is_some_and(|key| key.len() == KEY_LEN)
-}
-
-fn role_change(statement: &Statement) -> bool {
-    use sqlparser::ast::{AlterRoleOperation, CreateRole, Password, RoleOption};
-    let number = |expr: &Expr| matches!(expr, Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Number(..)));
-    let string = |expr: &Expr| matches!(expr, Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::SingleQuotedString(_)));
-    let verifier = |password: &Password| match password {
-        Password::Password(Expr::Value(value)) => matches!(
-            &value.value,
-            sqlparser::ast::Value::SingleQuotedString(text) if is_scram_verifier(text)
-        ),
-        _ => false,
-    };
-    match statement {
-        Statement::CreateRole(CreateRole {
-            names,
-            if_not_exists: false,
-            login: Some(_),
-            inherit: None,
-            bypassrls: None,
-            password,
-            superuser: None,
-            create_db: None,
-            create_role: None,
-            replication: None,
-            connection_limit,
-            valid_until,
-            in_role,
-            in_group,
-            role,
-            user,
-            admin,
-            authorization_owner: None,
-        }) => {
-            names.len() == 1
-                && password.as_ref().is_none_or(verifier)
-                && connection_limit.as_ref().is_none_or(number)
-                && valid_until.as_ref().is_none_or(string)
-                // Never a way into superuser: `postgres` and the predefined
-                // roles that reach the server's files, programs or sessions.
-                // A superuser of another name is the form's to refuse, which
-                // has the roles read (`Roles::refuses_membership`).
-                && in_role.iter().all(|role| {
-                    let name = match role.quote_style {
-                        Some(_) => role.value.clone(),
-                        None => role.value.to_lowercase(),
-                    };
-                    !crate::db::roles::privileged_name(&name)
-                })
-                && in_group.is_empty()
-                && role.is_empty()
-                && user.is_empty()
-                && admin.is_empty()
-        }
-        Statement::AlterRole {
-            operation: AlterRoleOperation::WithOptions { options },
-            ..
-        } => {
-            !options.is_empty()
-                && options.iter().all(|option| match option {
-                    RoleOption::ConnectionLimit(limit) => number(limit),
-                    RoleOption::ValidUntil(date) => string(date),
-                    RoleOption::Login(_) => true,
-                    RoleOption::Password(password) => verifier(password),
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
-}
-
 /// The statements of a write [`is_generated_write_on`] admits, each as its own
 /// text, the transaction bracket the gate sees through dropped: for a driver
 /// that brackets them in a transaction of its own rather than in text. Each
@@ -1442,18 +1216,6 @@ fn role_change(statement: &Statement) -> bool {
 /// `mql::parse`, and each passes `mql::is_generated_write` alone as a
 /// one-statement write. Redis writes no batch of this shape.
 pub(crate) fn generated_writes(engine: Engine, sql: &str) -> Option<Vec<String>> {
-    generated_writes_for(engine, false, sql)
-}
-
-/// [`generated_writes`] for a plugin that speaks `engine`'s dialect. Its grid
-/// writes no reviewed draft and no row named by every value, so the shapes
-/// those switches admit ([`SqlSpec::drafts`], [`SqlSpec::null_terms`]) stay
-/// refused: they belong to the engines whose built-in grid writes them.
-pub(crate) fn plugin_generated_writes(engine: Engine, sql: &str) -> Option<Vec<String>> {
-    generated_writes_for(engine, true, sql)
-}
-
-fn generated_writes_for(engine: Engine, plugin: bool, sql: &str) -> Option<Vec<String>> {
     match engine.syntax() {
         Syntax::Sql => {}
         Syntax::Redis => return None,
@@ -1461,12 +1223,7 @@ fn generated_writes_for(engine: Engine, plugin: bool, sql: &str) -> Option<Vec<S
     if is_transaction_bracket(sql) {
         return None;
     }
-    let mut own = engine.spec().sql;
-    if plugin {
-        own.drafts = false;
-        own.null_terms = false;
-    }
-    let spec = &own;
+    let spec = &engine.spec().sql;
     let Cow::Borrowed(text) = as_written(spec, sql)? else {
         return None;
     };
@@ -6216,251 +5973,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_role_gate_admits_what_db_roles_writes() {
-        use crate::db::roles::{NewRole, create_role, reset_password, set_login};
-        let pg = Engine::Postgres;
-        let create = create_role(&NewRole {
-            name: "ana".into(),
-            login: true,
-            password: Some("pw".into()),
-            connection_limit: Some(5),
-            password_expires: Some("2027-01-31".into()),
-            member_of: vec!["reporting".into()],
-        });
-        for sql in [
-            create.as_str(),
-            "CREATE ROLE app_rw NOLOGIN;",
-            &reset_password("ana", "pw"),
-            &set_login("ana", false),
-            "ALTER ROLE ana WITH CONNECTION LIMIT 3 VALID UNTIL 'infinity';",
-        ] {
-            assert!(is_generated_role_change(pg, sql), "{sql}");
-        }
-    }
-
-    #[test]
-    fn the_role_gate_refuses_anything_else() {
-        let pg = Engine::Postgres;
-        for sql in [
-            "CREATE ROLE ana LOGIN PASSWORD 'in the clear';",
-            // Shaped like a verifier only at its start: the server would
-            // store it as the password.
-            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$hunter2';",
-            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$a2V5 :c2VydmVy';",
-            // Well formed, but the keys are not 32 bytes: the server would
-            // store the whole string as the password.
-            "ALTER ROLE ana WITH PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$a2V5:c2VydmVy';",
-            "CREATE ROLE ana LOGIN SUPERUSER;",
-            // Ways into superuser, by membership.
-            "CREATE ROLE ana LOGIN IN ROLE postgres;",
-            "CREATE ROLE ana LOGIN IN ROLE \"postgres\";",
-            "CREATE ROLE ana LOGIN IN ROLE POSTGRES;",
-            "CREATE ROLE ana LOGIN IN ROLE reporting, pg_execute_server_program;",
-            "CREATE ROLE ana NOLOGIN IN ROLE \"pg_write_server_files\";",
-            "CREATE ROLE ana NOLOGIN IN ROLE pg_read_server_files;",
-            "CREATE ROLE ana NOLOGIN IN ROLE pg_signal_backend;",
-            "CREATE ROLE ana NOLOGIN IN ROLE pg_checkpoint;",
-            // Every option `db::roles` never writes.
-            "CREATE ROLE ana LOGIN PASSWORD NULL;",
-            "ALTER ROLE ana WITH PASSWORD NULL;",
-            "CREATE ROLE ana LOGIN ENCRYPTED PASSWORD 'in the clear';",
-            "CREATE ROLE ana LOGIN IN GROUP reporting;",
-            "CREATE ROLE ana LOGIN ROLE bo;",
-            "CREATE ROLE ana LOGIN ADMIN bo;",
-            "CREATE ROLE ana LOGIN USER bo;",
-            "CREATE ROLE ana LOGIN INHERIT;",
-            "CREATE ROLE ana LOGIN CREATEDB;",
-            "CREATE ROLE ana LOGIN CREATEROLE;",
-            "CREATE ROLE ana LOGIN REPLICATION;",
-            "CREATE ROLE ana LOGIN BYPASSRLS;",
-            "ALTER ROLE ana WITH CREATEDB;",
-            "ALTER ROLE ana WITH BYPASSRLS;",
-            "ALTER ROLE ana WITH INHERIT;",
-            "ALTER ROLE ana RESET search_path;",
-            "ALTER ROLE ana RESET ALL;",
-            "CREATE ROLE ana;",
-            "ALTER ROLE ana SUPERUSER;",
-            "ALTER ROLE ana RENAME TO bo;",
-            // sqlparser cannot read a negative limit, so neither could the
-            // mode check: no limit is never written back.
-            "ALTER ROLE ana WITH CONNECTION LIMIT -1;",
-            "ALTER ROLE ana SET search_path = x;",
-            "GRANT SELECT ON t TO ana;",
-            "GRANT ALL ON t TO ana;",
-            // sqlparser cannot read a membership grant, so the mode check
-            // could not either: refused rather than run unread.
-            "GRANT reporting TO ana;",
-            "DROP ROLE ana;",
-            "CREATE ROLE ana NOLOGIN; DROP TABLE t;",
-            "",
-        ] {
-            assert!(!is_generated_role_change(pg, sql), "{sql}");
-        }
-        assert!(!is_generated_role_change(
-            Engine::Sqlite,
-            "CREATE ROLE app_rw NOLOGIN;"
-        ));
-    }
-
-    #[test]
-    fn the_grant_gate_admits_what_db_roles_writes() {
-        use crate::db::roles::{
-            GrantAction, GrantChange, GrantObject, PRIVILEGE_ORDER, grant_applies, grant_statements,
-        };
-        let pg = Engine::Postgres;
-        let objects = [
-            GrantObject::Database("shop".into()),
-            GrantObject::Schema("sa\"les".into()),
-            GrantObject::Relation {
-                schema: "Sales".into(),
-                name: "or ders".into(),
-                sequence: false,
-            },
-            GrantObject::Relation {
-                schema: "sales".into(),
-                name: "orders_id_seq".into(),
-                sequence: true,
-            },
-        ];
-        // Every privilege on every kind, applicable or not: the gate admits
-        // exactly the ones the builder writes, so the two cannot drift.
-        let mut written = 0;
-        for object in &objects {
-            for privilege in PRIVILEGE_ORDER {
-                for action in [GrantAction::Grant, GrantAction::Revoke] {
-                    let change = GrantChange {
-                        database: None,
-                        object: object.clone(),
-                        grantee: "An\"a".into(),
-                        privilege: privilege.into(),
-                        action,
-                    };
-                    let batches = grant_statements(&[change]);
-                    let applies = grant_applies(object, privilege);
-                    assert_eq!(batches.len(), usize::from(applies));
-                    for batch in batches {
-                        written += 1;
-                        assert!(is_generated_grant_change(pg, &batch.sql), "{}", batch.sql);
-                    }
-                }
-            }
-        }
-        assert!(written > 0);
-        let both = grant_statements(&[
-            GrantChange {
-                database: None,
-                object: objects[2].clone(),
-                grantee: "ana".into(),
-                privilege: "INSERT".into(),
-                action: GrantAction::Grant,
-            },
-            GrantChange {
-                database: None,
-                object: objects[2].clone(),
-                grantee: "ana".into(),
-                privilege: "SELECT".into(),
-                action: GrantAction::Revoke,
-            },
-        ]);
-        assert!(
-            is_generated_grant_change(pg, &both[0].sql),
-            "{}",
-            both[0].sql
-        );
-        assert!(is_generated_grant_change(
-            pg,
-            "GRANT SELECT, INSERT ON TABLE \"s\".\"t\" TO \"r\"; REVOKE USAGE ON SEQUENCE \"s\".\"q\" FROM \"r\";"
-        ));
-    }
-
-    #[test]
-    fn the_grant_gate_refuses_everything_else() {
-        let pg = Engine::Postgres;
-        for sql in [
-            "DROP TABLE \"s\".\"t\";",
-            "ALTER ROLE \"r\" WITH LOGIN;",
-            "SELECT 1;",
-            "GRANT ALL ON TABLE \"s\".\"t\" TO \"r\";",
-            "GRANT ALL PRIVILEGES ON TABLE \"s\".\"t\" TO \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO PUBLIC;",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"public\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO public;",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\" WITH GRANT OPTION;",
-            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" CASCADE;",
-            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" RESTRICT;",
-            "REVOKE GRANT OPTION FOR SELECT ON TABLE \"s\".\"t\" FROM \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\" GRANTED BY \"o\";",
-            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\" GRANTED BY \"o\";",
-            "GRANT SELECT ON ALL TABLES IN SCHEMA \"s\" TO \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\", \"q\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\", \"s\".\"u\" TO \"r\";",
-            "GRANT SELECT (\"c\") ON TABLE \"s\".\"t\" TO \"r\";",
-            "GRANT USAGE ON DATABASE \"d\" TO \"r\";",
-            "GRANT SELECT ON SCHEMA \"s\" TO \"r\";",
-            "GRANT INSERT ON SEQUENCE \"s\".\"q\" TO \"r\";",
-            "GRANT SELECT ON TABLE \"t\" TO \"r\";",
-            "GRANT CONNECT ON DATABASE \"a\".\"d\" TO \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO GROUP \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\"@\"h\";",
-            "GRANT EXECUTE ON FUNCTION f() TO \"r\";",
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\"; DROP TABLE x;",
-            "GRANT reporting TO ana;",
-            "",
-        ] {
-            assert!(!is_generated_grant_change(pg, sql), "{sql}");
-        }
-        assert!(!is_generated_grant_change(
-            Engine::Sqlite,
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\";"
-        ));
-    }
-
-    #[test]
-    fn a_generated_grant_is_never_read_as_a_read() {
-        for sql in [
-            "GRANT SELECT ON TABLE \"s\".\"t\" TO \"r\";",
-            "REVOKE SELECT ON TABLE \"s\".\"t\" FROM \"r\";",
-        ] {
-            assert!(is_generated_grant_change(Engine::Postgres, sql));
-            assert_eq!(classify(Engine::Postgres, sql).mode, Mode::Full, "{sql}");
-        }
-    }
-
-    #[test]
-    fn a_verifier_is_one_only_once_its_parts_decode_as_the_server_reads_them() {
-        use base64::Engine as _;
-        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-        let key = b64(&[7; 32]);
-        let short = b64(&[7; 31]);
-        let salt = b64(b"saltsaltsaltsalt");
-        let real = postgres_protocol::password::scram_sha_256(b"pw");
-        assert!(is_scram_verifier(&real), "{real}");
-        assert!(is_scram_verifier(&format!(
-            "SCRAM-SHA-256$4096:{salt}${key}:{key}"
-        )));
-        // The server reads the count into an `int`.
-        assert!(is_scram_verifier(&format!(
-            "SCRAM-SHA-256$2147483647:{salt}${key}:{key}"
-        )));
-        for bad in [
-            format!("SCRAM-SHA-256$2147483648:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$4294967295:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$+4096:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$-4096:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$0:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$99999999999:{salt}${key}:{key}"),
-            format!("SCRAM-SHA-256$4096:c2Fsd===${key}:{key}"),
-            format!("SCRAM-SHA-256$4096:${key}:{key}"),
-            format!("SCRAM-SHA-256$4096:{salt}${short}:{key}"),
-            format!("SCRAM-SHA-256$4096:{salt}${key}:{short}"),
-            format!("SCRAM-SHA-256$4096:{salt}${key}A:{key}"),
-        ] {
-            assert!(!is_scram_verifier(&bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn every_engine_that_opens_a_transaction_spells_one_the_gate_reads() {
         use crate::db::Engine;
 
@@ -7670,25 +7182,11 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_is_not_admitted_the_draft_shapes_its_grid_never_writes() {
-        let draft = "INSERT INTO \"s\".\"t\" (\"a\") VALUES ('1'); \
-                     INSERT INTO \"s\".\"t\" (\"a\") VALUES ('2')";
-        assert!(generated_writes(Engine::Postgres, draft).is_some());
-        assert_eq!(plugin_generated_writes(Engine::Postgres, draft), None);
-        let update = "UPDATE \"s\".\"t\" SET \"a\" = '1' WHERE \"id\" = '2'";
-        let batch = format!("BEGIN;\n{update};\nCOMMIT;");
-        assert!(plugin_generated_writes(Engine::Postgres, &batch).is_some());
-        let null = "DELETE FROM \"s\".\"t\" WHERE \"id\" = '2' AND \"b\" IS NULL";
-        assert!(generated_writes(Engine::Postgres, null).is_some());
-        assert_eq!(plugin_generated_writes(Engine::Postgres, null), None);
-    }
-
-    #[test]
     fn a_gated_batch_splits_into_its_writes_without_the_bracket() {
         let update = "UPDATE \"s\".\"t\" SET \"a\" = '1' WHERE \"id\" = '2'";
         assert_eq!(
             generated_writes(
-                Engine::Generic,
+                Engine::Postgres,
                 &format!("BEGIN;\n{update};\n{update};\nCOMMIT;")
             ),
             Some(vec![update.to_owned(), update.to_owned()])
@@ -7705,7 +7203,7 @@ mod tests {
             format!("BEGIN;\n{update};\nROLLBACK;"),
             format!("{update};\nCOMMIT;"),
         ] {
-            assert_eq!(generated_writes(Engine::Generic, &sql), None, "{sql}");
+            assert_eq!(generated_writes(Engine::Postgres, &sql), None, "{sql}");
         }
     }
 
@@ -8489,7 +7987,6 @@ mod tests {
             (Engine::SqlServer, "X'6869'"),
             (Engine::SqlServer, "0x"),
             (Engine::ClickHouse, "X'6869'"),
-            (Engine::Generic, r"E'\\x6869'"),
         ] {
             assert!(
                 !is_generated_write_on(engine, &update(value)),
@@ -9973,7 +9470,7 @@ mod tests {
             "EXPLAIN ANALYSE VERBOSE DELETE FROM t",
         ];
 
-        for engine in [Engine::Postgres, Engine::Generic] {
+        for engine in [Engine::Postgres] {
             for sql in cases {
                 assert_eq!(
                     classify(engine, sql),
@@ -10144,33 +9641,6 @@ mod tests {
     /// apart, and destroys what the object held before.
     #[test]
     fn classify_calls_replacing_a_data_holding_object_destructive() {
-        let cases: &[(&str, Destructive)] = &[
-            ("CREATE OR REPLACE TABLE t (a int)", Destructive::Drop),
-            (
-                "CREATE OR REPLACE TABLE t AS SELECT 1 AS a",
-                Destructive::Drop,
-            ),
-            ("CREATE OR REPLACE SCHEMA s", Destructive::Drop),
-        ];
-        for (sql, kind) in cases {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                Verdict {
-                    mode: Mode::Full,
-                    destructive: vec![*kind],
-                },
-                "{sql}"
-            );
-        }
-
-        for sql in [
-            "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
-            "CREATE TABLE t (a int)",
-            "CREATE SCHEMA s",
-            "INSERT INTO t SELECT * FROM u",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::WRITE, "{sql}");
-        }
         assert_eq!(
             classify(Engine::Postgres, "CREATE OR REPLACE VIEW v AS SELECT 1"),
             Verdict::WRITE,
@@ -10181,143 +9651,8 @@ mod tests {
         );
     }
 
-    fn unreadable_at(mode: Mode) -> Verdict {
-        Verdict {
-            mode,
-            destructive: vec![Destructive::Unreadable],
-        }
-    }
-
-    #[test]
-    fn generic_reads_as_unreadable_what_a_server_it_does_not_know_could_lex_otherwise() {
-        for sql in [
-            "/* /* */ DELETE FROM t -- */",
-            "/* /* */ SELECT 1 */",
-            "/*! DELETE FROM t */ SELECT 1",
-            r"SELECT '\'' ; DELETE FROM t; -- '",
-            r#"SELECT "a\" FROM t"#,
-        ] {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                unreadable_at(Mode::ReadWrite),
-                "{sql}"
-            );
-        }
-        for (sql, verdict) in [
-            ("/* a comment */ SELECT 1", Verdict::READ),
-            ("SELECT '/* not a comment */', 'a\"b'", Verdict::READ),
-            ("DELETE FROM t WHERE a = 1 -- /* \\", Verdict::WRITE),
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), verdict, "{sql}");
-        }
-    }
-
-    #[test]
-    fn generic_reads_as_unreadable_a_dollar_quote_db2_reads_as_a_name() {
-        for sql in [
-            "SELECT * FROM (SELECT 1 FROM SYSIBM.SYSDUMMY1) T(\"$$\") WHERE 1 = $$; \
-             DELETE FROM DELVETEST.GATE WHERE ID=1 --$$",
-            "SELECT * FROM (SELECT 1 FROM SYSIBM.SYSDUMMY1) T(\"$$\") WHERE 1 = $$; \
-             DELETE FROM DELVETEST.GATE --$$",
-            "SELECT * FROM (SELECT 1 FROM SYSIBM.SYSDUMMY1) T(\"$$\") WHERE 1 = $$;\n\
-             DROP TABLE DELVETEST.GATE --$$",
-            "SELECT * FROM (SELECT 1 FROM SYSIBM.SYSDUMMY1) T(\"$A$\") WHERE 1 = $a$; \
-             DELETE FROM DELVETEST.GATE WHERE ID=1 --$a$",
-            "SELECT 1 FROM SYSIBM.SYSDUMMY1 WHERE 1 = $$; \
-             DELETE FROM DELVETEST.GATE WHERE ID=1; SELECT 1 FROM SYSIBM.SYSDUMMY1 $$",
-            "SELECT $1$ ; DELETE FROM t WHERE id=1; SELECT $1$",
-        ] {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                unreadable_at(Mode::ReadWrite),
-                "{sql}"
-            );
-        }
-        for sql in [
-            "SELECT '$$' FROM t",
-            "SELECT \"a$$\" FROM t",
-            "SELECT a$$ FROM t",
-            "SELECT * FROM V$SESSION",
-            "SELECT 1 /* $$ */",
-            "-- $$\nSELECT 1",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::READ, "{sql}");
-        }
-    }
-
-    #[test]
-    fn generic_reads_as_unreadable_any_executable_comment() {
-        for sql in [
-            "/*! SELECT $$ INTO OUTFILE '/tmp/x' FROM t AS $$ */",
-            "/*!50000 SELECT $$ INTO OUTFILE '/tmp/x' FROM t AS $$ */",
-            "/*! SELECT $$ ; DELETE FROM t ; SELECT $$ */",
-            "SELECT 1 FROM t WHERE 1 = /*! $$ ; DELETE FROM t ; SELECT $$ */",
-            "/*!\nSELECT $$ ; DELETE FROM t ; SELECT $$ */",
-            "/*! SELECT $1$ ; DELETE FROM t ; SELECT $1$ */",
-            "/*! SELECT \"a\\\" FROM t */",
-            "/*! SELECT 1 /* /* */ DELETE FROM t -- */ */",
-            "/*! DELETE FROM t */",
-            "SELECT 1 /*!99999 ; DELETE FROM t */",
-            "SELECT 1 /*! */",
-            "SELECT 1 /*M! INTO OUTFILE '/tmp/x' */",
-            "SELECT 1 /*M!100100 ; DELETE FROM t */",
-        ] {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                unreadable_at(Mode::ReadWrite),
-                "{sql:?}"
-            );
-        }
-        for sql in [
-            "SELECT '/*!' FROM t",
-            "SELECT 1 -- /*! $$ */",
-            "SELECT 1 /* ! */",
-            "SELECT 1 /* M! */",
-            "SELECT '/*M!' FROM t",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::READ, "{sql:?}");
-        }
-    }
-
-    #[test]
-    fn generic_reads_as_unreadable_a_line_comment_a_lone_carriage_return_may_end() {
-        for sql in [
-            "SELECT 1 -- x\r; DELETE FROM t WHERE id=1; --",
-            "SELECT 1\r--\r; DELETE FROM t WHERE id=1",
-            "SELECT 1; --\rDELETE FROM t WHERE id=1",
-            "/*\r*/--\rDELETE FROM t WHERE id=1",
-            "SELECT 1 /* x */ --\rDELETE FROM t WHERE id=1",
-            "-- line one\n-- line two\rDELETE FROM t WHERE id=1",
-            "-- line one\r\n-- line two\rDELETE FROM t WHERE id=1",
-            "-- c\rDELETE FROM t WHERE id=1",
-            "--\rDROP TABLE t",
-            "--\rTRUNCATE t",
-            "--\rCREATE TABLE zz (a int)",
-        ] {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                unreadable_at(Mode::ReadWrite),
-                "{sql:?}"
-            );
-        }
-        for sql in [
-            "-- c\r\nSELECT 1",
-            "SELECT 1 -- c\r",
-            "SELECT 1\r\nFROM t\r\n",
-            "SELECT 1\rFROM t",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::READ, "{sql:?}");
-        }
-    }
-
-    /// DuckDB's tokenizer ends a `--` comment at a carriage return as well as a
-    /// newline, and sqlparser's DuckDB dialect only at a newline, so
-    /// `SELECT 1 -- c\r; DROP TABLE t` was a read to the classifier and a
-    /// `DROP` to the server, run with no confirmation and, with no hold behind
-    /// DuckDB's Read-only, in Read-only too. Snowflake's and SQL Server's lexers
-    /// are not known to agree either. Postgres's dialect already ends the
-    /// comment where Postgres does, and MySQL, MariaDB, SQLite and Turso end it
-    /// at a newline as sqlparser does.
+    /// SQL Server's lexer is not known to agree on a lone carriage return
+    /// ending a `--` comment.
     #[test]
     fn a_line_comment_a_lone_carriage_return_may_end_is_unreadable_where_lexers_part() {
         let parted = [
@@ -10327,7 +9662,7 @@ mod tests {
             "-- one\n-- two\rTRUNCATE t",
         ];
         let agreed = ["-- c\r\nSELECT 1", "SELECT 1 -- c\r", "SELECT 1\rFROM t"];
-        for engine in [Engine::SqlServer, Engine::Generic] {
+        for engine in [Engine::SqlServer] {
             for sql in parted {
                 let verdict = classify(engine, sql);
                 assert!(
@@ -10384,33 +9719,13 @@ mod tests {
             "SELECT set_config(name, 'off', false) FROM t",
             "SELECT set_config('default_transaction_' || 'read_only', 'off', false)",
         ];
-        let generic_tx = [
-            "SET transaction_read_only = 0",
-            "SET transaction_read_only = OFF",
-            "SET @@transaction_read_only = 0",
-            "SET @@session.transaction_read_only = OFF",
-            "SET SESSION transaction_read_only = 0",
-            "SET GLOBAL transaction_read_only = 0",
-            "SET tx_read_only = 0",
-            "SET autocommit = 1, transaction_read_only = 0",
-            "SET transaction_read_only = DEFAULT",
-            "START TRANSACTION READ WRITE",
-            "SET TRANSACTION READ WRITE",
-            "SET SESSION TRANSACTION READ WRITE",
-        ];
-        let lifts = |engines: &[Engine], cases: &[&str]| {
-            for &engine in engines {
-                for sql in cases {
-                    assert!(
-                        classify(engine, sql).mode >= Mode::ReadWrite,
-                        "{engine:?} {sql}: {:?}",
-                        classify(engine, sql)
-                    );
-                }
-            }
-        };
-        lifts(&[Engine::Postgres, Engine::Generic], &postgres);
-        lifts(&[Engine::Generic], &generic_tx);
+        for sql in postgres {
+            assert!(
+                classify(Engine::Postgres, sql).mode >= Mode::ReadWrite,
+                "{sql}: {:?}",
+                classify(Engine::Postgres, sql)
+            );
+        }
 
         for sql in [
             "SET search_path = x",
@@ -10430,7 +9745,7 @@ mod tests {
 
     /// Advancing a sequence writes, and no engine's read-only hold stops it
     /// for every sequence: Postgres lets a temporary one advance in a read-only
-    /// transaction, and Db2 reached through Generic holds nothing at all.
+    /// transaction.
     #[test]
     fn advancing_a_sequence_is_a_write_on_every_engine() {
         let engines = Engine::ALL
@@ -10453,44 +9768,24 @@ mod tests {
                 );
             }
         }
-        // `s.NEXTVAL` only where the server spells an advance that way: Db2
-        // and Oracle behind Generic. Anywhere else, and quoted anywhere, it is
-        // a column.
-        for sql in [
-            "SELECT s.NEXTVAL FROM SYSIBM.SYSDUMMY1",
-            "SELECT DELVETEST.SEQ.NEXTVAL FROM SYSIBM.SYSDUMMY1",
-            "SELECT a FROM t WHERE id = s.nextval",
-            "VALUES (DELVETEST.SEQ.NEXTVAL)",
-            "SET DELVETEST.VV = DELVETEST.SEQ.NEXTVAL",
-        ] {
-            assert!(
-                classify(Engine::Generic, sql).mode >= Mode::ReadWrite,
-                "{sql}: {:?}",
-                classify(Engine::Generic, sql)
-            );
-        }
         for (engine, sql) in [
             (Engine::Postgres, "SELECT t.nextval FROM t"),
             (Engine::Postgres, "SELECT t.\"nextval\" FROM t"),
             (Engine::SqlServer, "SELECT t.nextval FROM t"),
-            (Engine::Generic, "SELECT t.\"NEXTVAL\" FROM t"),
         ] {
             assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
         }
-        for engine in [Engine::Postgres, Engine::Generic] {
-            assert_eq!(
-                classify(engine, "SELECT \"nextval\"('s')").mode,
-                Mode::ReadWrite,
-                "{engine:?}"
-            );
-            for sql in [
-                "SELECT currval('s')",
-                "SELECT nextval_at, next, value FROM t",
-                "SELECT 'nextval(1)' FROM t",
-                "SELECT 1 -- nextval('s')",
-            ] {
-                assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
-            }
+        assert_eq!(
+            classify(Engine::Postgres, "SELECT \"nextval\"('s')").mode,
+            Mode::ReadWrite,
+        );
+        for sql in [
+            "SELECT currval('s')",
+            "SELECT nextval_at, next, value FROM t",
+            "SELECT 'nextval(1)' FROM t",
+            "SELECT 1 -- nextval('s')",
+        ] {
+            assert_eq!(classify(Engine::Postgres, sql), Verdict::READ, "{sql}");
         }
     }
 
@@ -10498,148 +9793,23 @@ mod tests {
     /// configuration reloaded, or a statement sent down another connection.
     #[test]
     fn a_call_the_read_only_hold_does_not_stop_needs_full() {
-        for engine in [Engine::Postgres, Engine::Generic] {
-            for sql in [
-                "SELECT pg_terminate_backend(123)",
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'x'",
-                "SELECT pg_cancel_backend(123)",
-                "SELECT pg_catalog.pg_reload_conf()",
-                "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
-                "SELECT * FROM dblink('dbname=x', 'DELETE FROM t RETURNING 1') AS r(a int)",
-            ] {
-                assert_eq!(classify(engine, sql).mode, Mode::Full, "{engine:?} {sql}");
-            }
+        for sql in [
+            "SELECT pg_terminate_backend(123)",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'x'",
+            "SELECT pg_cancel_backend(123)",
+            "SELECT pg_catalog.pg_reload_conf()",
+            "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
+            "SELECT * FROM dblink('dbname=x', 'DELETE FROM t RETURNING 1') AS r(a int)",
+        ] {
+            assert_eq!(classify(Engine::Postgres, sql).mode, Mode::Full, "{sql}");
         }
     }
 
-    /// Nothing on a Generic server holds Read-only, and what a function does
-    /// cannot be read off its call, so a call to anything but a known
-    /// side-effect-free built-in needs Read-write there. Built-in engines keep
-    /// reading such a call as a read, since their hold stops what it writes.
-    #[test]
-    fn generic_read_only_refuses_a_call_to_a_function_it_does_not_know() {
-        for sql in [
-            "SELECT delvetest.upd_f()",
-            "SELECT upd_f()",
-            "SELECT * FROM delvetest.upd_f()",
-            "SELECT 1 WHERE delvetest.upd_f() = 1",
-            "VALUES (delvetest.upd_f())",
-            "SELECT * FROM TABLE(DELVETEST.UPD_TF())",
-            "SELECT * FROM TABLE(DELVETEST.UPD_TF()) AS T",
-            "SELECT COUNT(*) FROM TABLE(DELVETEST.UPD_TF()) x WHERE 1=0",
-            "WITH t AS (SELECT * FROM TABLE(DELVETEST.UPD_TF()) x) SELECT * FROM t",
-            "SET DELVETEST.VV = (SELECT COUNT(*) FROM TABLE(DELVETEST.UPD_TF()) x)",
-            "SELECT myschema.upper(x) FROM t",
-            "SELECT \"UPPER\"(x) FROM t",
-            "SELECT count(upd_f()) FROM t",
-            "SELECT 1 FROM t ORDER BY upd_f()",
-            "SELECT 1 FROM t GROUP BY upd_f()",
-            "SELECT * FROM t JOIN u ON upd_f() = 1",
-            "SELECT CAST(upd_f() AS INT)",
-            "SELECT CASE WHEN upd_f() = 1 THEN 1 END",
-            "SELECT * FROM t WHERE x IN (SELECT upd_f())",
-            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = upd_f())",
-            "SELECT 1 UNION SELECT upd_f()",
-            "EXPLAIN ANALYZE SELECT upd_f()",
-        ] {
-            assert!(
-                classify(Engine::Generic, sql).mode >= Mode::ReadWrite,
-                "{sql}: {:?}",
-                classify(Engine::Generic, sql)
-            );
+    fn unreadable_at(mode: Mode) -> Verdict {
+        Verdict {
+            mode,
+            destructive: vec![Destructive::Unreadable],
         }
-        for sql in [
-            "SELECT count(*), upper(x), coalesce(a, b), cast(x as int), current_date, \
-             substr(x, 1, 2) FROM t",
-            "SELECT max(a), min(b), sum(c), avg(d), count(DISTINCT e) FROM t GROUP BY f",
-            "SELECT lower(name), length(name), trim(name), round(v, 2), abs(v) FROM t",
-            "SELECT row_number() OVER (ORDER BY a), lag(a) OVER (ORDER BY a) FROM t",
-            "SELECT current_timestamp, year(d), nullif(a, b), concat(a, b) FROM t",
-            "SELECT * FROM t WHERE upper(x) = 'A' AND replace(y, 'a', 'b') LIKE 'c%'",
-            "SELECT extract(year FROM d), substring(x FROM 2), position('a' IN x) FROM t",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::READ, "{sql}");
-        }
-        for sql in [
-            "SELECT delvetest.upd_f()",
-            "SELECT * FROM TABLE(DELVETEST.UPD_TF())",
-        ] {
-            assert_eq!(classify(Engine::Postgres, sql), Verdict::READ, "{sql}");
-        }
-    }
-
-    /// Db2 ends a query with its isolation clause, `WITH UR|CS|RS|RR`, and
-    /// takes `VALUES 1` without parentheses, neither of which sqlparser's
-    /// Generic dialect parses. They read as what they are, and whatever else
-    /// the submission holds is read as strictly as ever.
-    #[test]
-    fn generic_reads_db2_isolation_clauses_and_bare_values() {
-        for sql in [
-            "SELECT * FROM t WITH UR",
-            "SELECT a FROM t WHERE b = 1 with cs;",
-            "SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY WITH RS",
-            "SELECT 1 FROM t WITH RR; SELECT 2 FROM u WITH UR",
-            "VALUES 1",
-            "VALUES 1, 2",
-            "values current_date",
-            "VALUES (1, 'a'), (2, 'b')",
-            "VALUES upper('a'); SELECT 1 FROM t WITH UR",
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), Verdict::READ, "{sql}");
-        }
-        for (sql, verdict) in [
-            (
-                "SELECT 1 FROM t WITH UR; DELETE FROM t WHERE id = 1",
-                Verdict::WRITE,
-            ),
-            ("DELETE FROM t WHERE id = 1 WITH UR", Verdict::WRITE),
-            (
-                "VALUES 1; DROP TABLE t",
-                Verdict::destroys(Destructive::Drop),
-            ),
-            ("VALUES upd_f()", Verdict::WRITE),
-            ("VALUES DELVETEST.SEQ.NEXTVAL", Verdict::WRITE),
-            ("SELECT upd_f() FROM t WITH UR", Verdict::WRITE),
-        ] {
-            assert_eq!(classify(Engine::Generic, sql), verdict, "{sql}");
-        }
-        for sql in [
-            "SELECT * FROM t WITH RS USE AND KEEP EXCLUSIVE LOCKS",
-            "SELECT * FROM t WITH UR UR",
-            "SELECT * FROM t WITH \"UR\"",
-            "VALUES",
-        ] {
-            assert_eq!(
-                classify(Engine::Generic, sql),
-                unreadable_at(Mode::ReadWrite),
-                "{sql}"
-            );
-        }
-    }
-
-    /// The filter bar's raw text is spliced into the preview, and the preview
-    /// goes through the same gate: a call in it is read as it is anywhere.
-    #[test]
-    fn a_generic_preview_filter_calling_an_unknown_function_needs_read_write() {
-        let preview = |filter: &str| {
-            crate::explorer::preview_sql(Engine::Generic, "DELVETEST", "INJ", filter, Some(100), 0)
-        };
-        for filter in [
-            "ID = DELVETEST.UPD_F()",
-            "ID IN (SELECT C FROM TABLE(DELVETEST.UPD_TF()) T)",
-            "ID = DELVETEST.SEQ.NEXTVAL",
-            "ID = NEXT VALUE FOR DELVETEST.SEQ",
-        ] {
-            let sql = preview(filter);
-            assert!(
-                classify(Engine::Generic, &sql).mode >= Mode::ReadWrite,
-                "{sql}: {:?}",
-                classify(Engine::Generic, &sql)
-            );
-        }
-        let sql = preview("upper(V) = 'A'");
-        assert!(is_generated_select(Engine::Generic, &sql), "{sql}");
-        assert_eq!(classify(Engine::Generic, &sql), Verdict::READ, "{sql}");
     }
 
     #[test]

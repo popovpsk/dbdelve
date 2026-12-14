@@ -48,46 +48,6 @@ impl Channel {
             Self::Nightly => "dbdelve-nightly",
         }
     }
-
-    /// The bundle's `CFBundleIdentifier`, which the Keychain scopes saved
-    /// passwords to.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn bundle_identifier(self) -> &'static str {
-        match self {
-            Self::Stable => "com.shayanabbas.dbdelve",
-            Self::Nightly => "com.shayanabbas.dbdelve.nightly",
-        }
-    }
-
-    /// The bundle's executable, and its name without `.app`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn bundle_executable(self) -> &'static str {
-        self.display_name()
-    }
-
-    /// The app as the disk image holds it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn app_bundle(self) -> String {
-        format!("{}.app", self.bundle_executable())
-    }
-
-    /// The macOS release asset for `version`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn disk_image(self, version: &str) -> String {
-        match self {
-            Self::Stable => format!("DBDelve-{version}.dmg"),
-            Self::Nightly => format!("DBDelve-Nightly-{version}.dmg"),
-        }
-    }
-
-    /// The Inno Setup AppId, which names the install's Uninstall entry.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn windows_app_id(self) -> &'static str {
-        match self {
-            Self::Stable => "{300CEAF2-D7A2-4D97-B94B-20ED16631AF4}",
-            Self::Nightly => "{221ADDEE-C041-4E6A-A2E9-72E92DF71DCF}",
-        }
-    }
 }
 
 /// What this app sends as its HTTP user agent.
@@ -127,14 +87,6 @@ mod tests {
         let stable = Channel::Stable;
         assert_eq!(stable.display_name(), "DBDelve");
         assert_eq!(stable.slug(), "dbdelve");
-        assert_eq!(stable.bundle_identifier(), "com.shayanabbas.dbdelve");
-        assert_eq!(stable.bundle_executable(), "DBDelve");
-        assert_eq!(stable.app_bundle(), "DBDelve.app");
-        assert_eq!(stable.disk_image("0.8.0"), "DBDelve-0.8.0.dmg");
-        assert_eq!(
-            stable.windows_app_id(),
-            "{300CEAF2-D7A2-4D97-B94B-20ED16631AF4}"
-        );
     }
 
     #[test]
@@ -142,19 +94,5 @@ mod tests {
         let nightly = Channel::Nightly;
         assert_eq!(nightly.display_name(), "DBDelve Nightly");
         assert_eq!(nightly.slug(), "dbdelve-nightly");
-        assert_eq!(
-            nightly.bundle_identifier(),
-            "com.shayanabbas.dbdelve.nightly"
-        );
-        assert_eq!(nightly.bundle_executable(), "DBDelve Nightly");
-        assert_eq!(nightly.app_bundle(), "DBDelve Nightly.app");
-        assert_eq!(
-            nightly.disk_image("0.7.4-nightly.20261116.12"),
-            "DBDelve-Nightly-0.7.4-nightly.20261116.12.dmg"
-        );
-        assert_eq!(
-            nightly.windows_app_id(),
-            "{221ADDEE-C041-4E6A-A2E9-72E92DF71DCF}"
-        );
     }
 }

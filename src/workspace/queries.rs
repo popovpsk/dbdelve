@@ -415,7 +415,7 @@ impl Workspace {
             // keystroke on is what lets that one have it.
             if matches!(
                 profile.session.active_object().map(|tab| &tab.body),
-                Some(ObjectBody::Diagram { .. } | ObjectBody::Users { .. })
+                Some(ObjectBody::Diagram { .. })
             ) {
                 cx.propagate();
                 return;
@@ -2207,11 +2207,6 @@ impl Workspace {
             .as_ref()
             .filter(|_| refusal_applies)
             .and_then(|binding| profile.bound_write_refusal(binding));
-        // A role change runs on a session of its own (`generated_apart`):
-        // roles are the server's, and on the shared session a transaction
-        // open there, or one a `BEGIN` of another tab opens before the change
-        // takes the session, would hold it, and its rollback undo it.
-        let role_change = matches!(refresh, Some(Refresh::Roles));
         // A write dbdelve generated for the grid: an Apply edits batch, an
         // Insert, a Delete row or a Row send.
         let edit = matches!(
@@ -2415,7 +2410,7 @@ impl Workspace {
         // Cancel stops what that session is running only while it is running
         // this tab's statement (`Connection::query_bound`).
         let cancel = match (&lane, &binding) {
-            (None, None) if !role_change => CancelToken::default(),
+            (None, None) => CancelToken::default(),
             _ => CancelToken::alongside(),
         };
         let started = std::time::Instant::now();
@@ -2717,7 +2712,8 @@ impl Workspace {
         // transaction is about the one open then, not one opened since. A role
         // change runs on a session of its own, and its failure says nothing
         // of the transaction on this one.
-        let own_sent_at = (binding.is_none() && !role_change)
+        let own_sent_at = binding
+            .is_none()
             .then(|| self.issued_to(&id, generation))
             .flatten()
             .map(|profile| profile.transaction_sends());
@@ -2759,8 +2755,7 @@ impl Workspace {
                     ObjectBody::Relation { limit, .. } => *limit,
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
-                    | ObjectBody::Diagram { .. }
-                    | ObjectBody::Users { .. } => None,
+                    | ObjectBody::Diagram { .. } => None,
                 }),
             Tab::Object(_) | Tab::Query(_) => None,
         };
@@ -2924,7 +2919,6 @@ impl Workspace {
                     fed.as_ref(),
                     preview_limit,
                 ),
-                (None, true, _, None) if role_change => connection.generated_apart(&sql, &cancel),
                 (None, true, ..) => {
                     connection.generated(&sql, &cancel, fed.as_ref(), preview_limit)
                 }
@@ -2956,8 +2950,7 @@ impl Workspace {
             // on a session apart, whose probe would wait on the session's lock
             // behind another tab's long statement.
             let failed = result.is_err() || matches!(read_back, Some(Err(_)));
-            let apart = role_change && generated && verification.is_none() && binding.is_none();
-            let lost = !alongside && !apart && failed && connection.is_lost();
+            let lost = !alongside && failed && connection.is_lost();
             (
                 result,
                 lost,
@@ -3348,20 +3341,10 @@ impl Workspace {
                         }
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
-                            // A role change whose Users tab closed under it
-                            // may still have changed the roles: they are read
-                            // again, or the tree and a reopened tab keep the
-                            // list from before it.
-                            if role_change {
-                                profile.roles = RolesState::Unloaded;
-                            }
                             // A tab closed mid-run has no slot, but the
                             // connection's row still has to say it failed.
                             if lost && bound_db.is_none() {
                                 workspace.rebuild_connections(cx);
-                            }
-                            if role_change {
-                                workspace.load_roles(&id, cx);
                             }
                             return;
                         };
@@ -3758,17 +3741,11 @@ impl Workspace {
                                 error.position = error
                                     .position
                                     .and_then(|position| position.checked_sub(prefix));
-                                // The Users tab draws no result pane, so a
-                                // role change the server refused says why in
-                                // the status bar. A cancel was the user's own.
-                                let refused = (!cancelled
-                                    && matches!(refresh, Some(Refresh::Roles)))
-                                .then(|| error.message.clone());
                                 *state = match restored {
                                     Some(previous) if cancelled => previous,
                                     _ => QueryState::Failed(error),
                                 };
-                                (false, false, None, Vec::new(), refused, landed)
+                                (false, false, None, Vec::new(), None, landed)
                             }
                         }
                     };
@@ -4032,7 +4009,6 @@ impl Workspace {
                             // Landed where it stands, above.
                             Refresh::Row { .. } => {}
                             Refresh::Relation { id, .. } => workspace.refresh_relation(id, cx),
-                            Refresh::Roles => workspace.load_roles(&id, cx),
                         }
                     }
                     // A refresh belongs to a generated edit, so the run that

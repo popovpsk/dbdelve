@@ -15,7 +15,6 @@ legacy Postgres(
             client_key: None,
             statement_timeout: 0,
             ssh: None,
-            ssm: None,
             proxy: None,
             schema: None,
             time_zone: None,
@@ -59,7 +58,6 @@ pg Postgres(
                     ..
                 },
             ),
-            ssm: None,
             proxy: None,
             schema: Some(
                 "billing",
@@ -88,7 +86,6 @@ alias Postgres(
             client_key: None,
             statement_timeout: 0,
             ssh: None,
-            ssm: None,
             proxy: None,
             schema: None,
             time_zone: None,
@@ -124,7 +121,6 @@ mssql SqlServer(
         client_key: None,
         statement_timeout: 0,
         ssh: None,
-        ssm: None,
         proxy: None,
         schema: Some(
             "dbo",
@@ -152,7 +148,6 @@ redis Redis(
         client_key: None,
         statement_timeout: 0,
         ssh: None,
-        ssm: None,
         proxy: None,
         schema: None,
         time_zone: None,
@@ -189,7 +184,6 @@ clk ClickHouse(
                 ..
             },
         ),
-        ssm: None,
         proxy: None,
         schema: None,
         time_zone: None,
@@ -215,7 +209,6 @@ proxied ClickHouse(
         client_key: None,
         statement_timeout: 0,
         ssh: None,
-        ssm: None,
         proxy: Some(
             Proxy {
                 kind: HttpConnect,

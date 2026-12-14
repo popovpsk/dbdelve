@@ -1707,79 +1707,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_restored_onto_an_engine_that_refuses_its_bars_keeps_its_filter() {
-        // Derived, the refused bar would drop out and the tab would read every
-        // row; kept, the run refuses it and says why.
-        let filter = r#""name" ILIKE '%50\%%' ESCAPE '\'"#;
-        let stored = store::StoredObject {
-            database: None,
-            schema: "public".into(),
-            name: "accounts".into(),
-            routine: false,
-            structure: false,
-            diagram: false,
-            diagram_view: None,
-            kind: RelationKind::default(),
-            filter: filter.into(),
-            filter_engine: Some(Engine::Postgres.as_str().into()),
-            origin: None,
-            filters: Vec::new(),
-            active: true,
-            bars: vec![store::StoredFilter {
-                column: "name".into(),
-                value: "50%".into(),
-                operator: Operator::Contains.slug().into(),
-                conjunction: "AND".into(),
-                raw: false,
-            }],
-        };
-        let (restored, bars) = restored_filter(Engine::Generic, &stored);
-        assert_eq!(restored, filter);
-        assert_eq!(refusal(Engine::Generic, &bars), Some(LIKE_PLAIN_REFUSAL));
-    }
-
-    #[test]
-    fn a_refused_bar_is_saved_and_narrows_again_where_it_is_accepted() {
-        let refused = FilterBar {
-            column: Some("name".into()),
-            operator: Operator::Contains,
-            value: "50%".into(),
-            ..FilterBar::default()
-        };
-        let accepted = FilterBar {
-            column: Some("id".into()),
-            operator: Operator::Greater,
-            value: "1".into(),
-            ..FilterBar::default()
-        };
-        let saved = applied_filters(Engine::Generic, &[refused.clone(), accepted.clone()]);
-        assert_eq!(saved, [refused.clone(), accepted.clone()]);
-
-        let stored = store::StoredObject {
-            database: None,
-            schema: "public".into(),
-            name: "accounts".into(),
-            routine: false,
-            structure: false,
-            diagram: false,
-            diagram_view: None,
-            kind: RelationKind::default(),
-            filter: "kept as written".into(),
-            filter_engine: Some(Engine::Generic.as_str().into()),
-            origin: None,
-            filters: Vec::new(),
-            active: true,
-            bars: saved.iter().map(stored_filter).collect(),
-        };
-        let (restored, _) = restored_filter(Engine::Postgres, &stored);
-        assert_eq!(
-            restored,
-            derived_filter(Engine::Postgres, &[refused, accepted], &[])
-        );
-        assert!(restored.contains("50"), "{restored}");
-    }
-
-    #[test]
     fn a_tab_restored_onto_its_own_engine_runs_the_filter_it_ran() {
         // Spelled by a column type the restore has not loaded: re-derived, it
         // would be `N'0x00FF'`, match nothing, and miss the grid snapshot.
@@ -2161,31 +2088,5 @@ mod tests {
             sql::is_generated_write_on(engine, &update),
             "{update} was refused on {engine:?}"
         );
-    }
-
-    #[test]
-    fn plain_like_writes_no_escape_and_refuses_a_value_that_needs_one() {
-        let predicate =
-            |operator, value| bar_predicate(Engine::Generic, &bar(Some("c"), operator, value), &[]);
-        for (operator, value, expected) in [
-            (Operator::Contains, "ab", r#""c" LIKE '%ab%'"#),
-            (Operator::StartsWith, "ab", r#""c" LIKE 'ab%'"#),
-            (Operator::EndsWith, "ab", r#""c" LIKE '%ab'"#),
-            (Operator::NotContains, "ab", r#""c" NOT LIKE '%ab%'"#),
-            (Operator::Contains, "it's", r#""c" LIKE '%it''s%'"#),
-        ] {
-            let written = predicate(operator, value).expect("written");
-            assert_eq!(written, expected);
-            let sql = explorer::preview_sql(Engine::Generic, "public", "t", &written, Some(100), 0);
-            assert!(sql::is_generated_select(Engine::Generic, &sql), "{sql}");
-        }
-        for value in ["50%", "a_b", r"a\b", "a[b"] {
-            let bars = [bar(Some("c"), Operator::Contains, value)];
-            assert_eq!(predicate(Operator::Contains, value), None);
-            assert_eq!(refusal(Engine::Generic, &bars), Some(LIKE_PLAIN_REFUSAL));
-            assert_eq!(refusal(Engine::Postgres, &bars), None);
-        }
-        let equals = [bar(Some("c"), Operator::Equals, "50%")];
-        assert_eq!(refusal(Engine::Generic, &equals), None);
     }
 }

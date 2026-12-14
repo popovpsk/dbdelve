@@ -261,7 +261,7 @@ impl Workspace {
         // snapshot it was restored with.
         if matches!(
             self.profile().map(|profile| &profile.state),
-            Some(ProfileState::Connecting { .. })
+            Some(ProfileState::Connecting)
         ) {
             return;
         }
@@ -296,10 +296,6 @@ impl Workspace {
             }
             ObjectBody::Diagram { .. } => {
                 self.load_diagram(id, cx);
-                return;
-            }
-            ObjectBody::Users { .. } => {
-                self.show_users(cx);
                 return;
             }
             ObjectBody::Routine(_) => return,
@@ -358,8 +354,7 @@ impl Workspace {
                     } => Some((filter.clone(), sort.clone(), *limit, *offset)),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
-                    | ObjectBody::Diagram { .. }
-                    | ObjectBody::Users { .. } => None,
+                    | ObjectBody::Diagram { .. } => None,
                 }
             })
         else {
@@ -784,14 +779,6 @@ impl Workspace {
                     (NodeKind::Routine, _, Some(_)) => self.open_node(node, window, cx),
                     _ => {}
                 }
-            }
-            NodeAction::ShowGrants => {
-                let kind = match node.kind {
-                    NodeKind::Relation(kind) => relation_kind_label(kind),
-                    NodeKind::Sequence => "sequence",
-                    _ => return,
-                };
-                self.show_object_grants(node, kind, window, cx);
             }
             NodeAction::NewQueryHere => {
                 if !self.make_front(&node.profile, cx) {
@@ -1492,9 +1479,7 @@ impl Workspace {
                             }
                             *structure = loaded(result);
                         }
-                        ObjectBody::Routine(_)
-                        | ObjectBody::Diagram { .. }
-                        | ObjectBody::Users { .. } => {}
+                        ObjectBody::Routine(_) | ObjectBody::Diagram { .. } => {}
                     }
                     let pages_by_key = profile.config.engine().pages_by_key();
                     cx.notify();
@@ -2932,17 +2917,6 @@ fn loaded(result: Result<Structure, DbError>) -> StructureState {
     match result {
         Ok(structure) => StructureState::Loaded(structure),
         Err(error) => StructureState::Failed(error.message),
-    }
-}
-
-/// What Show Grants calls a relation of `kind` under its title.
-fn relation_kind_label(kind: RelationKind) -> &'static str {
-    match kind {
-        RelationKind::Table | RelationKind::PartitionedTable => "table",
-        RelationKind::View => "view",
-        RelationKind::MaterializedView => "materialized view",
-        RelationKind::ForeignTable => "foreign table",
-        RelationKind::Dictionary => "dictionary",
     }
 }
 

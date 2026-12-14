@@ -17,7 +17,7 @@ use gpui_component::{Disableable, Sizable, input::Input, tooltip::Tooltip};
 
 use crate::{
     Workspace,
-    actions::{CheckForUpdates, LimitTarget},
+    actions::LimitTarget,
     channel::Channel,
     fuzzy::{Fuzzy, Query},
     icons::icon,
@@ -116,11 +116,9 @@ enum SettingId {
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
-    CheckForUpdates,
-    /// This build's, with a check run now.
+    /// This build's version.
     Version,
     VerboseLogging,
-    ImportFromStable,
     MatchSystemAppearance,
     Theme,
     SystemTheme(Appearance),
@@ -316,23 +314,14 @@ fn setting_rows() -> Vec<SettingRow> {
              some.",
             &["sidebar", "tree", "number", "total", "filter"],
         ),
-        row(
-            SettingId::CheckForUpdates,
-            SettingsTab::General,
-            "Updates",
-            "Check for updates",
-            "One request to GitHub at launch to see whether a newer release \
-             exists. Nothing is sent about you or your databases.",
-            &["update", "release", "version", "github"],
-        ),
         // Described by the build it is on, which no `&'static str` can say.
         SettingRow {
             id: SettingId::Version,
             tab: SettingsTab::General,
-            group: "Updates",
+            group: "About",
             title: "Version",
             description: None,
-            keywords: &["update", "release", "about", "check", "build"],
+            keywords: &["version", "about", "build"],
         },
         row(
             SettingId::VerboseLogging,
@@ -352,24 +341,6 @@ fn setting_rows() -> Vec<SettingRow> {
                 "bug",
                 "report",
                 "verbose",
-            ],
-        ),
-        row(
-            SettingId::ImportFromStable,
-            SettingsTab::General,
-            "Data",
-            "Import from DBDelve",
-            "Replaces DBDelve Nightly's connections, saved passwords, queries \
-             and settings with DBDelve's, then restarts. What is here now is \
-             kept in a folder beside it.",
-            &[
-                "import",
-                "stable",
-                "migrate",
-                "copy",
-                "transfer",
-                "connections",
-                "passwords",
             ],
         ),
         row(
@@ -580,7 +551,6 @@ fn applies(id: SettingId, settings: &Settings) -> bool {
     match id {
         SettingId::Theme => !settings.match_system_appearance,
         SettingId::SystemTheme(_) => settings.match_system_appearance,
-        SettingId::ImportFromStable => Channel::current() == Channel::Nightly,
         _ => true,
     }
 }
@@ -894,8 +864,6 @@ fn render_row(
 ) -> AnyElement {
     let t = popup_theme(cx);
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
-    let nothing_to_import =
-        row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
     let version = (row.id == SettingId::Version).then(|| {
         SharedString::from(format!(
             "{} {}",
@@ -907,10 +875,6 @@ fn render_row(
         row.description.map(|description| {
             if glass_only {
                 SharedString::from(format!("{description} Glass themes only."))
-            } else if nothing_to_import {
-                SharedString::from(format!(
-                    "{description} DBDelve has no connections on this computer."
-                ))
             } else {
                 SharedString::from(description)
             }
@@ -983,36 +947,13 @@ fn render_control(
                 }))
                 .into_any_element()
         }
-        SettingId::CheckForUpdates => switch("check-for-updates", settings.check_for_updates, t)
-            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                let check = !workspace.settings.check_for_updates;
-                workspace.set_check_for_updates(check, cx);
-            }))
-            .into_any_element(),
         SettingId::VerboseLogging => switch("verbose-logging", settings.verbose_logging, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let verbose = !workspace.settings.verbose_logging;
                 workspace.set_verbose_logging(verbose, cx);
             }))
             .into_any_element(),
-        SettingId::ImportFromStable => button(
-            "import-from-stable",
-            "Import",
-            Tone::Quiet,
-            Control::Compact,
-            t,
-        )
-        .disabled(workspace.stable_connections == 0 || workspace.stable_import.is_some())
-        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-            workspace.import_from_stable(cx);
-        }))
-        .into_any_element(),
-        SettingId::Version => button("check-now", "Check now", Tone::Quiet, Control::Compact, t)
-            .disabled(workspace.manual_check.is_some())
-            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                workspace.check_now(&CheckForUpdates, window, cx);
-            }))
-            .into_any_element(),
+        SettingId::Version => div().into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -1415,7 +1356,6 @@ mod tests {
         assert!(found("alias").contains(&SettingId::AliasCompletions));
         assert!(found("unparseable").contains(&SettingId::RunUnreadable));
         assert!(found("transparency").contains(&SettingId::Opacity));
-        assert!(found("updates").contains(&SettingId::CheckForUpdates));
         assert!(found("version").contains(&SettingId::Version));
         assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
@@ -1474,7 +1414,7 @@ mod tests {
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 26);
+        assert_eq!(found("!keyboard").len(), 24);
     }
 
     #[test]
@@ -1539,17 +1479,6 @@ mod tests {
                 SettingId::SystemTheme(Appearance::Dark),
                 SettingId::Opacity
             ]
-        );
-    }
-
-    #[test]
-    fn only_a_nightly_offers_the_import_from_dbdelve_it_is_searched_for_by() {
-        for word in ["import", "stable", "migrate"] {
-            assert!(found(word).contains(&SettingId::ImportFromStable), "{word}");
-        }
-        assert_eq!(
-            applies(SettingId::ImportFromStable, &Settings::default()),
-            Channel::current() == Channel::Nightly
         );
     }
 

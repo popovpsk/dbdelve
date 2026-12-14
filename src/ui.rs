@@ -222,7 +222,7 @@ impl From<&ProfileState> for Status {
     fn from(state: &ProfileState) -> Self {
         match state {
             ProfileState::Idle => Status::Idle,
-            ProfileState::Connecting { .. } => Status::Connecting,
+            ProfileState::Connecting => Status::Connecting,
             ProfileState::Connected(_) => Status::Connected,
             ProfileState::Failed(_) => Status::Failed,
         }
@@ -294,24 +294,6 @@ pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
                 .font_weight(FontWeight::MEDIUM)
                 .child(row_icon_tinted(t, path, Some(color)))
                 .child(mode.label())
-                .child(row_icon(t, icon::CHEVRON_DOWN)),
-        )
-}
-
-/// A newer release, quiet at the far end of the titlebar: news, not an alarm.
-/// It reads as the update's progress while one is being installed.
-pub(crate) fn update_pill(t: Theme, label: String) -> Button {
-    control("newer-release", Tone::Quiet, Control::Compact)
-        .px(px(layout::SPACE_SM))
-        .rounded(px(layout::RADIUS_CONTROL))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                .text_color(t.text_muted)
-                .child(label)
                 .child(row_icon(t, icon::CHEVRON_DOWN)),
         )
 }

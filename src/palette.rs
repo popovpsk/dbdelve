@@ -51,7 +51,6 @@ use crate::{
     export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
     icons::{icon, saved_query_icon},
-    import::Source,
     session::{
         CatalogState, ObjectBody, Profile, QueryState, RowCount, Session, StructureState, Tab,
         routine_name,
@@ -72,7 +71,6 @@ use crate::{
         keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon_tinted,
         search_field, status_dot,
     },
-    update,
     workspace::{ReferenceSource, opacity_for},
 };
 
@@ -175,8 +173,6 @@ pub enum Mode {
     RowLimit,
     /// Every engine, to pick the connection form's.
     Engine,
-    /// Where the connections an import is asking about go.
-    ImportProject,
     /// The relations holding rows that reference the key in the active cell,
     /// as the arrow on it lists them.
     References,
@@ -236,7 +232,6 @@ impl Mode {
             Mode::Columns => "Go to a column…",
             Mode::RowLimit => "Set the row limit…",
             Mode::Engine => "Pick an engine…",
-            Mode::ImportProject => "Choose the project they join…",
             Mode::References => "Open a referencing table…",
             Mode::ConnectionActions(_) | Mode::ProjectActions(_) => "Pick an action…",
             Mode::MoveToProject(_) => "Move to a project…",
@@ -267,7 +262,6 @@ impl Mode {
             Mode::Columns => "Columns",
             Mode::RowLimit => "Row limit",
             Mode::Engine => "Engines",
-            Mode::ImportProject => "Project",
             Mode::References => "Referenced by",
             Mode::DeleteQuery => "Delete query",
             Mode::ConnectionActions(_) => "Connection",
@@ -394,7 +388,6 @@ pub enum Command {
     SwitchConnection,
     /// Close the connection in front and go to the welcome surface.
     Disconnect,
-    ShowSsmCleanup,
     /// Put the palette back up over what can be done to this connection.
     ConnectionActions(usize),
     /// Fold or unfold a project's connections in the Connections scope. The
@@ -432,9 +425,6 @@ pub enum Command {
     /// From the first name to the second.
     RenameProject(String, String),
     DeleteProject(String),
-    ImportConnections(Source),
-    /// A nightly's Import from DBDelve.
-    ImportFromStable,
     RefreshConnection,
     Reconnect,
     /// Put the palette back up over the theme list.
@@ -487,7 +477,6 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
-    CheckForUpdates,
     About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
@@ -522,8 +511,6 @@ pub enum Command {
     ShowReferences,
     /// By index into the `referenced_by` of the key it was listed for.
     OpenReference(Box<ReferenceSource>, usize),
-    /// `None` is No project.
-    SetImportProject(Option<String>),
     /// Put the palette back up over the row limits.
     PickRowLimit,
     SetRowLimit(Option<usize>),
@@ -536,13 +523,6 @@ pub enum Command {
     ToggleMessages,
     CopyPlan,
     ShowStructureSection(Section),
-    /// Open the release page, as the update pill's link does.
-    DownloadUpdate(String),
-    /// Update and restart, as the update pill's dropdown does.
-    InstallUpdate,
-    /// Relaunch into an install another DBDelve has already updated, as the
-    /// pill's Restart DBDelve does.
-    RestartIntoUpdate(std::path::PathBuf),
 }
 
 struct Item {
@@ -1100,34 +1080,6 @@ pub fn remembered(scope: Scope, command: &Command) -> bool {
         )
 }
 
-/// Whether a row is left out while an import asks which project its
-/// connections join: every connection's row, and whatever names, moves or
-/// removes a project or a connection, which would change the answer under it
-/// or take away the project it names.
-pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
-    scope == Scope::Connections
-        || matches!(
-            command,
-            Command::SwitchConnection
-                | Command::ConnectionActions(_)
-                | Command::ProjectActions(_)
-                | Command::SetProjectViewMode(..)
-                | Command::SetProjectListing(..)
-                | Command::ChooseProject(_)
-                | Command::MoveToProject(..)
-                | Command::Confirm(_)
-                | Command::RemoveConnection(_)
-                | Command::RemoveUnavailable(_)
-                | Command::NewConnectionIn(_)
-                | Command::NewProject
-                | Command::PickProject(_)
-                | Command::NameProject(_)
-                | Command::CreateProject(_)
-                | Command::RenameProject(..)
-                | Command::DeleteProject(_)
-        )
-}
-
 /// What `left` or `right` does in the search field.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arrow {
@@ -1181,7 +1133,6 @@ pub enum PaletteEvent {
     /// leads nothing under Recent.
     Act {
         command: Command,
-        scope: Scope,
     },
     Dismiss,
 }
@@ -1228,9 +1179,6 @@ pub struct Palette {
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
     catalog_loading: bool,
-    /// Whether an import was asking where its connections go as the palette
-    /// opened, which leaves the Connections scope empty.
-    import_pending: bool,
     input: Entity<InputState>,
     scroll: VirtualListScrollHandle,
     /// The theme in force when a theme list opened, for a filter that
@@ -1258,7 +1206,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut items = match (mode, workspace.profile()) {
+        let items = match (mode, workspace.profile()) {
             (Mode::Theme(side), _) => theme_items(side, picked_theme(workspace, side, cx)),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
             (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
@@ -1284,14 +1232,9 @@ impl Palette {
             (Mode::RowLimit, Some(profile)) => row_limit_items(&profile.session),
             (Mode::Search(_), None) => welcome_items(workspace),
             (Mode::Engine, _) => engine_items(workspace),
-            (Mode::ImportProject, _) => import_project_items(workspace),
             (Mode::References, _) => reference_items(workspace),
             (_, None) => Vec::new(),
         };
-        let import_pending = workspace.pending_import.is_some();
-        if import_pending {
-            items.retain(|item| !waits_for_import(item.scope, &item.command));
-        }
         let naming = match mode {
             Mode::NameProject(renaming) => Some(Naming {
                 renaming: renaming
@@ -1345,7 +1288,6 @@ impl Palette {
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
-            import_pending,
             input,
             scroll: VirtualListScrollHandle::new(),
             unpreviewed: matches!(mode, Mode::Theme(_) | Mode::ImportTheme(..)).then(|| *theme(cx)),
@@ -1551,17 +1493,6 @@ impl Palette {
         self.items.iter().map(|item| item.label.as_str()).collect()
     }
 
-    #[cfg(test)]
-    pub fn matched_labels(&self) -> Vec<&str> {
-        self.rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Item(index) => Some(self.items[*index].label.as_str()),
-                Row::Header(_) => None,
-            })
-            .collect()
-    }
-
     /// Each row's label with the detail drawn beside it.
     #[cfg(test)]
     pub fn labels_with_details(&self) -> Vec<(&str, Option<&str>)> {
@@ -1664,11 +1595,7 @@ impl Palette {
         let Some(command) = self.action_at(row) else {
             return;
         };
-        let &Row::Item(index) = &self.rows[row] else {
-            return;
-        };
-        let scope = self.items[index].scope;
-        cx.emit(PaletteEvent::Act { command, scope });
+        cx.emit(PaletteEvent::Act { command });
     }
 
     /// `shift-enter` on a row with no actions, and in the name field, is the
@@ -2077,10 +2004,6 @@ impl Palette {
             Mode::Search(Scope::History) if self.history.status != HistoryStatus::All => (
                 format!("No {} runs", self.history.status.title().to_lowercase()),
                 "Show All to see every statement.".to_string(),
-            ),
-            Mode::Search(Scope::Connections) if self.import_pending => (
-                "Connections are on hold".to_string(),
-                "Choose where the imported connections go first.".to_string(),
             ),
             // `cmd+p` opens on Objects, which is empty on a connection that
             // has none.
@@ -2525,11 +2448,7 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
 /// removes one opens.
 pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Option<Mode> {
     match mode {
-        Mode::Theme(_)
-        | Mode::ImportTheme(..)
-        | Mode::Engine
-        | Mode::Font(_)
-        | Mode::ImportProject => Some(mode),
+        Mode::Theme(_) | Mode::ImportTheme(..) | Mode::Engine | Mode::Font(_) => Some(mode),
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
         Mode::Search(_) if profiles || unavailable => Some(Mode::Search(Scope::Connections)),
         Mode::Search(Scope::Commands | Scope::All) => Some(mode),
@@ -2598,10 +2517,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
                     endpoint: String::new(),
                     logo: icon::DATABASE,
                     color: None,
-                    unavailable: Some((
-                        at,
-                        crate::workspace::unavailable_reason(gone, &workspace.plugins),
-                    )),
+                    unavailable: Some((at, crate::workspace::unavailable_reason(gone))),
                 }),
         )
         .collect();
@@ -2903,43 +2819,6 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
         .hint(hint(current == Some(at)))
     }))
     .collect()
-}
-
-/// Where an import's connections can go, as its dialog's list offers them.
-fn import_project_items(workspace: &Workspace) -> Vec<Item> {
-    let picked = workspace
-        .pending_import
-        .as_ref()
-        .map(|pending| pending.project.clone());
-    workspace
-        .import_destinations()
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .map(|project| {
-            let hint = if picked.as_ref() == Some(&project) {
-                "current"
-            } else {
-                ""
-            };
-            let (label, icon) = match &project {
-                None => (NO_PROJECT.to_string(), icon::LEAVE_PROJECT),
-                Some(name) if workspace.import_makes(&project) => {
-                    (format!("{name} (new project)"), icon::PLUS)
-                }
-                Some(name) => (name.clone(), icon::PROJECT),
-            };
-            Item::new(label, icon, Command::SetImportProject(project)).hint(hint)
-        })
-        .collect()
-}
-
-/// Where [`import_project_items`] lists the project picked so far, for the
-/// palette to open on.
-pub(crate) fn picked_import_row(workspace: &Workspace) -> Option<usize> {
-    import_project_items(workspace)
-        .iter()
-        .position(|item| item.hint.as_ref() == "current")
 }
 
 /// The relations the last reference check found rows in. One whose check
@@ -3358,11 +3237,10 @@ fn database_items(profile: &Profile) -> Vec<Item> {
         .collect()
 }
 
-/// Every engine, then every plugin, the one the connection form is set to
-/// marked as current: a plugin's tile whatever dialect the form picked under it.
+/// Every engine, the one the connection form is set to marked as current.
 fn engine_items(workspace: &Workspace) -> Vec<Item> {
     let current = workspace.form.as_ref().map(|form| form.target());
-    crate::db::Target::tiles(&workspace.plugins)
+    crate::db::Target::tiles()
         .map(|target| {
             let picked = current.is_some_and(|current| target.is_tile_of(current));
             let hint = if picked { "current" } else { "" };
@@ -3503,7 +3381,6 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
     let overrides = &workspace.settings.custom_keybindings;
     let mut items = starting_items(workspace);
     items.extend(appearance_items(overrides));
-    items.extend(workspace.update.iter().flat_map(update_items));
     items.extend(move_queries_item(workspace));
     if !workspace.profiles.is_empty() || !workspace.unavailable.is_empty() {
         items.extend(connection_items(workspace));
@@ -3524,51 +3401,6 @@ fn move_queries_item(workspace: &Workspace) -> Option<Item> {
     })
 }
 
-/// The update's rows, as its pill offers them.
-fn update_items(update: &update::Update) -> Vec<Item> {
-    let version = &update.release.version;
-    let channel = Channel::current();
-    let name = channel.display_name();
-    // As the titlebar's pill says it on a nightly, whose version is mostly a
-    // date stamp.
-    let release = match channel {
-        Channel::Stable => format!("{name} {version}"),
-        Channel::Nightly => "the new nightly".to_string(),
-    };
-    let download = || {
-        command(
-            &format!("Download {release}"),
-            icon::LINK,
-            Command::DownloadUpdate(update.release.url.clone()),
-            WINDOW,
-        )
-    };
-    match &update.state {
-        update::State::Ready(_) => vec![command(
-            &format!("Update to {release} and restart"),
-            icon::REFRESH,
-            Command::InstallUpdate,
-            WINDOW,
-        )],
-        update::State::Failed(..) => vec![
-            command(
-                &format!("Try updating to {release} again"),
-                icon::REFRESH,
-                Command::InstallUpdate,
-                WINDOW,
-            ),
-            download(),
-        ],
-        update::State::Superseded(installed) => vec![command(
-            &format!("Restart {name} to finish updating to {version}"),
-            icon::REFRESH,
-            Command::RestartIntoUpdate(installed.clone()),
-            WINDOW,
-        )],
-        update::State::Link | update::State::Running(_) => vec![download()],
-    }
-}
-
 fn command(label: &str, icon: &'static str, command: Command, group: &'static str) -> Item {
     Item::new(label, icon, command).group(Group::Named(group))
 }
@@ -3581,7 +3413,7 @@ fn with_chord(item: Item, id: &str, overrides: &HashMap<String, String>) -> Item
 /// imports this machine has something to import from.
 fn starting_items(workspace: &Workspace) -> Vec<Item> {
     let overrides = &workspace.settings.custom_keybindings;
-    let mut items = vec![
+    vec![
         with_chord(
             command(
                 "New connection…",
@@ -3602,55 +3434,7 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             "new_project",
             overrides,
         ),
-    ];
-    if workspace.stable_connections > 0 {
-        items.push(command(
-            "Import from DBDelve…",
-            icon::PLUS,
-            Command::ImportFromStable,
-            CONNECTION,
-        ));
-    }
-    if workspace.pending_cleanup_count() > 0 {
-        items.push(command(
-            "Show pending AWS session cleanup",
-            icon::REFRESH,
-            Command::ShowSsmCleanup,
-            CONNECTION,
-        ));
-    }
-    items.extend(import_connection_items(overrides));
-    items
-}
-
-fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
-    [
-        (
-            Source::DBeaver,
-            "Import connections from DBeaver…",
-            "import_dbeaver",
-        ),
-        (
-            Source::TablePlus,
-            "Import connections from TablePlus…",
-            "import_tableplus",
-        ),
     ]
-    .into_iter()
-    .filter(|(source, ..)| source.found())
-    .map(|(source, label, id)| {
-        with_chord(
-            command(
-                label,
-                icon::PLUS,
-                Command::ImportConnections(source),
-                CONNECTION,
-            ),
-            id,
-            overrides,
-        )
-    })
-    .collect()
 }
 
 /// The theme and font lists, Settings, and the Help menu's commands.
@@ -3729,21 +3513,6 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
             )
             .also(words()),
             "open_logs_folder",
-            overrides,
-        ),
-        with_chord(
-            command(
-                "Check for updates",
-                icon::REFRESH,
-                Command::CheckForUpdates,
-                HELP,
-            )
-            .also(
-                ["help", "update", "upgrade", "release", "version"]
-                    .map(String::from)
-                    .to_vec(),
-            ),
-            "check_for_updates",
             overrides,
         ),
         with_chord(
@@ -4183,7 +3952,6 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         NodeAction::NewQueryHere => icon::PLUS,
                         NodeAction::CopyName(_) => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
-                        NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
                         NodeAction::FilterDatabases => icon::DATABASE,
                         NodeAction::FilterTables => icon::TABLE,
@@ -4777,7 +4545,6 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
     }
     items.extend(appearance_items(overrides));
-    items.extend(workspace.update.iter().flat_map(update_items));
     if !profile.session.strip_tabs().is_empty() {
         items.push(bound(
             command("Close all tabs", icon::CLOSE, Command::CloseAllTabs, TAB),
@@ -4898,14 +4665,11 @@ fn beside_import(command: &Command) -> bool {
             | Command::NewConnection
             | Command::NewProject
             | Command::PickProject(_)
-            | Command::ImportConnections(_)
-            | Command::ImportFromStable
             | Command::RefreshConnection
             | Command::Reconnect
             | Command::SelectTheme
             | Command::PickFont(_)
             | Command::OpenSettings
-            | Command::ShowSsmCleanup
             | Command::ToggleSidebar
             | Command::CollapseAllSchemas
             | Command::ExpandAllSchemas
@@ -4914,11 +4678,7 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
-            | Command::CheckForUpdates
             | Command::About
-            | Command::DownloadUpdate(_)
-            | Command::InstallUpdate
-            | Command::RestartIntoUpdate(_)
     )
 }
 
@@ -4959,50 +4719,6 @@ mod tests {
             .collect()
     }
 
-    fn update_in(state: update::State) -> update::Update {
-        update::Update {
-            release: update::Release {
-                version: "9.9.9".into(),
-                url: "https://example.test/v9.9.9".into(),
-            },
-            state,
-        }
-    }
-
-    // `Failed` holds the platform's installer, which a test cannot build
-    // here; `Ready` is the same row as a retry without the download.
-    #[test]
-    fn an_update_installed_elsewhere_offers_a_restart_into_it() {
-        let installed = std::path::PathBuf::from("/home/me/.local/bin/dbdelve");
-        let items = update_items(&update_in(update::State::Superseded(installed.clone())));
-        assert_eq!(items.len(), 1);
-        assert_eq!(
-            items[0].label,
-            format!(
-                "Restart {} to finish updating to 9.9.9",
-                crate::channel::Channel::current().display_name()
-            )
-        );
-        assert!(
-            matches!(&items[0].command, Command::RestartIntoUpdate(path) if *path == installed)
-        );
-        assert!(beside_import(&items[0].command));
-    }
-
-    #[test]
-    fn an_update_this_install_cannot_take_offers_the_download() {
-        let items = update_items(&update_in(update::State::Link));
-        assert_eq!(items.len(), 1);
-        let expected = match crate::channel::Channel::current() {
-            crate::channel::Channel::Stable => "Download DBDelve 9.9.9",
-            crate::channel::Channel::Nightly => "Download the new nightly",
-        };
-        assert_eq!(items[0].label, expected);
-        assert!(
-            matches!(&items[0].command, Command::DownloadUpdate(url) if url == "https://example.test/v9.9.9")
-        );
-    }
-
     #[test]
     fn the_help_commands_are_found_by_help_and_by_log() {
         let items = help_items(&HashMap::new());
@@ -5015,10 +4731,6 @@ mod tests {
             "About {}",
             crate::channel::Channel::current().display_name()
         );
-        for query in ["update", "version"] {
-            let found = arranged(&items, None, query, &[]);
-            assert!(found.contains(&"Check for updates".to_string()), "{query}");
-        }
         assert!(arranged(&items, None, "version", &[]).contains(&about));
         assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
@@ -5945,10 +5657,6 @@ mod tests {
                 "Connections in Billing: every project",
             ]
         );
-        assert!(waits_for_import(
-            Scope::Commands,
-            &Command::ProjectActions(0)
-        ));
     }
 
     #[test]
@@ -6053,10 +5761,6 @@ mod tests {
             assert!(!remembered(Scope::Commands, &command));
         }
         assert!(!remembered(Scope::Commands, &Command::RemoveUnavailable(0)));
-        assert!(waits_for_import(
-            Scope::Commands,
-            &Command::RemoveUnavailable(0)
-        ));
     }
 
     #[test]
@@ -6129,50 +5833,6 @@ mod tests {
             arranged(&items, Some(Scope::Connections), "ledg", &[]),
             ["# Projects", "Billing", "Ledger"]
         );
-    }
-
-    #[test]
-    fn while_an_import_asks_nothing_that_names_a_project_or_a_connection_is_listed() {
-        let (listed, projects) = connections();
-        let mut items = listed_connections(&listed, &projects, Some(0));
-        items.extend([
-            Item::new("Run query", icon::RUN, Command::RunQuery),
-            Item::new("New connection…", icon::PLUS, Command::NewConnection),
-            Item::new("New project…", icon::PLUS, Command::NewProject),
-            Item::new(
-                "Switch connection…",
-                icon::DATABASE,
-                Command::SwitchConnection,
-            ),
-            Item::new(
-                "Remove connection…",
-                icon::DELETE,
-                Command::Confirm(Target::Connection(0)),
-            ),
-            Item::new(
-                "Delete project…",
-                icon::DELETE,
-                Command::PickProject(ProjectVerb::Delete),
-            ),
-            Item::new(
-                "Remove Orders from Billing",
-                icon::LEAVE_PROJECT,
-                Command::MoveToProject(0, None),
-            ),
-            Item::new(
-                "New connection in Billing…",
-                icon::PLUS,
-                Command::NewConnectionIn(Some("Billing".into())),
-            ),
-            Item::new(
-                "Rename Billing…",
-                icon::RENAME,
-                Command::NameProject(Some(0)),
-            ),
-        ]);
-        items.retain(|item| !waits_for_import(item.scope, &item.command));
-        let left: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(left, ["Run query", "New connection…"]);
     }
 
     #[test]

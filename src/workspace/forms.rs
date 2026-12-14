@@ -19,7 +19,7 @@ use super::folders::{DragLabel, DragShortcut};
 use super::welcome::{self, Part, Pose};
 use super::*;
 use crate::actions::{ConfirmDialog, NextDialogButton, PreviousDialogButton, TickDialogBox};
-use crate::connection_form::{ConnectionTest, Reported, Transport, dialects, suggested_dialect};
+use crate::connection_form::{ConnectionTest, Transport};
 use crate::db::proxy::ProxyKind;
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
@@ -331,64 +331,6 @@ impl Workspace {
                     );
                 }
             }
-            // The address is the driver's, inside the string, so there is no
-            // host or database of DBDelve's to draw, and no URL to fill them.
-            Fields::ConnectionString => {
-                connection.push(
-                    field_row(
-                        "connection",
-                        "Connection",
-                        &form.connection,
-                        mono_field(&form.connection),
-                        t,
-                    )
-                    .into_any_element(),
-                );
-                // Under the string it reads, since an edit there is what
-                // changes it; the switch is further down.
-                if let Some(line) = form.tunnel_line(cx) {
-                    let (text, color) = match line {
-                        Ok(text) => (text, t.text_muted),
-                        Err(text) => (text, t.danger),
-                    };
-                    connection.push(
-                        div()
-                            .px(px(layout::SPACE_LG))
-                            .py(px(layout::SPACE_SM))
-                            .text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .text_color(color)
-                            .child(text)
-                            .into_any_element(),
-                    );
-                }
-                connection.extend(
-                    [
-                        field_row("user", "User", &form.user, bare(&form.user), t),
-                        field_row(
-                            "password",
-                            "Password",
-                            &form.password,
-                            bare(&form.password).mask_toggle(),
-                            t,
-                        ),
-                    ]
-                    .map(IntoElement::into_any_element),
-                );
-                connection.push(
-                    ui::option_row(
-                        "SQL dialect",
-                        Some(
-                            "How DBDelve writes SQL for this connection: quoting, paging and the \
-                             Read-only hold."
-                                .into(),
-                        ),
-                        self.dialect_dropdown(cx),
-                        t,
-                    )
-                    .into_any_element(),
-                );
-                connection.extend(self.dialect_suggestion(t, cx));
-            }
         }
 
         let mut security = Vec::new();
@@ -449,18 +391,11 @@ impl Workspace {
                 }
             }
         }
-        // A connection string's TLS is the driver's, in its own keys, so it
-        // has the tunnel and no Encryption row.
-        if matches!(fields, Fields::Server | Fields::ConnectionString) {
+        if fields == Fields::Server {
             // Host and Port are the far end of the forward, which is easy to
             // read as this machine's view of the network.
             let socket = form.target().reaches_socket_over_ssh();
             let hint = match form.transport {
-                Transport::Ssm => {
-                    "Connect through an AWS managed instance. Database host and port are as that \
-                     instance sees them. AWS credentials come from the CLI; sign in first when \
-                     using SSO."
-                }
                 Transport::Ssh => {
                     "Connect through an SSH host. Database host and port are as the SSH host sees \
                      them; localhost refers to the SSH host itself."
@@ -501,15 +436,8 @@ impl Workspace {
                                 form.test = None;
                                 form.needs_focus = Some(match transport {
                                     Transport::Ssh => form.ssh_host.clone(),
-                                    Transport::Ssm => form.ssm_target.clone(),
                                     Transport::Proxy => form.proxy_host.clone(),
-                                    Transport::Direct => {
-                                        if form.target().fields() == Fields::Server {
-                                            form.password.clone()
-                                        } else {
-                                            form.connection.clone()
-                                        }
-                                    }
+                                    Transport::Direct => form.password.clone(),
                                 });
                                 cx.notify();
                             }
@@ -528,118 +456,6 @@ impl Workspace {
                     .child(help(hint))
                     .into_any_element(),
             );
-            if form.transport == Transport::Ssm {
-                if form.ssm_dependencies.is_none() && !form.ssm_checking {
-                    let workspace = cx.entity().downgrade();
-                    cx.defer(move |cx| {
-                        let _ = workspace
-                            .update(cx, |workspace, cx| workspace.check_ssm_dependencies(cx));
-                    });
-                }
-                security.push(self.render_ssm_setup(t, cx).into_any_element());
-                for (index, (id, label, input)) in [
-                    ("ssm-target", "Target instance", &form.ssm_target),
-                    ("ssm-profile", "AWS profile", &form.ssm_profile),
-                    ("ssm-region", "AWS region", &form.ssm_region),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let row = nested_field_row(0.0, id, label, input, bare(input), t);
-                    security.push(revealed(row, "ssm-reveal", index, !cx.reduce_motion()));
-                }
-                security.push(
-                    div()
-                        .flex()
-                        .px(px(layout::SPACE_LG))
-                        .py(px(layout::SPACE_SM))
-                        .child(
-                            button(
-                                "ssm-advanced",
-                                if form.ssm_advanced {
-                                    "▾ Advanced"
-                                } else {
-                                    "▸ Advanced"
-                                },
-                                Tone::Quiet,
-                                Control::Compact,
-                                t,
-                            )
-                            .px(px(layout::SPACE_XS))
-                            .debug_selector(|| "ssm-advanced".into())
-                            .on_click(cx.listener(
-                                |workspace, _, _, cx| {
-                                    if let Some(form) = &mut workspace.form {
-                                        form.ssm_advanced = !form.ssm_advanced;
-                                        if !form.ssm_advanced {
-                                            form.needs_focus = Some(form.ssm_target.clone());
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        )
-                        .into_any_element(),
-                );
-                if form.ssm_advanced {
-                    for (index, (id, label, input)) in [
-                        ("ssm-aws-cli", "AWS CLI path", &form.ssm_aws_cli),
-                        ("ssm-plugin", "Plugin path", &form.ssm_plugin),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let found = form
-                            .ssm_dependencies
-                            .as_ref()
-                            .map(|results| &results[index]);
-                        let row = div()
-                            .debug_selector(move || format!("ssm-executable-{index}"))
-                            .child(
-                                nested_field_row(0.0, id, label, input, bare(input), t)
-                                    .min_h(px(layout::chrome(layout::CONTROL_HEIGHT)))
-                                    .child(browse_button(
-                                        if index == 0 {
-                                            "browse-aws-cli"
-                                        } else {
-                                            "browse-ssm-plugin"
-                                        },
-                                        input,
-                                        t,
-                                        cx,
-                                    )),
-                            );
-                        use crate::db::ssm::dependencies::Status;
-                        let detail = match found {
-                            _ if form.ssm_checking => "Detecting…".to_owned(),
-                            None => "Detecting…".to_owned(),
-                            Some(Status::Found(path)) => format!("Detected: {}", path.display()),
-                            Some(Status::Missing) => "Not detected".to_owned(),
-                            Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
-                            // Unavailable, and any status a newer ssm-tunnel adds.
-                            Some(_) => "Couldn’t run executable".to_owned(),
-                        };
-                        let row = row.child(
-                            div()
-                                .debug_selector({
-                                    let detail = detail.clone();
-                                    move || format!("ssm-path-{index}: {detail}")
-                                })
-                                .px(px(layout::SPACE_LG))
-                                .pb(px(layout::SPACE_SM))
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                .text_color(t.text_muted)
-                                .child(detail),
-                        );
-                        security.push(row.into_any_element());
-                    }
-                    security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
-                }
-            }
             if form.transport == Transport::Ssh {
                 let reveal = !cx.reduce_motion();
                 let nested = |id: &'static str,
@@ -1084,225 +900,6 @@ impl Workspace {
         )
     }
 
-    fn dialect_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
-        let form = self.form.as_ref().expect("drawn only on the form");
-        Self::form_dropdown(
-            "dialect",
-            form.engine,
-            vec![dialects()],
-            |engine| engine.label().into(),
-            |_| None,
-            |form, engine| form.set_dialect(engine),
-            cx,
-        )
-    }
-
-    /// The dialect the driver's last Test said the server speaks, when it is
-    /// not the one picked: one click to take it, never taken without one.
-    fn dialect_suggestion(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let form = self.form.as_ref()?;
-        let Some(ConnectionTest::Passed(Some(reported))) = &form.test else {
-            return None;
-        };
-        let engine = suggested_dialect(form.engine, reported)?;
-        // Only the overlap with a built-in is worth a sentence: the built-in
-        // does what a plugin speaking the same dialect cannot.
-        let through_plugin = Target {
-            engine,
-            ..form.target()
-        };
-        let built_in = engine.has_built_in_driver().then(|| {
-            let more = match through_plugin.edits_rows() {
-                true => "imports rows and copies DDL",
-                false => "can edit rows",
-            };
-            format!(
-                "DBDelve also has a built-in {} driver, which {more}.",
-                engine.label()
-            )
-            .into()
-        });
-        let take = engine.speaks_through_plugins().then(|| {
-            button(
-                "use-dialect",
-                format!("Use {}'s SQL", engine.label()),
-                Tone::Quiet,
-                Control::Standard,
-                t,
-            )
-            .border_1()
-            .border_color(t.border)
-            .on_click(cx.listener(move |workspace, _, _, cx| {
-                if let Some(form) = &mut workspace.form {
-                    form.set_dialect(engine);
-                    // The chip unmounts once the dialect matches; a keyboard
-                    // activation would leave focus on it.
-                    form.needs_focus = Some(form.connection.clone());
-                }
-                cx.notify();
-            }))
-        });
-        Some(
-            ui::option_row(
-                format!("The driver reports {}", reported.dbms),
-                built_in,
-                div().children(take),
-                t,
-            )
-            .into_any_element(),
-        )
-    }
-
-    fn check_ssm_dependencies(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.form else {
-            return;
-        };
-        if form.transport != Transport::Ssm || form.ssm_checking {
-            return;
-        }
-        form.ssm_checking = true;
-        let input = form.ssm_aws_cli.clone();
-        let paths = [
-            form.ssm_aws_cli.read(cx).value().trim().to_owned(),
-            form.ssm_plugin.read(cx).value().trim().to_owned(),
-        ];
-        let checked = paths.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |workspace, cx| {
-            // Coalesce edits without starting a process for every keystroke.
-            executor.timer(Duration::from_millis(400)).await;
-            let current = workspace
-                .update(cx, |workspace, cx| {
-                    let Some(form) = &mut workspace.form else {
-                        return false;
-                    };
-                    if form.ssm_aws_cli != input {
-                        return false;
-                    }
-                    if form.transport != Transport::Ssm
-                        || form.ssm_aws_cli.read(cx).value().trim() != paths[0]
-                        || form.ssm_plugin.read(cx).value().trim() != paths[1]
-                    {
-                        form.ssm_checking = false;
-                        cx.notify();
-                        return false;
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
-            let results = spawn_blocking(&executor, move || {
-                crate::db::ssm::dependencies::check(
-                    (!checked[0].is_empty()).then(|| std::path::Path::new(&checked[0])),
-                    (!checked[1].is_empty()).then(|| std::path::Path::new(&checked[1])),
-                )
-            })
-            .await;
-            _ = workspace.update(cx, |workspace, cx| {
-                let Some(form) = &mut workspace.form else {
-                    return;
-                };
-                if form.ssm_aws_cli != input {
-                    return;
-                }
-                form.ssm_checking = false;
-                if form.ssm_aws_cli.read(cx).value().trim() == paths[0]
-                    && form.ssm_plugin.read(cx).value().trim() == paths[1]
-                {
-                    form.ssm_dependencies = Some(results);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn render_ssm_setup(&self, t: Theme, cx: &mut Context<Self>) -> Div {
-        use crate::db::ssm::dependencies::Status as ToolStatus;
-        let form = self.form.as_ref().expect("form is open");
-        let mut setup = div()
-            .px(px(layout::SPACE_LG))
-            .py(px(layout::SPACE_SM))
-            .flex()
-            .flex_col()
-            .gap(px(layout::SPACE_SM))
-            .text_size(px(layout::chrome(layout::TEXT_SM)));
-        for (index, (label, url)) in [
-            ("AWS CLI", "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"),
-            ("Session Manager plugin", "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"),
-        ].into_iter().enumerate() {
-            let status = form.ssm_dependencies.as_ref().map(|results| &results[index]);
-            let title = match status {
-                _ if form.ssm_checking => "Checking…",
-                Some(ToolStatus::Found(_)) => "Found",
-                Some(ToolStatus::Missing) => "Missing",
-                Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
-                // Unavailable, and any status a newer ssm-tunnel adds.
-                Some(_) => "Couldn’t run",
-                None => "Checking…",
-            };
-            let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))
-                .child(div().flex().items_center().justify_between().gap(px(layout::SPACE_MD))
-                    .child(div().text_color(t.text).child(label))
-                    .child(div().debug_selector(move || format!("ssm-status-{index}: {title}")).text_color(t.text_muted).child(title)));
-            if let Some(ToolStatus::Unavailable(message) | ToolStatus::WrongExecutable(message)) = status {
-                row = row.child(div().text_color(t.text_muted).child(message.clone()));
-            }
-            if matches!(status, Some(ToolStatus::Missing | ToolStatus::Unavailable(_) | ToolStatus::WrongExecutable(_))) {
-                row = row.child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
-                    .child(div().rounded(px(layout::RADIUS_CONTROL)).border_1().border_color(t.border).bg(t.element_active)
-                        .child(button(("ssm-choose", index), "Choose executable…", Tone::Primary, Control::Compact, t)
-                        .debug_selector(move || format!("ssm-choose-{index}"))
-                        .on_click(cx.listener(move |workspace, _, window, cx| {
-                            if let Some(form) = &mut workspace.form {
-                                form.ssm_advanced = true;
-                                let input = if index == 0 { form.ssm_aws_cli.clone() } else { form.ssm_plugin.clone() };
-                                cx.notify();
-                                workspace.browse_into(input, window, cx);
-                            }
-                        }))))
-                    .child(button(("ssm-install", index), "Installation guide ↗", Tone::Quiet, Control::Compact, t)
-                        .debug_selector(move || format!("ssm-install-{index}"))
-                        .on_click(move |_, _, cx| cx.open_url(url))));
-            }
-            setup = setup.child(row);
-        }
-        setup
-            .child(
-                div().text_color(t.text_muted).child(
-                    "Checks installed tools only. Use Test to verify AWS and database access.",
-                ),
-            )
-            .child(
-                div().flex().child(
-                    div()
-                        .rounded(px(layout::RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.element_active)
-                        .child(
-                            button(
-                                "ssm-check-again",
-                                "Check again",
-                                Tone::Primary,
-                                Control::Compact,
-                                t,
-                            )
-                            .debug_selector(|| "ssm-check-again".into())
-                            .disabled(form.ssm_checking)
-                            .on_click(cx.listener(
-                                |workspace, _, _, cx| {
-                                    workspace.check_ssm_dependencies(cx);
-                                },
-                            )),
-                        ),
-                ),
-            )
-    }
-
     /// The native Open dialog, for a file found rather than typed into
     /// `input`. A dismissed dialog leaves the field as it was.
     fn browse_into(
@@ -1332,9 +929,6 @@ impl Workspace {
                         return;
                     }
                     let path = path.to_string_lossy().into_owned();
-                    if input == form.ssm_aws_cli || input == form.ssm_plugin {
-                        form.ssm_dependencies = None;
-                    }
                     input.update(cx, |input, cx| input.set_value(path, window, cx));
                     form.needs_focus = Some(input);
                     // A pass was for the file that was there before.
@@ -1484,7 +1078,6 @@ impl Workspace {
                     .is_some_and(|stale| stale.resume.is_some());
                 if editing { 3 + checkbox } else { 2 }
             }
-            Some("import-choice") => 3,
             Some("pending-export") => {
                 let all = self
                     .profile()
@@ -1493,14 +1086,11 @@ impl Workspace {
                 if all { 3 } else { 2 }
             }
             Some("extension-mismatch") => 2,
-            Some("stable-import") => self.stable_import_buttons(),
             Some("unsaved") => 3,
-            Some("about") => 4,
+            Some("about") => 2,
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
-            // The role form's Tab reaches its buttons (`step_role_form`).
-            Some("import-rows" | "schema-export" | "filter-picker" | "role-form") | None => 0,
-            Some("show-grants") => 1,
+            Some("import-rows" | "schema-export" | "filter-picker") | None => 0,
             // Commit is not offered over a failed transaction.
             Some("end-transaction") => match self
                 .profile()
@@ -1537,11 +1127,9 @@ impl Workspace {
         }
     }
 
-    /// Whether the keyboard is somewhere the dialogs' Tab order reaches: in
-    /// the dialogs, or in a cleanup notice shown above them.
+    /// Whether the keyboard is in the dialogs.
     fn dialogs_hold_keyboard(&self, window: &Window, cx: &App) -> bool {
         self.dialog_focus.contains_focused(window, cx)
-            || self.cleanup_focus.contains_focused(window, cx)
     }
 
     /// `tab` and `shift-tab` through the dialogs, on anything in their Tab order.
@@ -1558,10 +1146,6 @@ impl Workspace {
     }
 
     fn step_dialog_button(&mut self, leftward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_in_front.get() == Some("role-form") {
-            self.step_role_form(leftward, window, cx);
-            return;
-        }
         let buttons = self.dialog_buttons();
         if buttons == 0 {
             self.step_dialog_focus(leftward, window, cx);
@@ -1645,13 +1229,6 @@ impl Workspace {
             .and_then(|session| session.pending_export.as_ref())
             .is_some_and(|pending| pending.every_row.is_ok());
         match (dialog, choice) {
-            ("import-choice", 0) => self.confirm_import(window, cx),
-            ("import-choice", 2) => self.open_palette(PaletteMode::ImportProject, window, cx),
-            ("import-choice", _) => {
-                self.pending_import = None;
-                cx.notify();
-            }
-            ("stable-import", choice) => self.answer_stable_import(choice, cx),
             ("about", choice) => self.answer_about(choice, window, cx),
             ("stale-edit", 3) if editing => self.toggle_stale_dont_ask(cx),
             ("stale-edit", 0) if editing => self.edit_stale_anyway(window, cx),
@@ -1688,158 +1265,9 @@ impl Workspace {
             ("apply-review", 0) if !running => self.run_apply_review(cx),
             ("apply-review", 1) => _ = self.close_apply_review(cx),
             ("show-ddl", 0) => _ = self.close_ddl_view(cx),
-            ("show-grants", _) => _ = self.close_grants_view(cx),
-            ("role-form", 0) => self.submit_role_form(window, cx),
-            ("role-form", _) => _ = self.close_role_form(cx),
             ("show-ddl", _) => self.copy_shown_ddl(cx),
             _ => {}
         }
-    }
-
-    /// Where an import's connections can go, a group per separator: a new
-    /// project named for the client unless one already is, the projects
-    /// there are, and none.
-    pub(crate) fn import_destinations(&self) -> Option<Vec<Vec<Option<String>>>> {
-        let pending = self.pending_import.as_ref()?;
-        let known = self.projects.iter().map(|project| project.name.clone());
-        let suggested = format!("Imported from {}", pending.source.label());
-        let mut groups = Vec::new();
-        if !self
-            .projects
-            .iter()
-            .any(|project| project.name == suggested)
-        {
-            groups.push(vec![Some(suggested)]);
-        }
-        if !self.projects.is_empty() {
-            groups.push(known.map(Some).collect());
-        }
-        groups.push(vec![None]);
-        Some(groups)
-    }
-
-    pub(crate) fn set_import_project(&mut self, project: Option<String>) {
-        if let Some(pending) = &mut self.pending_import {
-            pending.project = project;
-        }
-    }
-
-    /// Whether picking `project` for the import makes it.
-    pub(crate) fn import_makes(&self, project: &Option<String>) -> bool {
-        project
-            .as_ref()
-            .is_some_and(|name| !self.projects.iter().any(|known| &known.name == name))
-    }
-
-    pub(crate) fn render_import_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = popup_theme(cx);
-        let pending = self.pending_import.as_ref()?;
-        let source = pending.source.label();
-        let groups = self.import_destinations()?;
-        let new: Vec<Option<String>> = groups
-            .iter()
-            .flatten()
-            .filter(|project| self.import_makes(project))
-            .cloned()
-            .collect();
-        let marked = new.clone();
-        let picker = Self::dropdown(
-            "import-project",
-            pending.project.clone(),
-            groups,
-            move |project| match project {
-                None => "No project".into(),
-                Some(name) if new.contains(project) => format!("{name} (new project)").into(),
-                Some(name) => name.clone().into(),
-            },
-            move |project| {
-                let path = match project {
-                    None => return None,
-                    Some(_) if marked.contains(project) => icon::PLUS,
-                    Some(_) => icon::PROJECT,
-                };
-                Some(row_icon(t, path).into_any_element())
-            },
-            |workspace, project, _, _| workspace.set_import_project(project),
-            cx,
-        );
-        let count = pending.fresh;
-        let heading = format!(
-            "Import {count} connection{} from {source}",
-            if count == 1 { "" } else { "s" }
-        );
-
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    dialog(t)
-                        .child(section_label(t, &heading))
-                        .child(
-                            div()
-                                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                .text_color(t.text_muted)
-                                .child("Choose the project they join."),
-                        )
-                        .child(self.choice(
-                            "import-choice",
-                            2,
-                            self.labelled_field("Project", picker, cx),
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(layout::SPACE_SM))
-                                .child(
-                                    self.choice(
-                                        "import-choice",
-                                        1,
-                                        button(
-                                            "cancel-import",
-                                            "Cancel",
-                                            Tone::Quiet,
-                                            Control::Standard,
-                                            t,
-                                        )
-                                        .on_click(
-                                            cx.listener(|workspace, _, _, cx| {
-                                                workspace.pending_import = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                        t,
-                                    ),
-                                )
-                                .child(
-                                    self.choice(
-                                        "import-choice",
-                                        0,
-                                        button(
-                                            "confirm-import",
-                                            "Import",
-                                            Tone::Primary,
-                                            Control::Standard,
-                                            t,
-                                        )
-                                        .on_click(
-                                            cx.listener(|workspace, _, window, cx| {
-                                                workspace.confirm_import(window, cx);
-                                            }),
-                                        ),
-                                        t,
-                                    ),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 
     pub(crate) fn labelled_field(
@@ -3184,25 +2612,17 @@ impl Workspace {
         // (`ApplyReview::error`); a target that clears the grid ends the tab in
         // `Failed`, and the batch is the only thing this tab can have run while
         // the panel is open, so that failure is this batch's.
-        //
-        // A grant review runs on sessions of its own and never through the
-        // tab: what that tab's own statement came to is not its failure, nor
-        // is its running the review's.
-        let grants = review.grants.as_ref();
         let error = review
             .error
             .clone()
             .or_else(|| match profile.session.active_query() {
-                Some(QueryState::Failed(error)) if grants.is_none() => Some(error.message.clone()),
+                Some(QueryState::Failed(error)) => Some(error.message.clone()),
                 _ => None,
             });
-        let running = match grants {
-            Some(run) => run.running.is_some(),
-            None => matches!(
-                profile.session.active_query(),
-                Some(QueryState::Running { .. })
-            ),
-        };
+        let running = matches!(
+            profile.session.active_query(),
+            Some(QueryState::Running { .. })
+        );
         let lines = code_lines(
             &review.sql,
             profile.config.engine().syntax(),
@@ -3290,11 +2710,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "run-apply",
-                                            if running && grants.is_some() {
-                                                "Running…"
-                                            } else {
-                                                "Run"
-                                            },
+                                            "Run",
                                             if running { Tone::Quiet } else { Tone::Primary },
                                             Control::Standard,
                                             t,
@@ -4309,7 +3725,6 @@ pub(super) fn explorer_menu(
                             ddl_names.clone(),
                         );
                         let (show_workspace, show_node) = (workspace.clone(), node.clone());
-                        let (grants_workspace, grants_node) = (workspace.clone(), node.clone());
                         menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                             let (schema, relation) = names.clone();
                             let database = database.clone();
@@ -4317,34 +3732,21 @@ pub(super) fn explorer_menu(
                                 workspace.copy_ddl(database, schema, relation, kind, cx);
                             });
                         }))
-                        .item(PopupMenuItem::new(NodeAction::ShowDdl.label()).on_click(
-                            move |_, window, cx| {
-                                let node = show_node.clone();
-                                _ = show_workspace.update(cx, |workspace, cx| {
-                                    workspace.run_node_action(
-                                        &node,
-                                        NodeAction::ShowDdl,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            },
-                        ))
-                        .when(target.lists_roles(), |menu| {
-                            menu.item(PopupMenuItem::new(NodeAction::ShowGrants.label()).on_click(
+                        .item(
+                            PopupMenuItem::new(NodeAction::ShowDdl.label()).on_click(
                                 move |_, window, cx| {
-                                    let node = grants_node.clone();
-                                    _ = grants_workspace.update(cx, |workspace, cx| {
+                                    let node = show_node.clone();
+                                    _ = show_workspace.update(cx, |workspace, cx| {
                                         workspace.run_node_action(
                                             &node,
-                                            NodeAction::ShowGrants,
+                                            NodeAction::ShowDdl,
                                             window,
                                             cx,
                                         )
                                     });
                                 },
-                            ))
-                        })
+                            ),
+                        )
                     }
                 })
         });
@@ -5096,19 +4498,16 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
     let fields = form.target().fields();
     match fields {
         Fields::File => vec![&form.path],
-        Fields::Server | Fields::ConnectionString => {
+        Fields::Server => {
             let mut shown = Vec::new();
-            if fields == Fields::Server && form.shows_root_certificate(cx) {
+            if form.shows_root_certificate(cx) {
                 shown.push(&form.root_certificate);
             }
-            if fields == Fields::Server && form.shows_client_certificate() {
+            if form.shows_client_certificate() {
                 shown.extend([&form.client_certificate, &form.client_key]);
             }
             if form.transport == Transport::Ssh {
                 shown.push(&form.ssh_identity_file);
-            }
-            if form.transport == Transport::Ssm && form.ssm_advanced {
-                shown.extend([&form.ssm_aws_cli, &form.ssm_plugin]);
             }
             shown
         }
@@ -5187,15 +4586,12 @@ fn footer_status(
     }
     match (error, test) {
         (Some(error), _) => Some((Status::Failed, error.clone())),
-        (None, Some(ConnectionTest::Running(_, _))) => {
+        (None, Some(ConnectionTest::Running(_))) => {
             Some((Status::Connecting, "Testing connection…".to_string()))
         }
-        (None, Some(ConnectionTest::Passed(reported))) => Some((
-            Status::Connected,
-            reported
-                .as_ref()
-                .map_or_else(|| "Connection succeeded.".to_string(), Reported::sentence),
-        )),
+        (None, Some(ConnectionTest::Passed)) => {
+            Some((Status::Connected, "Connection succeeded.".to_string()))
+        }
         (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, message.clone())),
         (None, None) => None,
     }

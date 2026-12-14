@@ -320,7 +320,7 @@ fn read_end(path: &Path) -> std::io::Result<String> {
 }
 
 /// What Copy Diagnostics puts on the clipboard, read now.
-pub(crate) fn diagnostics(plugins: &[&crate::db::Plugin]) -> String {
+pub(crate) fn diagnostics() -> String {
     let current = directory().and_then(|directory| current_log(&directory));
     let log = current.as_ref().map(|path| {
         let name = path
@@ -329,10 +329,6 @@ pub(crate) fn diagnostics(plugins: &[&crate::db::Plugin]) -> String {
             .unwrap_or_default();
         (name, read_end(path).map_err(|error| error.to_string()))
     });
-    let plugins = plugins
-        .iter()
-        .map(|plugin| format!("{} {} ({})", plugin.name, plugin.version, plugin.id))
-        .collect::<Vec<_>>();
     report(
         &[
             (
@@ -342,13 +338,6 @@ pub(crate) fn diagnostics(plugins: &[&crate::db::Plugin]) -> String {
             (
                 "OS",
                 format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-            ),
-            (
-                "Plugins",
-                match plugins.is_empty() {
-                    true => "none".to_string(),
-                    false => plugins.join(", "),
-                },
             ),
             ("Verbose logging", verbosity()),
         ],

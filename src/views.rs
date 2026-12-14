@@ -896,19 +896,6 @@ fn render_object(
             .cached(gpui::StyleRefinement::default().size_full())
             .into_any_element();
     }
-    // Drawn again only when it changes, as the diagram is: not on every
-    // frame of the window around it.
-    if let ObjectBody::Users { view, .. } = &tab.body {
-        view.update(cx, |view, cx| {
-            if view.set_window_corners(bottom_corners) {
-                cx.notify();
-            }
-        });
-        return view
-            .clone()
-            .cached(gpui::StyleRefinement::default().size_full())
-            .into_any_element();
-    }
     if let ObjectBody::Structure {
         structure, grid, ..
     } = &tab.body
@@ -4168,7 +4155,6 @@ fn render_tab_strip(
                     match object.body {
                         ObjectBody::Structure { .. } => icon::STRUCTURE,
                         ObjectBody::Diagram { .. } => icon::DIAGRAM,
-                        ObjectBody::Users { .. } => icon::USERS,
                         _ => object.kind.map_or(icon::TABLE, object_icon),
                     },
                 ))

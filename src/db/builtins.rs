@@ -6,7 +6,6 @@
 //! completion writes reads the way the server's manual does. ClickHouse's
 //! names are case-sensitive, so its camelCase is the name, not a style.
 
-pub(super) mod ansi;
 pub(super) mod clickhouse;
 pub(super) mod postgres;
 pub(super) mod sqlite;

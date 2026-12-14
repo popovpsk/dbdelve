@@ -8,15 +8,11 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
-    ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    ConnectionTest, duplicate_profile_name, keep_schema, name_is_automatic,
     wants_saved_proxy_password,
 };
-use crate::db::{
-    ExternalConfig, Include, PasswordCommand, Plugin, Properties, TableFilter, Target,
-    check_time_zone,
-};
+use crate::db::{Include, PasswordCommand, Properties, TableFilter, Target, check_time_zone};
 use crate::explorer::Shortcuts;
-use crate::import::{self, Source};
 use crate::palette::SchemaPick;
 use crate::session::{
     Behaviour, Bound, BoundSession, Depth, EditMode, KeptCatalog, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE,
@@ -278,7 +274,6 @@ impl Workspace {
             grid_font_size: Some(self.settings.grid_font_size),
             preview_rows: Some(self.settings.row_limit.unwrap_or(0)),
             opacity: Some(self.settings.opacity),
-            check_for_updates: Some(self.settings.check_for_updates),
             color_titlebar: Some(self.settings.color_titlebar),
             client_sort: Some(self.settings.client_sort),
             qualify_completions: Some(self.settings.qualify_completions),
@@ -329,7 +324,7 @@ impl Workspace {
                 Err(message) => (SslMode::VerifyFull, Some(message)),
             },
         };
-        let (config, unreadable_engine) = match restored_config(&stored, sslmode, &self.plugins) {
+        let (config, unreadable_engine) = match restored_config(&stored, sslmode) {
             Ok(restored) => restored,
             Err(_) => {
                 let above = self.profiles.iter().map(|profile| profile.id.as_str());
@@ -515,8 +510,6 @@ impl Workspace {
             schema_refresh: None,
             reread_after_load: false,
             databases: Databases::default(),
-            roles: RolesState::default(),
-            roles_request: 0,
             bound: HashMap::new(),
             database_catalogs: HashMap::new(),
             database_catalogs_shown: HashMap::new(),
@@ -613,8 +606,6 @@ impl Workspace {
             schema_refresh: None,
             reread_after_load: false,
             databases: Databases::default(),
-            roles: RolesState::default(),
-            roles_request: 0,
             bound: HashMap::new(),
             database_catalogs: HashMap::new(),
             database_catalogs_shown: HashMap::new(),
@@ -770,8 +761,6 @@ impl Workspace {
                 }
                 fields
             }
-            // `from_url` refuses the scheme, so no URL arrives as one.
-            ConnectionConfig::External(_) => Vec::new(),
         };
         let service = config.engine().takes_service().then(|| {
             let service = config.service().unwrap_or_default();
@@ -1178,25 +1167,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn observe_ssm_cleanup(
-        &mut self,
-        attempt: &crate::db::ConnectAttempt,
-        cx: &mut Context<Self>,
-    ) {
-        // Holds only the report's slot, never the attempt: setup that fails
-        // before a Tunnel exists resolves it to None once the attempt goes.
-        let result = attempt.observe_cleanup();
-        let cleanup = self.cleanup.clone();
-        // Delivery and retry ownership survive the originating window and form.
-        // The report carries the original selection a retry needs.
-        cx.spawn(async move |_, _| {
-            if let Some(result) = result.await {
-                cleanup.add(result);
-            }
-        })
-        .detach();
-    }
-
     /// The one writer of a profile's [`Behaviour`], which is not part of its
     /// connection: changing it re-reads over the session already open and
     /// never reconnects, so no tab closes. A profile with no session only
@@ -1296,10 +1266,6 @@ impl Workspace {
         let speaks = config.engine();
         form.error = None;
 
-        let attempt = crate::db::ConnectAttempt::default();
-        config.set_connect_attempt(attempt.clone());
-        let guard = attempt.guard();
-        let cleanup = config.ssm().is_some().then(|| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1333,8 +1299,8 @@ impl Workspace {
                         .set_read_only(true)
                         .map_err(|error| error.message)?;
                 }
-                let connection = run_startup(connection, speaks, mode, &confirmed, &script)?;
-                Ok::<_, String>(Reported::of(&connection))
+                let _connection = run_startup(connection, speaks, mode, &confirmed, &script)?;
+                Ok::<_, String>(())
             })();
             let elapsed = started.elapsed();
             match &tested {
@@ -1356,20 +1322,17 @@ impl Workspace {
                     return;
                 };
                 let finished = match result {
-                    Ok(reported) => ConnectionTest::Passed(reported),
+                    Ok(()) => ConnectionTest::Passed,
                     Err(message) => ConnectionTest::Failed(message),
                 };
-                if let Some(ConnectionTest::Running(task, _guard)) = form.test.replace(finished) {
+                if let Some(ConnectionTest::Running(task)) = form.test.replace(finished) {
                     // This task: dropping it here would cancel it mid-run.
                     task.detach();
                 }
                 cx.notify();
             });
         });
-        form.test = Some(ConnectionTest::Running(task, guard));
-        if let Some(attempt) = cleanup {
-            self.observe_ssm_cleanup(&attempt, cx);
-        }
+        form.test = Some(ConnectionTest::Running(task));
         cx.notify();
     }
 
@@ -2033,15 +1996,6 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.schema_export = None;
         }
-        // A Show Grants of one of its objects reads and writes through the
-        // connection's own session, which the switch moves: left open, its
-        // staged changes would run on the same-named object of the next.
-        if (self.grants_view.as_ref()).is_some_and(|view| {
-            view.profile == profile_id
-                && (view.object.as_ref()).is_some_and(|object| object.database.is_none())
-        }) {
-            self.grants_view = None;
-        }
         for id in closing {
             self.close_object(id, window, cx);
         }
@@ -2064,7 +2018,6 @@ impl Workspace {
         }
         forget_what_was_read(profile, window, cx);
         profile.databases = Databases::default();
-        profile.roles = RolesState::default();
     }
 
     /// The connect's half of [`Self::leave_database`], for a profile whose
@@ -2139,7 +2092,7 @@ impl Workspace {
         }
         // A connect in flight was handed the config before this, and the
         // reconnect that would hand it the new one can be refused.
-        if matches!(profile.state, ProfileState::Connecting { .. }) {
+        if matches!(profile.state, ProfileState::Connecting) {
             self.note(
                 "The connection is still opening, so the schema was not switched.".into(),
                 cx,
@@ -2250,190 +2203,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn import_from(
-        &mut self,
-        action: &ImportConnections,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.import_connections(action.source, window, cx);
-    }
-
-    /// The source is read in the background, since reading one can mean a
-    /// Keychain prompt. Each connection comes in Read-only whatever the other
-    /// client allowed: it is the one mode that cannot surprise anybody.
-    pub(crate) fn import_connections(
-        &mut self,
-        source: Source,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.importing || self.pending_import.is_some() {
-            return;
-        }
-        self.importing = true;
-        self.note(format!("Reading {} connections…", source.label()), cx);
-        let read = spawn_blocking(cx.background_executor(), move || source.read());
-        cx.spawn_in(window, async move |workspace, cx| {
-            let report = read.await;
-            _ = workspace.update_in(cx, |workspace, window, cx| {
-                workspace.importing = false;
-                let report = match report {
-                    Ok(report) => report,
-                    Err(message) => return workspace.note(message, cx),
-                };
-                let existing = workspace
-                    .profiles
-                    .iter()
-                    .map(|profile| &profile.config)
-                    .collect::<Vec<_>>();
-                let fresh = import::fresh_count(&existing, &report.imported);
-                // Nothing new to place, so nothing to ask: the summary says
-                // what was skipped and why.
-                if fresh == 0 {
-                    return workspace.add_imported(source, report, None, window, cx);
-                }
-                // The question takes the reading line's place, as a summary
-                // would.
-                workspace.clear_notice();
-                workspace.pending_import = Some(PendingImport {
-                    source,
-                    report,
-                    fresh,
-                    project: Some(format!("Imported from {}", source.label())),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// The import's question answered: its connections go into the project
-    /// picked, made if it is new.
-    pub(crate) fn confirm_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_import.take() else {
-            return;
-        };
-        self.add_imported(pending.source, pending.report, pending.project, window, cx);
-    }
-
-    /// Notes the summary line once the keychain has answered for every
-    /// password, so it can name one that never reached it.
-    fn add_imported(
-        &mut self,
-        source: Source,
-        report: import::Report,
-        project: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let had_none = self.profiles.is_empty();
-        let mut ids = Vec::new();
-        let mut added = import::Report {
-            skipped: report.skipped,
-            notes: report.notes,
-            ..import::Report::default()
-        };
-        let mut saves = Vec::new();
-        for mut imported in report.imported {
-            if import::already_have(
-                self.profiles.iter().map(|profile| &profile.config),
-                &imported.config,
-            ) {
-                added.skipped.push(import::Skipped {
-                    name: imported.name,
-                    reason: "already imported".into(),
-                });
-                continue;
-            }
-            let names = self
-                .profiles
-                .iter()
-                .map(|profile| profile.name.clone())
-                .collect::<Vec<_>>();
-            if names.contains(&imported.name) {
-                imported.name = duplicate_profile_name(&imported.name, &names);
-            }
-            // Saved here rather than by `create_profile`, whose failure note
-            // the summary would overwrite: a password that didn't reach the
-            // keychain is gone at the next launch, and has to be said.
-            let mut config = imported.config.clone();
-            let password = config
-                .password_mut()
-                .map(std::mem::take)
-                .filter(|password| !password.is_empty());
-            let proxy_password = config
-                .proxy_mut()
-                .and_then(|proxy| proxy.password.take())
-                .filter(|password| !password.is_empty());
-            let index = self.create_profile(
-                imported.name.clone(),
-                config,
-                imported.color,
-                Mode::ReadOnly,
-                Origin::Form,
-                window,
-                cx,
-            );
-            if let Some(password) = password {
-                let profile = &mut self.profiles[index];
-                saves.push((
-                    profile.name.clone(),
-                    store::set_password(&profile.id, &password),
-                ));
-                if let Some(slot) = profile.config.password_mut() {
-                    *slot = password;
-                }
-            }
-            if let Some(password) = proxy_password {
-                let profile = &mut self.profiles[index];
-                saves.push((
-                    profile.name.clone(),
-                    store::set_proxy_password(&profile.id, &password),
-                ));
-                if let Some(proxy) = profile.config.proxy_mut() {
-                    proxy.password = Some(password);
-                }
-            }
-            added.imported.push(imported);
-            ids.push(self.profiles[index].id.clone());
-        }
-
-        if let Some(project) = &project
-            && !ids.is_empty()
-        {
-            // New profiles are in no project yet, so they join without
-            // leaving one.
-            self.project_named(project).connections.extend(ids);
-            self.remember_profiles(cx);
-            self.rebuild_connections(cx);
-        }
-        // A first launch has nothing in front yet. Otherwise the connection
-        // in front stays there rather than a batch of new ones each
-        // connecting in turn.
-        if had_none && !added.imported.is_empty() {
-            self.activate(0, cx);
-        }
-        // Until the summary is up, so another import's notes can't come
-        // before it and be written over.
-        self.importing = true;
-        cx.spawn(async move |workspace, cx| {
-            for (name, save) in saves {
-                if let Err(message) = save.await {
-                    let message = format!("{name}: {message}");
-                    if !added.notes.contains(&message) {
-                        added.notes.push(message);
-                    }
-                }
-            }
-            _ = workspace.update(cx, |workspace, cx| {
-                workspace.importing = false;
-                workspace.note_later(None, added.summary(source), cx);
-            });
-        })
-        .detach();
-    }
-
     /// Notes each of profile `id`'s `saves` that fails, once the keychain has
     /// answered, which a prompt can put off for minutes: by then another
     /// connection may be in front, so the note names this one, as it is
@@ -2489,10 +2258,7 @@ impl Workspace {
         profile.drop_sessions();
         profile.keep_alive_task = None;
         profile.idle_task = None;
-        let attempt = crate::db::ConnectAttempt::default();
-        profile.state = ProfileState::Connecting {
-            _attempt: attempt.guard(),
-        };
+        profile.state = ProfileState::Connecting;
         profile.in_transaction = false;
         profile.transaction_statements.clear();
         profile.transaction_in_flight = None;
@@ -2520,19 +2286,14 @@ impl Workspace {
         // onto another database, and `active_database` reads this first, so a
         // folder would go on naming the old one.
         profile.databases = Databases::default();
-        profile.roles = RolesState::default();
 
         let id = profile.id.clone();
         let mut config = profile.config.clone();
-        config.set_connect_attempt(attempt.clone());
         let mode = profile.mode;
         let confirmed = profile.confirmed.clone();
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
-        if config.ssm().is_some() {
-            self.observe_ssm_cleanup(&attempt, cx);
-        }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
         self.refresh_explorer(&id, cx);
@@ -2622,7 +2383,6 @@ impl Workspace {
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
                     .map_err(|message| failed("startup script", message))?;
                 connection.warm();
-                attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
                 tracing::info!(connection = number, engine, ?elapsed, "connected");
                 Ok(connection)
@@ -2678,7 +2438,6 @@ impl Workspace {
                         }
                         profile.session.notice = Some(unpicked.message.clone());
                     }
-                    let reported = result.as_ref().ok().and_then(Reported::of);
                     profile.held = result.is_ok();
                     profile.connected_script = ran_script;
                     profile.state = match result {
@@ -2699,15 +2458,6 @@ impl Workspace {
                         }
                         None => false,
                     };
-                    // A plugin's driver is the user's own, so what it reached
-                    // is news; what a built-in reached is the profile.
-                    if let Some(reported) = reported
-                        && profile.session.notice.is_none()
-                    {
-                        let sentence = reported.sentence();
-                        profile.session.notice = Some(sentence.clone());
-                        workspace.clear_notice_later(id.clone(), generation, sentence, cx);
-                    }
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);
                     }
@@ -4163,61 +3913,22 @@ fn run_startup(
 fn restored_config(
     stored: &store::StoredProfile,
     sslmode: SslMode,
-    plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
     if stored.proxy.is_some() {
-        if stored.ssh.is_some() || stored.ssm.is_some() {
-            return Err("Choose one of SSH, AWS SSM or a proxy, not more than one.".into());
+        if stored.ssh.is_some() {
+            return Err("Choose either SSH or a proxy, not both.".into());
         }
         if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
             && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_proxy())
         {
             return Err("A proxy needs a supported TCP database connection.".into());
         }
     }
-    if stored.ssm.is_some() {
-        if stored.ssh.is_some() {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
-        }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_ssm_tunnel())
-        {
-            return Err("SSM needs a supported TCP database connection.".into());
-        }
-    }
     let Some(tag) = stored.engine.as_deref() else {
         return Ok((stored_config(stored, Engine::Postgres, sslmode), None));
     };
-    if let Some(id) = tag.strip_prefix(store::PLUGIN_TAG) {
-        let connection = stored.connection.as_deref();
-        let (plugin, speaks) =
-            store::through_plugin(id, stored.speaks.as_deref(), connection, plugins)?;
-        return Ok((
-            ConnectionConfig::External(ExternalConfig {
-                plugin,
-                speaks,
-                connection: connection.unwrap_or_default().to_string(),
-                user: stored.user.clone(),
-                // Never on disk. Read from the Keychain when connecting.
-                password: String::new(),
-                statement_timeout: stored.statement_timeout.unwrap_or_default(),
-                ssm: stored.ssm.clone(),
-                proxy: stored.proxy.clone(),
-                ssh: stored.ssh.clone(),
-            }),
-            None,
-        ));
-    }
     Ok(match Engine::parse(tag) {
-        Ok(engine) if engine.has_built_in_driver() => {
-            (stored_config(stored, engine, sslmode), None)
-        }
-        Ok(_) => (
-            stored_config(stored, Engine::Postgres, sslmode),
-            Some(crate::db::GENERIC_REFUSAL.to_string()),
-        ),
+        Ok(engine) => (stored_config(stored, engine, sslmode), None),
         Err(message) => (
             stored_config(stored, Engine::Postgres, sslmode),
             Some(message),
@@ -4289,7 +4000,6 @@ fn stored_config(
                 client_certificate: client(&stored.client_certificate),
                 client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
-                ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
@@ -4306,9 +4016,6 @@ fn stored_config(
                 }),
             }
         }
-        // `restored_config` and `decode_profiles` hold such a profile back
-        // before it reaches here.
-        Engine::Generic => unreachable!("{}", crate::db::GENERIC_REFUSAL),
     }
 }
 
@@ -4373,28 +4080,9 @@ pub(crate) fn is_unshared_imported_key<'a>(
         && !others.into_iter().any(|other| other == key)
 }
 
-/// Why a profile cannot be opened: a plugin it names that is not installed, or
-/// what that plugin cannot carry, or an engine only a newer build has.
-pub(crate) fn unavailable_reason(
-    gone: &store::UnavailableProfile,
-    plugins: &[&'static Plugin],
-) -> String {
-    let newer = || format!("Made by a newer DBDelve (engine `{}`)", gone.engine);
-    match gone.engine.strip_prefix(store::PLUGIN_TAG) {
-        Some(id) if !id.is_empty() => store::through_plugin(
-            id,
-            gone.speaks.as_deref(),
-            gone.connection.as_deref(),
-            plugins,
-        )
-        .err()
-        .unwrap_or_else(newer),
-        Some(_) => newer(),
-        None => match Engine::parse(&gone.engine) {
-            Ok(_) => crate::db::GENERIC_REFUSAL.to_string(),
-            Err(_) => newer(),
-        },
-    }
+/// Why a profile cannot be opened: an engine this build does not support.
+pub(crate) fn unavailable_reason(gone: &store::UnavailableProfile) -> String {
+    format!("Made by a newer DBDelve (engine `{}`)", gone.engine)
 }
 
 /// Whether a profile this build cannot read holds `id`. Ids are not unique in
@@ -4485,7 +4173,7 @@ mod tests {
 
     fn restored(text: &str) -> Vec<(String, ConnectionConfig)> {
         let store::ProfileList { profiles, .. } =
-            store::decode_profiles(text, &[]).expect("the fixture loads");
+            store::decode_profiles(text).expect("the fixture loads");
         profiles
             .iter()
             .map(|stored| {
@@ -4525,36 +4213,6 @@ mod tests {
     }
 
     #[test]
-    fn ssm_restore_preserves_settings_and_refuses_ambiguous_routes() {
-        let text = r#"[[profiles]]
-id = 'ssm'
-name = 'Private database'
-engine = 'postgres'
-host = 'private.example.test'
-port = 5432
-database = 'app'
-user = 'reader'
-[profiles.ssm]
-target = 'i-0123456789abcdef0'
-profile = 'production'
-region = 'ap-northeast-1'
-"#;
-        let mut stored = store::decode_profiles(text, &[])
-            .unwrap()
-            .profiles
-            .remove(0);
-        let (config, _) = restored_config(&stored, SslMode::VerifyFull, &[]).unwrap();
-        assert_eq!(config.ssm(), stored.ssm.as_ref());
-        assert_eq!(config.server().unwrap().host, "private.example.test");
-        assert_eq!(config.server().unwrap().sslmode, SslMode::VerifyFull);
-        stored.ssh = Some(crate::db::SshTunnel::default());
-        assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
-        stored.ssh = None;
-        stored.engine = Some("sqlite".into());
-        assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
-    }
-
-    #[test]
     fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
         let text = r#"[[profiles]]
 id = 'cert'
@@ -4566,12 +4224,9 @@ user = 'reader'
 client_certificate = '/c.pem'
 client_key = '/k.pem'
 "#;
-        let mut stored = store::decode_profiles(text, &[])
-            .unwrap()
-            .profiles
-            .remove(0);
+        let mut stored = store::decode_profiles(text).unwrap().profiles.remove(0);
         let client = |stored: &store::StoredProfile| {
-            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let (config, _) = restored_config(stored, SslMode::Require).unwrap();
             let server = config.server().unwrap().clone();
             (server.client_certificate, server.client_key)
         };
@@ -4599,33 +4254,16 @@ host = 'proxy.example.test'
 port = 3128
 user = 'relay'
 "#;
-        let mut stored = store::decode_profiles(text, &[])
-            .unwrap()
-            .profiles
-            .remove(0);
-        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        let mut stored = store::decode_profiles(text).unwrap().profiles.remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer).unwrap();
         assert_eq!(config.engine(), Engine::ClickHouse);
         assert_eq!(config.proxy(), stored.proxy.as_ref());
         assert_eq!(config.server().unwrap().host, "db.internal");
-        let odbc = store::tests::odbc_plugin();
-        let mut external = stored.clone();
-        external.engine = Some("plugin:odbc".into());
-        external.speaks = Some("generic".into());
-        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
-        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
-        assert!(matches!(config, ConnectionConfig::External(_)));
-        assert_eq!(config.proxy(), stored.proxy.as_ref());
         stored.ssh = Some(crate::db::SshTunnel::default());
-        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        assert!(restored_config(&stored, SslMode::Prefer).is_err());
         stored.ssh = None;
-        stored.ssm = Some(crate::db::SsmTunnel {
-            target: "i-0123456789abcdef0".into(),
-            ..Default::default()
-        });
-        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
-        stored.ssm = None;
         stored.engine = Some("sqlite".into());
-        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        assert!(restored_config(&stored, SslMode::Prefer).is_err());
     }
 
     #[test]
@@ -4744,7 +4382,6 @@ user = 'relay'
             &store::decode_profiles(
                 "[[profiles]]\nid = 'a'\nname = 'A'\nhost = 'h'\ndatabase = 'd'\nuser = 'u'\ntime_zone = \"x'y\"\n\
                  driver_properties = [['options', 'z']]\n",
-                &[],
             )
             .expect("loads")
             .profiles[0],
@@ -4776,86 +4413,25 @@ user = 'relay'
 
     #[test]
     fn an_unavailable_profile_says_what_it_is_missing() {
-        let odbc = store::tests::odbc_plugin();
-        let reason = |engine: &str, extra: &str, plugins: &[&'static Plugin]| {
-            let file = format!("[[profiles]]\nid = 'a'\nname = 'A'\nengine = '{engine}'\n{extra}");
-            let list = store::decode_profiles(&file, plugins).expect("held back, not failed");
+        let reason = |engine: &str| {
+            let file = format!("[[profiles]]\nid = 'a'\nname = 'A'\nengine = '{engine}'\n");
+            let list = store::decode_profiles(&file).expect("held back, not failed");
             assert!(list.profiles.is_empty(), "{file}");
-            unavailable_reason(&list.unavailable[0], plugins)
+            unavailable_reason(&list.unavailable[0])
         };
-        let generic = "speaks = 'generic'";
-        assert_eq!(reason("plugin:odbc", generic, &[]), "Needs the odbc plugin");
         assert_eq!(
-            reason("plugin:odbc", "speaks = 'clickhouse'", &[odbc]),
-            format!(
-                "{}'s SQL cannot be spoken through a plugin driver",
-                Engine::ClickHouse.label()
-            )
-        );
-        assert_eq!(
-            reason("plugin:odbc", "speaks = 'nope'", &[odbc]),
-            "Made by a newer DBDelve (dialect `nope`)"
-        );
-        assert_eq!(reason("plugin:odbc", "", &[odbc]), "Names no SQL dialect");
-        assert_eq!(
-            reason("plugin:odbc", generic, &[odbc]),
-            "Names no connection string"
-        );
-        assert_eq!(
-            reason(
-                "plugin:odbc",
-                &format!("{generic}\nconnection = 'DRIVER=x;PWD=y'"),
-                &[odbc]
-            ),
-            "The connection string holds a password or another secret, which would be stored in \
-             plain text. Put the password in the Password field, which is kept in the Keychain."
-        );
-        assert_eq!(
-            reason("zz-unknown", "", &[odbc]),
+            reason("zz-unknown"),
             "Made by a newer DBDelve (engine `zz-unknown`)"
         );
-        // No id to name: not a plugin anyone could install.
-        assert_eq!(
-            reason("plugin:", generic, &[odbc]),
-            "Made by a newer DBDelve (engine `plugin:`)"
-        );
-        assert_eq!(reason("generic", "", &[odbc]), crate::db::GENERIC_REFUSAL);
-    }
-
-    /// A file the mixed reader falls back on decodes every profile, so the
-    /// restore is what holds a plugin profile back, rather than reading it as
-    /// Postgres and saving it as one.
-    #[test]
-    fn the_restore_holds_back_a_plugin_profile_it_cannot_open() {
-        let odbc = store::tests::odbc_plugin();
-        let stored: store::StoredProfile = toml::from_str(
-            "id = 'o'\nname = 'O'\nhost = ''\ndatabase = ''\nuser = 'a@b.example'\n\
-             engine = 'plugin:odbc'\nspeaks = 'postgres'\nconnection = 'DSN=x'\n",
-        )
-        .unwrap();
-        let (config, notice) = restored_config(&stored, SslMode::default(), &[odbc]).unwrap();
-        assert_eq!(notice, None);
-        assert!(matches!(config, ConnectionConfig::External(_)));
-        assert_eq!(
-            restored_config(&stored, SslMode::default(), &[]).unwrap_err(),
-            "Needs the odbc plugin"
-        );
-        let gone = store::UnavailableProfile::held_back(&stored, ["x", "o"].into_iter()).unwrap();
-        assert_eq!(
-            (gone.id.as_str(), gone.engine.as_str()),
-            ("o", "plugin:odbc")
-        );
-        assert_eq!(gone.speaks.as_deref(), Some("postgres"));
     }
 
     #[test]
     fn a_restore_prunes_no_grids_while_an_unavailable_profile_holds_the_id() {
-        let list = store::decode_profiles(SHARED_ID, &[]).expect("a mixed file loads");
+        let list = store::decode_profiles(SHARED_ID).expect("a mixed file loads");
         assert_eq!((list.profiles.len(), list.unavailable.len()), (1, 1));
         assert!(held_by_unavailable(&list.profiles[0].id, &list.unavailable));
         // A file with no unavailable profile prunes every profile's grids, as before.
-        let alone =
-            store::decode_profiles(include_str!("../testdata/every-engine.toml"), &[]).unwrap();
+        let alone = store::decode_profiles(include_str!("../testdata/every-engine.toml")).unwrap();
         assert!(alone.unavailable.is_empty());
         assert!(
             alone
@@ -4867,7 +4443,7 @@ user = 'relay'
 
     #[test]
     fn removing_a_profile_keeps_what_an_unavailable_one_under_its_id_still_owns() {
-        let list = store::decode_profiles(SHARED_ID, &[]).expect("a mixed file loads");
+        let list = store::decode_profiles(SHARED_ID).expect("a mixed file loads");
         assert!(held_by_unavailable("pg", &list.unavailable));
         // Only the id decides: another id's keychain entry, queries, grids and
         // project membership go with it as before.

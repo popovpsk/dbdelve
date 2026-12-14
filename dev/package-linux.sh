@@ -26,19 +26,11 @@ STAGE="$TARGET_DIR/linux/$NAME"
 TARBALL="$TARGET_DIR/linux/$NAME.tar.gz"
 
 cargo build --release
-# The ODBC bridge links the system's libodbc.so.2, which is never bundled: a
-# user needs the unixodbc package to connect through it, and the app itself
-# does not link ODBC.
-dev/plugins.sh --release
-dev/check-linux-floor.sh "$TARGET_DIR/release/dbdelve" "$TARGET_DIR"/release/plugins/odbc/bin/*
+dev/check-linux-floor.sh "$TARGET_DIR/release/dbdelve"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/icons"
 install -m 755 "$TARGET_DIR/release/dbdelve" "$STAGE/$SLUG"
-# Beside the binary, where db::plugin::discover() looks. Only odbc: the staging
-# directory also holds echo after a `dev/plugins.sh --echo`, which is test code.
-mkdir -p "$STAGE/plugins"
-cp -R "$TARGET_DIR/release/plugins/odbc" "$STAGE/plugins/odbc"
 install -m 755 assets/linux/install.sh "$STAGE/install.sh"
 desktop_entry > "$STAGE/$SLUG.desktop"
 chmod 644 "$STAGE/$SLUG.desktop"

@@ -1063,17 +1063,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        // Ahead of the client import's report, which it is drawn over. Only
-        // the question backs out. Once the copy has started the dialog
-        // stays, and once it is done it is there to restart.
-        if self.stable_import.is_some() {
-            self.cancel_stable_import(cx);
-            return;
-        }
-        if self.pending_import.take().is_some() {
-            cx.notify();
-            return;
-        }
         // Only while in front: the quit question and the run prompts go up
         // over it, and are backed out of first.
         if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
@@ -1172,12 +1161,6 @@ impl Workspace {
         }
         // A Row view's dirty row is put back before the key is handed on.
         if self.close_apply_review(cx) || self.revert_active_row(window, cx) {
-            return;
-        }
-        if self.close_role_form(cx) {
-            return;
-        }
-        if self.close_grants_view(cx) {
             return;
         }
         if self.close_ddl_view(cx) {
@@ -1284,7 +1267,7 @@ impl Workspace {
                 crate::result_grid::take_keyboard(table, window, cx)
             }),
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
-            Focus::Diagram(handle) | Focus::Users(handle) => handle.focus(window, cx),
+            Focus::Diagram(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
                 editor.focus_handle(cx).focus(window, cx)
             }
@@ -1345,7 +1328,7 @@ impl Workspace {
             ObjectBody::Diagram { view, .. } => {
                 Some(Focus::Diagram(view.read(cx).focus_handle().clone()))
             }
-            ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
+            ObjectBody::Routine(_) => None,
         }
     }
 

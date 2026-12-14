@@ -16,9 +16,8 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use crate::{
     Workspace,
     db::{
-        ConnectionConfig, Driver, Engine, ExternalConfig, Fields, PasswordCommand, Plugin,
-        PostgresConfig, Properties, ServerConfig, SshTunnel, SslMode, SsmTunnel, Target,
-        check_time_zone, odbc_string,
+        ConnectionConfig, Engine, Fields, PasswordCommand, PostgresConfig, Properties,
+        ServerConfig, SshTunnel, SslMode, Target, check_time_zone,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -34,9 +33,6 @@ pub(crate) struct ConnectionForm {
     /// and kept; the engine decides which are drawn and which are read, so
     /// switching engine and switching back does not lose what was typed.
     pub(crate) engine: Engine,
-    /// What carries the connection. A plugin keeps `engine` as the dialect it
-    /// speaks, so every read of `engine` still means the SQL written.
-    pub(crate) driver: Driver,
     pub(crate) name: Entity<InputState>,
     pub(crate) color: Option<ConnectionColor>,
     /// What the connection will be allowed to do once it exists. Read only on
@@ -46,8 +42,6 @@ pub(crate) struct ConnectionForm {
     pub(crate) mode: Mode,
     /// SQLite's entire connection. No host, no credentials, no transport.
     pub(crate) path: Entity<InputState>,
-    /// A plugin's DSN or connection string, stored as typed.
-    pub(crate) connection: Entity<InputState>,
     pub(crate) host: Entity<InputState>,
     pub(crate) port: Entity<InputState>,
     pub(crate) database: Entity<InputState>,
@@ -72,14 +66,6 @@ pub(crate) struct ConnectionForm {
     /// another engine's fields are, so picking it again finds them as they
     /// were typed.
     pub(crate) transport: Transport,
-    pub(crate) ssm_target: Entity<InputState>,
-    pub(crate) ssm_profile: Entity<InputState>,
-    pub(crate) ssm_region: Entity<InputState>,
-    pub(crate) ssm_aws_cli: Entity<InputState>,
-    pub(crate) ssm_plugin: Entity<InputState>,
-    pub(crate) ssm_advanced: bool,
-    pub(crate) ssm_checking: bool,
-    pub(crate) ssm_dependencies: Option<[crate::db::ssm::dependencies::Status; 2]>,
     pub(crate) ssh_host: Entity<InputState>,
     pub(crate) ssh_port: Entity<InputState>,
     pub(crate) ssh_user: Entity<InputState>,
@@ -173,19 +159,17 @@ pub(crate) enum Transport {
     #[default]
     Direct,
     Ssh,
-    Ssm,
     Proxy,
 }
 
 impl Transport {
     /// In the selector's order, which its segments' ids are numbered by.
-    pub(crate) const ALL: [Self; 4] = [Self::Direct, Self::Ssh, Self::Ssm, Self::Proxy];
+    pub(crate) const ALL: [Self; 3] = [Self::Direct, Self::Ssh, Self::Proxy];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Direct => "None",
             Self::Ssh => "SSH",
-            Self::Ssm => "AWS SSM",
             Self::Proxy => "Proxy",
         }
     }
@@ -193,15 +177,12 @@ impl Transport {
     pub(crate) fn offered(self, target: Target) -> bool {
         match self {
             Self::Direct | Self::Ssh => true,
-            Self::Ssm => target.takes_ssm_tunnel(),
             Self::Proxy => target.takes_proxy(),
         }
     }
 
     fn of(config: &ConnectionConfig) -> Self {
-        if config.ssm().is_some() {
-            Self::Ssm
-        } else if config.ssh().is_some() {
+        if config.ssh().is_some() {
             Self::Ssh
         } else if config.proxy().is_some() {
             Self::Proxy
@@ -213,10 +194,7 @@ impl Transport {
 
 impl ConnectionForm {
     pub(crate) fn target(&self) -> Target {
-        Target {
-            engine: self.engine,
-            driver: self.driver,
-        }
+        Target::built_in(self.engine)
     }
 
     /// The first field the form draws for its target.
@@ -224,16 +202,10 @@ impl ConnectionForm {
         match self.target().fields() {
             Fields::Server => self.url.clone(),
             Fields::File => self.path.clone(),
-            Fields::ConnectionString => self.connection.clone(),
         }
     }
 
     pub(crate) fn set_target(&mut self, target: Target) {
-        // The plugin's tile picked again keeps the dialect already chosen
-        // under it, which the tile itself would reset to Generic SQL.
-        if target.driver != Driver::BuiltIn && target.driver == self.driver {
-            return;
-        }
         // Only when the field set actually changes: server engines show the
         // same fields, so a switch between them leaves focus where the
         // palette hands it back (the lead field). Only a change of field set
@@ -242,20 +214,10 @@ impl ConnectionForm {
             self.needs_focus = Some(match target.fields() {
                 Fields::Server => self.host.clone(),
                 Fields::File => self.path.clone(),
-                Fields::ConnectionString => self.connection.clone(),
             });
         }
         self.engine = target.engine;
-        self.driver = target.driver;
         // Both belonged to the fields that just left the screen.
-        self.error = None;
-        self.test = None;
-    }
-
-    /// The SQL a plugin's connection is written in. A pass was for the
-    /// dialect's own Read-only hold, so it no longer stands.
-    pub(crate) fn set_dialect(&mut self, engine: Engine) {
-        self.engine = engine;
         self.error = None;
         self.test = None;
     }
@@ -288,10 +250,6 @@ impl ConnectionForm {
             Some(ConnectionConfig::Sqlite { path, .. }) => Some(path.as_str()),
             _ => None,
         };
-        let external = match config {
-            Some(ConnectionConfig::External(external)) => Some(external),
-            _ => None,
-        };
 
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a connection URL"));
         // The placeholder is the target's, written by `sync_placeholders`.
@@ -307,11 +265,6 @@ impl ConnectionForm {
             InputState::new(window, cx)
                 .placeholder("/path/to/app.sqlite")
                 .default_value(value(file))
-        });
-        let connection = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("DSN or connection string")
-                .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
         let auto_host = config
@@ -336,20 +289,13 @@ impl ConnectionForm {
                 .default_value(value(server.map(|server| server.database.as_str())))
         });
         let user = cx.new(|cx| {
-            InputState::new(window, cx).default_value(value(
-                server
-                    .map(|server| server.user.as_str())
-                    .or_else(|| external.map(|external| external.user.as_str())),
-            ))
+            InputState::new(window, cx)
+                .default_value(value(server.map(|server| server.user.as_str())))
         });
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional")
-                .default_value(value(
-                    server
-                        .map(|server| server.password.as_str())
-                        .or_else(|| external.map(|external| external.password.as_str())),
-                ))
+                .default_value(value(server.map(|server| server.password.as_str())))
                 .masked(true)
         });
 
@@ -400,25 +346,6 @@ impl ConnectionForm {
                     .default_value(value)
             })
         };
-        let ssm = config
-            .and_then(ConnectionConfig::ssm)
-            .cloned()
-            .unwrap_or_default();
-        let ssm_target = input("i-… or mi-…", ssm.target);
-        let ssm_profile = input("AWS default", ssm.profile.unwrap_or_default());
-        let ssm_region = input("AWS configured region", ssm.region.unwrap_or_default());
-        let ssm_aws_cli = input(
-            "aws on PATH",
-            ssm.aws_cli
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        );
-        let ssm_plugin = input(
-            "session-manager-plugin on PATH",
-            ssm.session_manager_plugin
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        );
         let ssh_host = input("Host or ~/.ssh/config alias", ssh_host);
         let ssh_port = input("22", ssh_port);
         let ssh_user = input("Optional", ssh_user);
@@ -502,7 +429,6 @@ impl ConnectionForm {
         // Save or Test last refused.
         for input in [
             &path,
-            &connection,
             &host,
             &port,
             &database,
@@ -513,11 +439,6 @@ impl ConnectionForm {
             &root_certificate,
             &client_certificate,
             &client_key,
-            &ssm_target,
-            &ssm_profile,
-            &ssm_region,
-            &ssm_aws_cli,
-            &ssm_plugin,
             &ssh_host,
             &ssh_port,
             &ssh_user,
@@ -551,26 +472,14 @@ impl ConnectionForm {
             }
         }
 
-        for input in [&ssm_aws_cli, &ssm_plugin] {
-            subscriptions.push(cx.subscribe(input, |workspace, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Some(form) = &mut workspace.form {
-                        form.ssm_dependencies = None;
-                    }
-                    cx.notify();
-                }
-            }));
-        }
         let mut form = Self {
             needs_focus: None,
             url,
             engine,
-            driver: config.map_or(Driver::BuiltIn, |config| config.target().driver),
             name,
             color: None,
             mode: starting_mode(None),
             path,
-            connection,
             host,
             port,
             database,
@@ -583,14 +492,6 @@ impl ConnectionForm {
             client_certificate,
             client_key,
             transport: config.map(Transport::of).unwrap_or_default(),
-            ssm_target,
-            ssm_profile,
-            ssm_region,
-            ssm_aws_cli,
-            ssm_plugin,
-            ssm_advanced: false,
-            ssm_checking: false,
-            ssm_dependencies: None,
             ssh_host,
             ssh_port,
             ssh_user,
@@ -771,9 +672,6 @@ impl ConnectionForm {
 
     pub(crate) fn config(&self, cx: &App) -> Result<(String, ConnectionConfig), String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        if let Driver::Plugin(plugin) = self.driver {
-            return self.named(ConnectionConfig::External(self.external(plugin, cx)?), cx);
-        }
         let statement_timeout = self.statement_timeout(cx)?;
         let file = || match read(&self.path) {
             path if path.is_empty() => Err("Database file is required.".to_string()),
@@ -794,7 +692,6 @@ impl ConnectionForm {
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
             Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
-            Engine::Generic => return Err(crate::db::GENERIC_REFUSAL.to_string()),
         };
         self.named(config, cx)
     }
@@ -812,45 +709,6 @@ impl ConnectionForm {
             return Err("Display name is required.".into());
         }
         Ok((name, config))
-    }
-
-    fn external(&self, plugin: &'static Plugin, cx: &App) -> Result<ExternalConfig, String> {
-        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        checked_external(ExternalConfig {
-            plugin,
-            speaks: self.engine,
-            connection: read(&self.connection),
-            user: read(&self.user),
-            password: self.password.read(cx).unmask_value().to_string(),
-            statement_timeout: self.statement_timeout(cx)?,
-            ssm: self.ssm_tunnel(cx)?,
-            proxy: self.proxy_tunnel(cx)?,
-            ssh: self.ssh_tunnel(cx)?,
-        })
-    }
-
-    fn ssm_tunnel(&self, cx: &App) -> Result<Option<SsmTunnel>, String> {
-        if self.transport != Transport::Ssm {
-            return Ok(None);
-        }
-        if !self.target().takes_ssm_tunnel() {
-            return Err("SSM is not supported for this database driver.".into());
-        }
-        let read = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
-        let optional = |field: &Entity<InputState>| {
-            let s = read(field);
-            (!s.is_empty()).then_some(s)
-        };
-        let config = SsmTunnel {
-            target: read(&self.ssm_target),
-            profile: optional(&self.ssm_profile),
-            region: optional(&self.ssm_region),
-            aws_cli: optional(&self.ssm_aws_cli).map(Into::into),
-            session_manager_plugin: optional(&self.ssm_plugin).map(Into::into),
-            ..Default::default()
-        };
-        config.validate()?;
-        Ok(Some(config))
     }
 
     fn ssh_tunnel(&self, cx: &App) -> Result<Option<SshTunnel>, String> {
@@ -886,15 +744,6 @@ impl ConnectionForm {
             // Untrimmed, as the password is.
             self.proxy_password.read(cx).unmask_value().to_string(),
         )
-    }
-
-    /// What the tunnel will do to the connection string, while it is on and
-    /// the string has been started.
-    pub(crate) fn tunnel_line(&self, cx: &App) -> Option<Result<String, String>> {
-        let connection = self.connection.read(cx).value();
-        let connection = connection.trim();
-        (self.transport != Transport::Direct && !connection.is_empty())
-            .then(|| tunnel_line(connection))
     }
 
     /// The placeholders that say what a blank field means, which is the
@@ -1001,13 +850,12 @@ impl ConnectionForm {
         let tunnel = match self.transport {
             Transport::Ssh => Some(read(&self.ssh_host)),
             Transport::Proxy => Some(read(&self.proxy_host)),
-            Transport::Direct | Transport::Ssm => None,
+            Transport::Direct => None,
         };
         let service = self.typed_service(cx);
         summary(
             self.target(),
             &Typed {
-                connection: &read(&self.connection),
                 host: &read(&self.host),
                 port: &read(&self.port),
                 database: &read(&self.database),
@@ -1092,7 +940,6 @@ impl ConnectionForm {
             client_certificate,
             client_key,
             statement_timeout: self.statement_timeout(cx)?,
-            ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
             ssh: self.ssh_tunnel(cx)?,
             schema: None,
@@ -1103,9 +950,6 @@ impl ConnectionForm {
         // may be a socket directory; connect checks the Host it resolves to.
         if server.host.is_empty() && service.is_some() {
             return Ok(server);
-        }
-        if server.ssm.is_some() && (server.host.starts_with('/') || server.port == Some(0)) {
-            return Err("SSM requires a TCP host and a nonzero database port.".into());
         }
         if let Some(error) = self.target().ssh_socket_error(&server) {
             return Err(error);
@@ -1166,15 +1010,10 @@ pub(crate) struct Placeholders {
 pub(crate) fn placeholders(target: Target) -> Placeholders {
     let engine = target.engine;
     let hints = engine.spec().hints;
-    let plugin = match target.driver {
-        Driver::Plugin(plugin) => Some(plugin),
-        Driver::BuiltIn => None,
-    };
     Placeholders {
-        name: match (target.fields(), plugin) {
-            (Fields::ConnectionString, Some(plugin)) => external_name(plugin, engine),
-            (Fields::File, _) => "Named after the file".into(),
-            _ => hints.name.into(),
+        name: match target.fields() {
+            Fields::File => "Named after the file".into(),
+            Fields::Server => hints.name.into(),
         },
         host: hints.host,
         port: engine
@@ -1182,12 +1021,7 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
             .map(|port| port.to_string())
             .unwrap_or_default(),
         database: hints.database,
-        // A plugin's driver decides, and a DSN can carry one of its own.
-        user: if plugin.is_some() {
-            "Optional"
-        } else {
-            hints.user
-        },
+        user: hints.user,
         path: hints.path,
         startup_script: hints.startup_script,
     }
@@ -1266,7 +1100,6 @@ fn typed_client_identity(
 /// The fields `summary` reads, as typed and trimmed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Typed<'a> {
-    pub(crate) connection: &'a str,
     pub(crate) host: &'a str,
     pub(crate) port: &'a str,
     pub(crate) database: &'a str,
@@ -1279,9 +1112,7 @@ pub(crate) struct Typed<'a> {
 }
 
 /// Where a form points, in one line: `user@host:port/database` and the SSH
-/// or proxy host it goes through, the file for a file, and
-/// for a connection string its DSN or the host and port a tunnel would find
-/// in it, never the string, which can carry a password until it is saved.
+/// or proxy host it goes through, or the file for a file.
 /// `None` until there is somewhere: a user on its own points nowhere.
 pub(crate) fn summary(target: Target, typed: &Typed) -> Option<String> {
     let tunnelled = |line: String| match typed.tunnel {
@@ -1297,17 +1128,6 @@ pub(crate) fn summary(target: Target, typed: &Typed) -> Option<String> {
         database => format!("{place}/{database}"),
     };
     match target.fields() {
-        Fields::ConnectionString => {
-            let place = match typed.connection {
-                "" => return None,
-                dsn if !dsn.contains('=') => dsn.to_string(),
-                connection => {
-                    let endpoint = odbc_string::endpoint(connection).ok()?;
-                    format!("{}:{}", endpoint.host, endpoint.port)
-                }
-            };
-            Some(tunnelled(signed_in(place)))
-        }
         Fields::File => Some(typed.path.to_string()).filter(|path| !path.is_empty()),
         Fields::Server => {
             if typed.host.is_empty() && typed.service.is_none() {
@@ -1321,57 +1141,6 @@ pub(crate) fn summary(target: Target, typed: &Typed) -> Option<String> {
             Some(tunnelled(signed_in(database(place))))
         }
     }
-}
-
-/// What a plugin's profile is called when nobody has named it: the string
-/// can carry a password, so none of it becomes a name.
-fn external_name(plugin: &Plugin, speaks: Engine) -> String {
-    format!("{} ({})", plugin.name, speaks.label())
-}
-
-/// The dialects a plugin's connection may be written in, Generic SQL first
-/// as the one that assumes nothing of the server.
-pub(crate) fn dialects() -> Vec<Engine> {
-    let mut dialects: Vec<Engine> = Engine::ALL
-        .into_iter()
-        .filter(|engine| engine.speaks_through_plugins())
-        .collect();
-    dialects.sort_by_key(|engine| *engine != Engine::Generic);
-    dialects
-}
-
-/// A plugin profile as it may be saved: no secret in a string that is
-/// written to disk in plain text, and through a tunnel only a string whose
-/// one host and port can be pointed at the forward.
-fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
-    if config.connection.is_empty() {
-        return Err("DSN or connection string is required.".into());
-    }
-    odbc_string::storable(&config.connection).map_err(|refusal| refusal.0)?;
-    if config.ssh.is_some() || config.ssm.is_some() || config.proxy.is_some() {
-        odbc_string::endpoint(&config.connection).map_err(|refusal| refusal.0)?;
-    }
-    Ok(config)
-}
-
-/// What the tunnel will do to `connection` when connecting, or why it cannot.
-pub(crate) fn tunnel_line(connection: &str) -> Result<String, String> {
-    let endpoint = odbc_string::endpoint(connection).map_err(|refusal| refusal.0)?;
-    let keys = match endpoint.keys.as_slice() {
-        [key] => format!("{key} is"),
-        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
-        [] => unreachable!("an endpoint is found in at least one key"),
-    };
-    Ok(format!(
-        "The tunnel forwards to {}:{}; {keys} pointed at it when connecting.",
-        endpoint.host, endpoint.port
-    ))
-}
-
-/// The built-in dialect the driver's reported DBMS belongs to, when it is not
-/// the one picked: offered, never switched to.
-pub(crate) fn suggested_dialect(picked: Engine, reported: &Reported) -> Option<Engine> {
-    Engine::from_dbms_name(&reported.dbms).filter(|engine| *engine != picked)
 }
 
 /// The SSH fields' text for `ssh`, in the order `ssh_tunnel` reads it back.
@@ -1569,29 +1338,9 @@ fn parse_port(label: &str, value: &str) -> Result<Option<u16>, String> {
 /// The Test button's last answer. Dropping `Running` drops its task, so a
 /// form closed or retested mid-connect never hears back from the stale one.
 pub(crate) enum ConnectionTest {
-    Running(Task<()>, crate::db::ConnectGuard),
-    /// What a plugin's driver said it reached, which a built-in leaves out.
-    Passed(Option<Reported>),
+    Running(Task<()>),
+    Passed,
     Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Reported {
-    pub(crate) dbms: String,
-    pub(crate) driver: String,
-}
-
-impl Reported {
-    pub(crate) fn of(connection: &crate::db::Connection) -> Option<Self> {
-        Some(Self {
-            dbms: connection.reported_dbms()?.to_string(),
-            driver: connection.reported_driver()?.to_string(),
-        })
-    }
-
-    pub(crate) fn sentence(&self) -> String {
-        format!("Connected to {} through {}.", self.dbms, self.driver)
-    }
 }
 
 /// What a new form's Host holds until the user types one: the engine's own
@@ -1628,7 +1377,6 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         ConnectionConfig::Sqlite { path, .. } => file_stem(path).to_string(),
         // A database there is a number, which names nothing.
         ConnectionConfig::Redis(server) => server.host.clone(),
-        ConnectionConfig::External(external) => external_name(external.plugin, external.speaks),
     }
 }
 
@@ -1718,7 +1466,7 @@ mod tests {
             let target = Target::built_in(engine);
             let expected = match engine.fields() {
                 Fields::Server => "localhost",
-                Fields::File | Fields::ConnectionString => "",
+                Fields::File => "",
             };
             assert_eq!(prefilled_host(target, false), expected, "{engine:?}");
             assert_eq!(prefilled_host(target, true), "", "{engine:?}");
@@ -1747,7 +1495,7 @@ mod tests {
 
     #[test]
     fn session_rows_are_asked_of_the_target() {
-        use crate::db::{Driver, Engine, Target};
+        use crate::db::{Engine, Target};
 
         for engine in Engine::ALL {
             let takes = matches!(
@@ -1760,14 +1508,6 @@ mod tests {
                 "{engine:?}"
             );
         }
-        let plugin = Target {
-            engine: Engine::Postgres,
-            driver: Driver::Plugin(crate::store::tests::odbc_plugin()),
-        };
-        assert!(
-            !plugin.takes_startup_script(),
-            "a plugin owns its process, whatever dialect it speaks"
-        );
     }
 
     #[test]
@@ -1833,11 +1573,6 @@ mod tests {
             let listed = matches!(engine, Engine::Postgres | Engine::SqlServer);
             assert_eq!(!target.driver_properties().is_empty(), listed, "{engine:?}");
         }
-        let plugin = Target {
-            engine: Engine::Postgres,
-            driver: crate::db::Driver::Plugin(crate::store::tests::odbc_plugin()),
-        };
-        assert!(plugin.driver_properties().is_empty());
     }
 
     #[test]
@@ -2220,11 +1955,6 @@ mod tests {
         assert_eq!(typed(Engine::Postgres).as_deref(), Some("printf %s token"));
         assert_eq!(typed(Engine::Redis).as_deref(), Some("printf %s token"));
         assert_eq!(typed(Engine::Sqlite), None);
-        let plugin = Target {
-            engine: Engine::Postgres,
-            driver: Driver::Plugin(odbc()),
-        };
-        assert_eq!(typed_command(plugin, "printf %s token"), None);
         assert_eq!(
             typed_command(Target::built_in(Engine::Postgres), "  "),
             None
@@ -2290,7 +2020,6 @@ mod tests {
             client_certificate: None,
             client_key: None,
             statement_timeout: 0,
-            ssm: None,
             proxy: None,
             ssh: None,
             schema: None,
@@ -2323,7 +2052,6 @@ mod tests {
     fn a_typed_key_passphrase_goes_to_the_keychain_and_blank_is_none() {
         let tunnelled = |passphrase: &str| {
             ConnectionConfig::ClickHouse(ServerConfig {
-                ssm: None,
                 ssh: Some(SshTunnel {
                     host: "bastion".into(),
                     passphrase: passphrase.into(),
@@ -2423,215 +2151,6 @@ mod tests {
                 new.proxy()
             );
         }
-    }
-
-    #[test]
-    fn a_plugin_profiles_password_goes_to_the_keychain_like_a_servers() {
-        let plugin = Box::leak(Box::new(crate::db::plugin::Plugin {
-            id: "odbc".into(),
-            name: "ODBC".into(),
-            version: "1".into(),
-            executable: "dbdelve-odbc".into(),
-        }));
-        let external = |password: &str| {
-            ConnectionConfig::External(crate::db::ExternalConfig {
-                plugin,
-                speaks: crate::db::Engine::Generic,
-                connection: "DRIVER=Db2;HOSTNAME=h;PORT=50000".into(),
-                user: "a@b.example".into(),
-                password: password.into(),
-                statement_timeout: 0,
-                ssm: None,
-                proxy: None,
-                ssh: None,
-            })
-        };
-        assert_eq!(
-            password_to_persist(&external("hunter2"), Origin::Form),
-            Some("hunter2")
-        );
-        assert_eq!(password_to_persist(&external(""), Origin::Form), None);
-        assert_eq!(default_profile_name(&external("")), "ODBC (Generic SQL)");
-    }
-
-    fn odbc() -> &'static Plugin {
-        Box::leak(Box::new(Plugin {
-            id: "odbc".into(),
-            name: "ODBC".into(),
-            version: "1".into(),
-            executable: "dbdelve-odbc".into(),
-        }))
-    }
-
-    fn odbc_config(connection: &str, ssh: Option<SshTunnel>) -> ExternalConfig {
-        ExternalConfig {
-            plugin: odbc(),
-            speaks: Engine::Generic,
-            connection: connection.into(),
-            user: "a@b.example".into(),
-            password: String::new(),
-            statement_timeout: 0,
-            ssh,
-            ssm: None,
-            proxy: None,
-        }
-    }
-
-    #[test]
-    fn a_connection_string_saves_through_a_tunnel_only_where_its_endpoint_is_found() {
-        let bastion = || {
-            Some(SshTunnel {
-                host: "bastion".into(),
-                ..SshTunnel::default()
-            })
-        };
-        let string = "DRIVER=Db2;HOSTNAME=h;PORT=50000";
-        let saved = checked_external(odbc_config(string, bastion())).unwrap();
-        assert_eq!(saved.connection, string);
-        assert_eq!(saved.ssh, bastion());
-        assert_eq!(
-            checked_external(odbc_config("Db2Dev", bastion())).map(|_| ()),
-            Err(
-                "A DSN keeps its server's address in odbc.ini, where DBDelve cannot route it \
-                 through a tunnel. Write the connection string out to use one."
-                    .into()
-            )
-        );
-        assert!(checked_external(odbc_config("Db2Dev", None)).is_ok());
-        assert_eq!(
-            checked_external(odbc_config("", None)).map(|_| ()),
-            Err("DSN or connection string is required.".into())
-        );
-    }
-
-    #[test]
-    fn a_connection_string_saves_through_a_proxy_only_where_its_endpoint_is_found() {
-        let proxied = |connection| ExternalConfig {
-            proxy: Some(Proxy {
-                host: "proxy".into(),
-                port: 1080,
-                ..Proxy::default()
-            }),
-            ..odbc_config(connection, None)
-        };
-        assert!(checked_external(proxied("DRIVER=Db2;HOSTNAME=h;PORT=50000")).is_ok());
-        assert!(
-            checked_external(proxied("Db2Dev"))
-                .unwrap_err()
-                .starts_with("A DSN keeps its server's address in odbc.ini")
-        );
-    }
-
-    #[test]
-    fn a_password_in_the_string_is_refused_and_a_blank_one_in_its_field_is_not() {
-        let refused = checked_external(odbc_config("DRIVER=Db2;HOSTNAME=h;PWD=x", None));
-        assert!(
-            refused.unwrap_err().ends_with(
-                "Put the password in the Password field, which is kept in the Keychain."
-            )
-        );
-        // Hard rule 5: a blank password and a user with an `@` are a profile.
-        let saved = checked_external(odbc_config("DRIVER=Db2;HOSTNAME=h;PORT=50000", None));
-        let saved = saved.unwrap();
-        assert_eq!(
-            (saved.user.as_str(), saved.password.as_str()),
-            ("a@b.example", "")
-        );
-        assert_eq!(
-            default_profile_name(&ConnectionConfig::External(saved)),
-            "ODBC (Generic SQL)"
-        );
-    }
-
-    #[test]
-    fn the_tunnel_line_names_the_endpoint_and_the_keys_it_rewrites() {
-        assert_eq!(
-            tunnel_line("DRIVER=Db2;HOSTNAME=db.example.com;PORT=50000").as_deref(),
-            Ok(
-                "The tunnel forwards to db.example.com:50000; HOSTNAME and PORT are pointed at \
-                it when connecting."
-            )
-        );
-        assert_eq!(
-            tunnel_line("DRIVER={ODBC Driver 18 for SQL Server};Server=sql.internal,1433")
-                .as_deref(),
-            Ok(
-                "The tunnel forwards to sql.internal:1433; Server is pointed at it when \
-                connecting."
-            )
-        );
-        assert_eq!(
-            tunnel_line("DRIVER=Db2;HOSTNAME=db.example.com"),
-            Err(
-                "Name the port (PORT=…, or Server=host,port) so the tunnel knows where to \
-                 forward."
-                    .into()
-            )
-        );
-    }
-
-    #[test]
-    fn a_plugin_speaks_sql_with_a_session_hold_generic_first() {
-        let offered = dialects();
-        assert_eq!(offered[0], Engine::Generic);
-        for engine in [Engine::ClickHouse, Engine::Redis] {
-            assert!(!offered.contains(&engine), "{engine:?}");
-        }
-        assert!(offered.contains(&Engine::Postgres));
-    }
-
-    #[test]
-    fn the_reported_dbms_suggests_a_dialect_only_when_it_differs() {
-        let reported = |dbms: &str| Reported {
-            dbms: dbms.into(),
-            driver: "psqlodbcw.so".into(),
-        };
-        assert_eq!(
-            suggested_dialect(Engine::Generic, &reported("PostgreSQL")),
-            Some(Engine::Postgres)
-        );
-        assert_eq!(
-            suggested_dialect(Engine::Postgres, &reported("PostgreSQL")),
-            None
-        );
-        assert_eq!(
-            suggested_dialect(Engine::Generic, &reported("DB2/LINUXX8664")),
-            None
-        );
-        assert_eq!(
-            reported("PostgreSQL").sentence(),
-            "Connected to PostgreSQL through psqlodbcw.so."
-        );
-    }
-
-    #[test]
-    fn a_plugin_form_points_at_its_dsn_or_the_endpoint_never_the_string() {
-        let target = Target {
-            engine: Engine::Generic,
-            driver: Driver::Plugin(odbc()),
-        };
-        let at = |connection: &str, tunnel| {
-            summary(
-                target,
-                &Typed {
-                    connection,
-                    user: "a@b.example",
-                    tunnel,
-                    ..Typed::default()
-                },
-            )
-        };
-        assert_eq!(at("Db2Dev", None).as_deref(), Some("a@b.example@Db2Dev"));
-        assert_eq!(
-            at("DRIVER=Db2;HOSTNAME=h;PORT=50000;PWD=x", Some("bastion")).as_deref(),
-            Some("a@b.example@h:50000 via bastion")
-        );
-        assert_eq!(at("DRIVER=Unknown;Opaque=1", None), None);
-        assert_eq!(at("", None), None);
-
-        let blank = placeholders(target);
-        assert_eq!(blank.name, "ODBC (Generic SQL)");
-        assert_eq!(blank.user, "Optional");
     }
 
     #[test]
