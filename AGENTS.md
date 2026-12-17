@@ -203,26 +203,21 @@ server, and how `IF` conditions and `CycleMode` are read, are in
 is not obvious is there.
 
 **Pins are exact and the lockfile is committed. Do not bump without being asked.**
-gpui is pre-1.0 and breaks on minor bumps. It is `gpui-pre` because the `gpui`
-crate is a one-off snapshot nobody republishes, and gpui-component depends on
-`gpui-pre` under the name `gpui`, so taking it keeps one copy of the framework
-in the graph.
+gpui is pre-1.0 and breaks on minor bumps. `gpui-component` 1.0 (GPUI Kit)
+depends on the official standalone `gpui` 0.3.0 crates, so taking `gpui` and
+`gpui_platform` at the matching version keeps one copy of the framework in the
+graph.
 
 - **The three tree-sitter pins are correctness, not formatting.** The grammar
   decides where every statement boundary falls, what `sql.rs` will splice an
   `ORDER BY` into (and `mql.rs` a `.sort()`), and what the gates accept. A bump
   changes what DBDelve sends to the server. Treat them like the driver pins.
-- **gpui and gpui-component are vendored** under `vendor/` through
-  `[patch.crates-io]`: five crates, for the backdrop blur and for a renderer
-  blend-factor fix that keeps glass from going grey. `Cargo.toml` says which
-  patch each crate carries and when it can be dropped. Every change there is
-  marked `dbdelve patch` and re-applied by hand on a bump, so anything that can
-  live in DBDelve's own code goes there instead.
 - **Feature flags are load-bearing.** Without `gpui_platform`'s `font-kit` the
-  macOS backend renders no text at all, silently; without `x11` or `wayland`
-  the Linux backend panics on the first frame. `default-features = false` is
-  load-bearing on each crate that has it, mostly to keep `aws-lc-rs` and C
-  builds out of the graph.
+  macOS backend renders no text at all, silently; `runtime_shaders` compiles
+  Metal shaders at runtime so macOS and Nix Darwin builds do not require
+  Xcode's Metal Toolchain; without `x11` or `wayland` the Linux backend panics
+  on the first frame. `default-features = false` is load-bearing on each crate
+  that has it, mostly to keep `aws-lc-rs` and C builds out of the graph.
 - **Build profiles are deliberate.** Dependencies are optimized even in dev,
   because GPUI lays out and shapes text on the CPU every frame; deleting that
   makes the grid crawl.
@@ -275,7 +270,7 @@ The `live_` tests are `#[ignore]`d and read their connection settings from the
 environment. The `linux` job in `.github/workflows/ci.yml` is the recipe for
 running them: the values for the dev databases, and the exact test runs (CI
 uses nextest, `cargo test -- --include-ignored` runs the same tests), which
-split off the timing tests and the vendored renderer's tests.
+split off the timing tests.
 
 `src/workspace/e2e.rs` launches the app headless and drives it through the
 real keymap and focus path, so a change to keyboard or focus behaviour adds a

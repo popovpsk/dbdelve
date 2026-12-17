@@ -3,12 +3,14 @@
 [workspace.package]
 version = "0.8.1"
 edition = "2024"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 
 [package]
 name = "dbdelve"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "A fast, native, multi-engine database client"
 publish = false
@@ -16,13 +18,12 @@ publish = false
 # Exact pins: gpui is pre-1.0 and breaks on minor bumps. See AGENTS.md before
 # touching these, and commit Cargo.lock with any change.
 #
-# `gpui-pre` rather than `gpui`: the `gpui` crate is a one-off October 2025
-# snapshot the Zed team has not republished since, while `gpui-pre` is a rolling
-# republish of zed main. gpui-component depends on it under the name `gpui`, so
-# taking it here is what keeps one copy of the framework in the graph.
+# gpui-component 1.0 (GPUI Kit) depends on the official standalone `gpui` 0.3.0
+# crates, so taking `gpui` and `gpui_platform` at the matching version keeps one
+# copy of the framework in the graph.
 [dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.9" }
-gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-bash"] }
+gpui = "=0.3.0"
+gpui-component = { version = "=1.0.0", features = ["tree-sitter-sql", "tree-sitter-bash"] }
 
 # gpui-component keeps its parse tree private, so we run our own parser to find
 # statement boundaries. Versions match what gpui-component pulls, to avoid
@@ -32,7 +33,7 @@ gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitt
 # statement boundary falls and which statements `sql.rs` refuses to splice into,
 # so a bump changes what DBDelve sends to the server. It is a correctness
 # dependency, not a formatting one.
-tree-sitter = "=0.26.13"
+tree-sitter = "=0.27.2"
 tree-sitter-sequel = "=0.3.13"
 
 # The vocabulary gpui-component's completion provider speaks, and nothing more:
@@ -47,7 +48,7 @@ lsp-types = "=0.97.0"
 # private module, so the grid can step them from its own active cell. A crate
 # already in the graph, pinned to the version gpui-component resolves so the
 # actions caught are the ones its keymap dispatches.
-gpui-base = "=0.8.0"
+gpui-base = "=1.0.0"
 
 # The pool every blocking connection, network, disk and Keychain call runs on
 # (`workspace::spawn_blocking`), so the background executor only awaits them.
@@ -152,7 +153,7 @@ tiberius = { version = "=0.12.3", default-features = false, features = [
 ] }
 # The runtime tiberius and tokio-postgres are driven on, and the adapter from
 # tokio's socket to the `futures` I/O traits tiberius speaks.
-tokio = { version = "=1.53.1", default-features = false, features = [
+tokio = { version = "=1.53.3", default-features = false, features = [
     "rt",
     "net",
     "time",
@@ -271,30 +272,33 @@ keyring = "4"
 guic-gpui-assets = "=0.2.0"
 # The diagram's PNG export (`diagram::png`): its SVG rasterized with the
 # bundled fonts above loaded, which gpui's own `SvgRenderer` cannot be given,
-# its font database being private. Pinned to the version gpui-pre resolves,
+# its font database being private. Pinned to the version gpui resolves,
 # so the graph links one copy. `text` sets the labels; `system-fonts` stands
 # in for a family the user picked that is not bundled, and gpui turns both on
 # already, so they add nothing to the build.
-resvg = { version = "=0.46.0", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "=0.49.0", default-features = false, features = ["text", "system-fonts"] }
 icondata_lu = "=0.1.0"
 icondata_si = "=0.1.0"
 icondata_core = "=0.1.0"
 # `font-kit` is not in this crate's default features, and without it the macOS
 # backend swaps the text system for `NoopTextSystem` and renders no text at all
 # -- silently, through a `log::warn!` nothing here is listening to.
-# x11 and wayland: gpui-pre-platform enables neither by default, and the Linux
+# `runtime_shaders` stitches Metal shaders at build time and compiles them at
+# runtime, so macOS and Nix Darwin builds do not require Xcode's Metal Toolchain.
+# x11 and wayland: gpui_platform enables neither by default, and the Linux
 # backend panics on the first frame unless at least one is on. Both are inert
-# on macOS and Windows -- they forward to gpui_linux, which is not in that
+# on macOS and Windows -- they forward to gpui_platform_linux, which is not in that
 # graph. font-kit is the macOS text system; Windows uses DirectWrite either way.
-gpui_platform = { version = "=0.3.9", package = "gpui-pre-platform", features = [
+gpui_platform = { version = "=0.3.0", features = [
     "font-kit",
+    "runtime_shaders",
     "x11",
     "wayland",
 ] }
 
 [dev-dependencies]
 # Headless keyboard regressions exercise GPUI's real focus and action dispatch.
-gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 # The SQL snapshots are the net that lets the engine-spec refactor prove it
 # changed no generated statement by one character. insta brings the diff,
 # accept and CI-strict behaviour instead of hand-rolled golden files; no
@@ -326,54 +330,8 @@ libc = "=0.2.189"
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "=0.1.31"
 
-# gpui's Metal (macOS), DirectX 11 (Windows) and wgpu (Linux) renderers, each
-# with one blend factor changed (in two pipelines on Metal and DirectX, in the
-# path pipeline on wgpu; see the `dbdelve patch` notes in their
-# metal_renderer.rs, directx_renderer.rs and wgpu_renderer.rs). Upstream sums
-# alpha instead of compositing it, so on a glass theme every tint laid over the
-# frost -- the editor and the results planes above all -- loses about a tenth
-# of the desktop's light and goes grey. Opaque windows keep alpha at 1 either
-# way. Drop these once upstream composites alpha with `over`; re-apply the
-# lines on a gpui bump.
-#
-# gpui-pre itself is vendored for a backdrop blur ported from zui, the gpui fork
-# behind Zeron: `Window::paint_backdrop_blur` and the `backdrop_blur` style,
-# which frost whatever a popover is painted over. The scene records the blur
-# regions and every renderer (Metal, DirectX, wgpu) draws them. Every change is
-# marked `dbdelve patch`, in gpui-pre and its renderer crates alike; re-apply
-# them on a gpui bump.
-#
-# The three renderers also gather a frame's path vertices without a Vec grown
-# by doubling: Metal writes them straight into its instance buffer, wgpu and
-# DirectX reserve the Vec at its size. A far zoom over a wide diagram draws
-# millions a frame, and macOS kept each frame's realloc'd block in the
-# footprint. Drop these once upstream sizes the buffer up front.
-# The vendored wgpu renderer is a member only so CI can run its tests;
-# default-members stays the root package, so plain cargo commands are unchanged.
 [workspace]
-members = [
-    "vendor/gpui-pre-wgpu",
-]
-default-members = ["."]
-
-[patch.crates-io]
-gpui-pre = { path = "vendor/gpui-pre" }
-gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
-gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
-# gpui-component is vendored so its popups can use that blur: every menu,
-# select, popover, tooltip and completion list it draws goes through
-# `popover_style`, which frosts the card when the theme hands it a translucent
-# `popover` colour -- a glass theme does, an opaque one never -- with a
-# hairline in place of the drop shadow that would darken the frost, and thin
-# washes for the hover and selection inside it. Its `theme/mod.rs` also maps
-# the OS "always show scrollbars" setting to `ScrollbarMode::Always` instead of
-# `Hover`, so a user who asked the system to always show scrollbars gets a bar
-# at rest rather than only under the pointer. Its Linux window frame takes the
-# app's border colour instead of a hard-coded pair of greys. The JSON highlight
-# query gives object keys and literals distinct roles. Every change is marked
-# `dbdelve patch`; re-apply them on a gpui-component bump.
-gpui-component = { path = "vendor/gpui-component" }
+members = ["."]
 
 # GPUI does layout, text shaping and scene building on the CPU every frame, so
 # an unoptimized gpui drops frames the moment a grid scrolls. Dependencies are

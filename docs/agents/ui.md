@@ -10,10 +10,6 @@ trait (an anchored menu whose open state the library owns, which is the answer
 to the "GPUI drops view state" hazard under "Animation hazards" below rather than a dropdown of ours),
 `Root` dialog layers, resizable panels, `Spinner`, and the completion popup.
 
-Popup menus use the component theme's chrome font, even when opened from an
-editor or grid. The vendored `PopupMenu` resets the inherited family at its root
-so labels and submenus do not pick up the triggering surface's monospace font.
-
 **Completion is the library's.** `CompletionProvider` is the trait and the
 editor's `lsp.completion_provider` is a public field. No language server is
 involved: `lsp_types` is the vocabulary and nothing starts a process. The editor
@@ -212,17 +208,14 @@ A thousand cards as divs would be a thousand layouts a frame, so the diagram
 the model for any other that must.
 
 - **One `canvas()`**, whose paint closure draws everything in the pane: dots,
-  edges, cards, rows, text. Cards and rows are quads, edges are tessellated
-  meshes cached per edge and look, and zoom is our own transform over world
-  coordinates, never a scaled element.
+  edges, cards, rows, text. Cards and rows are quads, edges are vector paths
+  cached per edge as `EdgePath`s and merged per look/part, and zoom is our own
+  transform over world coordinates, never a scaled element.
 - **Few paths, few draw orders.** gpui batches primitives of one kind only
-  while their draw orders run unbroken, and every `Path` carries its own
-  vertex buffer. The edge meshes are merged into a handful of `Path`s a
-  frame, one per look and part (ink, hole, ring) in chunks of
-  `PATH_VERTICES`, and the dot grid and each card paint inside
-  `window.paint_layer`, so a full diagram is a few batches rather than
-  thousands. A crowded diagram (`CROWDED` edges) also flattens its
-  faded edges coarser, keeping a 5K frame under gpui's instance-buffer cap.
+  while their draw orders run unbroken. The edge shapes are merged into a
+  handful of `Path`s a frame, one per look and part (ink, hole, ring), and the
+  dot grid and each card paint inside `window.paint_layer`, so a full diagram
+  is a few batches rather than thousands.
 - **Cull through the scene.** `diagram::index::Scene` files every card and
   edge segment in a uniform grid in world space; a frame asks it for
   `visible(world, zoom)` and paints only that, and a mouse move looks in one or
@@ -235,7 +228,7 @@ the model for any other that must.
 - **A diagram behind another tab holds nothing only drawing needs.** When
   another tab or profile comes to the front (`Workspace::track_shown_diagram`,
   checked each render), `DiagramView::hide` drops the shaped lines, the
-  tessellated edges and both scenes' grids (`Scene::release`), keeping the
+  cached edge paths and both scenes' grids (`Scene::release`), keeping the
   graph, the layouts and the cards' places; the next paint files the grid
   again (`Scene::refile`).
 - **Nothing animates.** No timer, no repeating animation (`AGENTS.md`, GPUI

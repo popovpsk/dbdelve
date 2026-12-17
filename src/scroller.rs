@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    App, DispatchPhase, Global, HitboxBehavior, ParentElement, Pixels, Point, ScrollHandle,
-    ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas, point, px,
+    App, DispatchPhase, Global, HitboxBehavior, ParentElement, Pixels, Point, ScrollEvent,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, point, px,
 };
 use gpui_component::scroll::ScrollbarHandle;
 
@@ -416,11 +416,11 @@ pub trait SmoothScrollable: StatefulInteractiveElement + ParentElement + Sized {
                 move |_, hitbox, window, _| {
                     let (scroll, across) = (scroll.clone(), across.clone());
                     let (motion, across_motion) = (motion.clone(), across_motion.clone());
-                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                             return;
                         }
-                        let horizontal = event.modifiers.secondary();
+                        let horizontal = event.modifiers.secondary(cx);
                         if !horizontal && !intercept {
                             return;
                         }
@@ -465,7 +465,7 @@ pub trait SmoothScrollable: StatefulInteractiveElement + ParentElement + Sized {
             .absolute()
             .size_full()
         })
-        .on_scroll_wheel(move |event: &ScrollWheelEvent, window, _| {
+        .on_scroll(move |event: &ScrollEvent, window, _| {
             {
                 let mut state = motion.borrow_mut();
                 if event.delta.precise() {

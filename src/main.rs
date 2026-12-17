@@ -251,7 +251,7 @@ fn main() {
                 .and_then(|list| list.settings)
                 .and_then(|settings| settings.custom_keybindings)
                 .unwrap_or_default();
-            cx.bind_keys(keybindings::build_bindings(&overrides));
+            cx.bind_keys(keybindings::build_bindings(&overrides, cx));
 
             // An application menu is what actually makes `cmd+q` quit: the menu bar
             // owns the keystroke at the AppKit level, so it fires whatever has
@@ -321,14 +321,6 @@ fn main() {
                 ..Default::default()
             };
 
-            // Root must be the window's first layer or dialog and notification
-            // layers panic when they look for it.
-            cx.open_window(options, |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(window, cx));
-                cx.new(|cx| Root::new(workspace, window, cx))
-            })
-            .expect("failed to open window");
-
             // dbdelve has one window and no way to open a second: with it closed the
             // Dock icon is inert and the menu offers only Quit, which is an
             // application nobody can get back into. Quitting is the way back --
@@ -351,7 +343,25 @@ fn main() {
             })
             .detach();
 
-            cx.activate(true);
+            // Root must be the window's first layer or dialog and notification
+            // layers panic when they look for it.
+            let open = cx.open_window(options, |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
+                cx.new(|cx| Root::new(workspace, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                match open.await {
+                    Ok(_) => cx.update(|cx| cx.activate(true)),
+                    Err(error) => {
+                        // `open_window` returns an error if the app starts
+                        // quitting before the foreground task runs; exit
+                        // cleanly rather than panicking across the event loop.
+                        tracing::error!(?error, "failed to open main window");
+                        cx.update(|cx| cx.quit());
+                    }
+                }
+            })
+            .detach();
         });
 }
 
@@ -510,9 +520,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_menus_paste_import_has_no_key_equivalent() {
-        let keymap = gpui::Keymap::new(keybindings::build_bindings(&HashMap::new()));
+    #[gpui::test]
+    fn the_menus_paste_import_has_no_key_equivalent(cx: &mut gpui::TestAppContext) {
+        let keymap =
+            gpui::Keymap::new(cx.read(|cx| keybindings::build_bindings(&HashMap::new(), cx)));
         assert_eq!(
             keymap
                 .bindings_for_action(&MenuImportRowsFromClipboard)

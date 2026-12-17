@@ -22,6 +22,8 @@ accept. A bump changes what DBDelve sends to the server. Treat them like the dri
 
 **`gpui_platform`'s features are load-bearing.** Without `font-kit` the macOS
 backend swaps in a no-op text system and renders no text at all, silently.
+`runtime_shaders` stitches Metal shaders at build time and compiles them at
+runtime so macOS and Nix Darwin builds do not require Xcode's Metal Toolchain.
 Without `x11` or `wayland` the Linux backend panics on the first frame.
 
 **`default-features = false` is load-bearing on each crate that has it.**

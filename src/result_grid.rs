@@ -5673,7 +5673,8 @@ impl ResultGrid {
             // the column over it.
             .on_click(cx.listener(move |table, event: &ClickEvent, window, cx| {
                 let modifiers = event.modifiers();
-                if !(modifiers.shift || modifiers.secondary()) {
+                let secondary = modifiers.secondary(cx);
+                if !(modifiers.shift || secondary) {
                     window.dispatch_action(Box::new(crate::SortColumn { column: col_ix }), cx);
                     return;
                 }
@@ -5681,7 +5682,7 @@ impl ResultGrid {
                 table.focus_handle(cx).focus(window, cx);
                 table
                     .delegate_mut()
-                    .click_column(col_ix, modifiers.shift, modifiers.secondary());
+                    .click_column(col_ix, modifiers.shift, secondary);
                 table.clear_selection(cx);
             }))
     }
@@ -5844,6 +5845,11 @@ impl ResultGrid {
                 // Swallowed here, so the caret never leaves the cell by arrow.
                 .on_action(|_: &gpui_component::input::MoveLeft, _, cx| cx.stop_propagation())
                 .on_action(|_: &gpui_component::input::MoveRight, _, cx| cx.stop_propagation())
+                // With no text selected, gpui-base propagates `Copy` so an
+                // ancestor can copy its own selection; swallowed here so
+                // `secondary-c` inside an open cell input never falls through
+                // to the table's `CopySelection`.
+                .on_action(|_: &gpui_component::input::Copy, _, cx| cx.stop_propagation())
                 // Captured rather than bubbled: a single-line input swallows
                 // `up` and `down` without doing anything, so they would never
                 // reach a listener below it.
@@ -6033,7 +6039,7 @@ fn click_row(
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     table.focus_handle(cx).focus(window, cx);
-    let (shift, toggle) = (event.modifiers.shift, event.modifiers.secondary());
+    let (shift, toggle) = (event.modifiers.shift, event.modifiers.secondary(cx));
     let grid = table.delegate_mut();
     match col {
         Some(col) => {

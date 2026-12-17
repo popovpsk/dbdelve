@@ -13,7 +13,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    Disableable, InteractiveElementExt, POPOVER_BLUR, Selectable,
+    Disableable, InteractiveElementExt, Selectable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     highlighter::{HighlightTheme, SyntaxHighlighter},
     input::{Input, InputState, Rope},
@@ -359,7 +359,7 @@ impl RenderOnce for Titlebar {
             && matches!(window.window_decorations(), Decorations::Client { .. });
         // A coloured titlebar paints the window's top edge; a transparent one
         // lets the rounded window surface show through.
-        let window_radii = gpui_component::window_corner_radii(window);
+        let window_radii = gpui_component::window_corner_radii(window, cx);
         let (start_buttons, end_buttons) = if client_drawn {
             let layout = cx.button_layout().unwrap_or(WindowButtonLayout {
                 left: [None; MAX_BUTTONS_PER_SIDE],
@@ -588,34 +588,14 @@ pub(crate) fn dialog(t: Theme) -> gpui::Div {
         .map(|card| raised_card(card, t))
 }
 
-/// A floating card's fill, frosted when it lets the window through. Decided by
-/// the fill, as gpui-component decides for its own popups, rather than by
-/// `is_glass`: a glass theme whose text only a solid card can hold gets a solid
-/// one, and it is drawn the way every menu beside it is.
+/// A floating card's fill.
 pub(crate) fn frosted_card<E: Styled>(card: E, t: Theme) -> E {
-    let fill = t.overlay_glass();
-    let card = card.bg(fill);
-    if frosts(fill) {
-        card.backdrop_blur(POPOVER_BLUR)
-    } else {
-        card
-    }
+    card.bg(t.overlay_glass())
 }
 
-/// [`frosted_card`], with a shadow when it is solid. None under frost: GPUI
-/// paints a drop shadow as a filled rect under the whole card, so through the
-/// tint it would darken the frost itself.
+/// [`frosted_card`], with a drop shadow.
 pub(crate) fn raised_card<E: Styled>(card: E, t: Theme) -> E {
-    let card = frosted_card(card, t);
-    if frosts(t.overlay_glass()) {
-        card
-    } else {
-        card.shadow_lg()
-    }
-}
-
-fn frosts(fill: theme::color::Rgba) -> bool {
-    fill.a < 1.0
+    frosted_card(card, t).shadow_lg()
 }
 
 /// The big field a floating card leads with: the palette's search, and the
@@ -1171,7 +1151,10 @@ pub(crate) fn section_label(t: Theme, label: &str) -> impl IntoElement {
 /// A keycap, drawn the way the platform draws one in a menu. Reads a stroke in
 /// GPUI's binding syntax so the hint and the binding cannot drift apart.
 pub(crate) fn keycap(stroke: &'static str) -> Kbd {
-    Kbd::new(Keystroke::parse(stroke).expect("keycap strokes are compile-time constants"))
+    Kbd::new(
+        Keystroke::parse_with_os(stroke, keybindings::host_os())
+            .expect("keycap strokes are compile-time constants"),
+    )
 }
 
 /// The same cap as plain text, for the readouts that run as a sentence rather
@@ -1185,7 +1168,11 @@ pub(crate) fn keycap(stroke: &'static str) -> Kbd {
 pub(crate) fn keycap_text(chord: &str) -> String {
     chord
         .split_whitespace()
-        .filter_map(|stroke| Keystroke::parse(stroke).ok().map(|key| Kbd::format(&key)))
+        .filter_map(|stroke| {
+            Keystroke::parse_with_os(stroke, keybindings::host_os())
+                .ok()
+                .map(|key| Kbd::format(&key))
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1216,7 +1203,7 @@ pub(crate) fn chord_for(id: &str, overrides: &HashMap<String, String>) -> Option
 pub(crate) fn keycap_parts(chord: &str) -> Vec<gpui::SharedString> {
     chord
         .split_whitespace()
-        .filter_map(|stroke| Keystroke::parse(stroke).ok())
+        .filter_map(|stroke| Keystroke::parse_with_os(stroke, keybindings::host_os()).ok())
         .flat_map(|stroke| {
             let held = stroke.modifiers;
             let modifiers = [

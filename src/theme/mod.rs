@@ -222,8 +222,6 @@ pub mod layout {
     pub const SWITCH_THUMB_SIZE: f32 = 14.0;
     pub const KEYCAP_HEIGHT: f32 = 20.0;
     pub const KEYCAP_GAP: f32 = 2.0;
-    /// How far the window behind a modal surface is blurred.
-    pub const SCRIM_BLUR: f32 = 6.0;
     /// The accent as a tint behind a selected pill, and as its edge.
     pub const ACCENT_WASH: f32 = 0.14;
     pub const ACCENT_EDGE: f32 = 0.45;
@@ -505,14 +503,10 @@ pub const OPACITY_MAX: f32 = 0.95;
 pub const OPACITY_STEP: f32 = 0.05;
 const PANEL_ALPHA: f32 = 0.14;
 const DATA_ALPHA: f32 = 0.14;
-/// The least of its own tone a floating card is allowed on glass: Zeron's menu
-/// fill. A floor, not the fill — see [`Theme::overlay_glass`].
-const OVERLAY_ALPHA_FLOOR: f32 = 0.15;
-/// What a floating card's text holds against the worst backdrop the card can
-/// be shown over: WCAG AA for body text, `danger` included, since on a card it
-/// says what went wrong; and AA large for muted, faint and accent text, which
-/// on a card is a shortcut, a heading, a hint or a match beside the body
-/// rather than body.
+/// What a floating card's text holds against its surface: WCAG AA for body
+/// text, `danger` included, since on a card it says what went wrong; and AA
+/// large for muted, faint and accent text, which on a card is a shortcut, a
+/// heading, a hint or a match beside the body rather than body.
 const POPUP_TEXT_CONTRAST: f32 = 4.5;
 const POPUP_MUTED_CONTRAST: f32 = 3.0;
 /// A diagram's edges against its canvas: the floor for a line that has to be
@@ -811,12 +805,6 @@ pub struct Theme {
     pub syntax_type: Srgb,
     pub syntax_variable: Srgb,
     pub syntax_operator: Srgb,
-
-    /// The card [`Theme::for_popup`] set this theme's inks for. Kept rather
-    /// than searched for again, because the search reads the theme's own muted
-    /// text, which gpui-component still paints on the card, and `for_popup`
-    /// has replaced it with one that can stand a thinner card.
-    popup_card: Option<Rgba>,
 }
 
 impl Theme {
@@ -926,11 +914,9 @@ impl Theme {
 
     /// What an engine's logo is drawn on outside the titlebar: the panes, the
     /// palette's card, and the tile a palette row holds its icon in, which is
-    /// the hover wash over the card, or over the selected row's. On glass the
-    /// card is frosted over [`Theme::popup_backdrop`], the worst its contents
-    /// are shown over.
+    /// the hover wash over the card, or over the selected row's.
     pub fn logo_planes(self) -> [Srgb; 5] {
-        let card = self.overlay_glass().flatten(self.popup_backdrop());
+        let card = self.overlay;
         let selected = self.element_active.flatten(card);
         [
             self.bg,
@@ -941,100 +927,25 @@ impl Theme {
         ]
     }
 
-    /// Every floating card — a modal, the palette, and each
-    /// menu, select, tooltip and completion list gpui-component draws. On glass
-    /// it is a tint over a backdrop blur of the window beneath it, and that is
-    /// all it covers: the blur only sees what the window drew, and the desktop
-    /// shows through the card exactly as far as it shows through the window
-    /// there. So Zeron's menu fill is where the search starts, and the card
-    /// takes as much more of its own tone as it needs for its text to hold
-    /// [`POPUP_TEXT_CONTRAST`], and muted text [`POPUP_MUTED_CONTRAST`], over
-    /// [`Theme::popup_backdrop`].
-    ///
-    /// Searched for at this theme's opacity, not the floor's: the less of the
-    /// desktop the window lets through, the less a card has to shut out, and
-    /// every opacity change reinstalls the theme and so searches again.
-    /// Searched for rather than tabled per theme, because a theme imported from
-    /// Zed can ask for glass too.
+    /// Every floating card — a modal, the palette, and each menu, select,
+    /// tooltip and completion list gpui-component draws. Kept opaque on glass
+    /// themes too so sharp underlying text does not bleed through without
+    /// in-app backdrop blur and upstream drop shadows stay clean.
     pub fn overlay_glass(self) -> Rgba {
-        if let Some(card) = self.popup_card {
-            return card;
-        }
-        if !self.is_glass {
-            return self.overlay.opaque();
-        }
-        let backdrop = self.popup_backdrop();
-        // The theme's own muted as well as the card's: gpui-component paints
-        // its popups' secondary text in the theme's, and has no card to ask.
-        let card_muted = self.popup_ink(self.text_muted, POPUP_MUTED_INK);
-        let holds = |alpha: f32| {
-            let card = self.overlay.alpha(alpha).flatten(backdrop);
-            contrast_ratio(self.text, card) >= POPUP_TEXT_CONTRAST
-                && [self.text_muted, card_muted]
-                    .into_iter()
-                    .all(|muted| contrast_ratio(muted, card) >= POPUP_MUTED_CONTRAST)
-        };
-        let alpha = (0..=40)
-            .map(|step| OVERLAY_ALPHA_FLOOR + (1.0 - OVERLAY_ALPHA_FLOOR) * step as f32 / 40.0)
-            .find(|&alpha| holds(alpha))
-            .unwrap_or(1.0);
-        self.overlay.alpha(alpha)
-    }
-
-    /// The worst a glass card's text can be shown over: the brightest broad
-    /// fill the window paints under dark glass, and the darkest under light,
-    /// with the frost over the worst desktop there is — white under dark
-    /// glass, black under light. Broad because the blur is: at
-    /// [`gpui_component::POPOVER_BLUR`] a line of text or an icon is tone a few
-    /// levels off its plane, and only a fill that covers a good part of the
-    /// card survives it — a plane, a block of selected or edited rows, a
-    /// button. Not a titlebar band: a card opens below the titlebar, never
-    /// over it.
-    fn popup_backdrop(self) -> Srgb {
-        let desktop = match self.appearance {
-            Appearance::Dark => WHITE,
-            Appearance::Light => BLACK,
-        };
-        let chrome = self.frost().flatten(desktop);
-        let planes = [
-            chrome,
-            self.panel_glass().flatten(chrome),
-            self.data_glass().flatten(chrome),
-        ];
-        let washed = planes.into_iter().flat_map(|plane| {
-            [
-                self.selection,
-                self.edited,
-                self.added,
-                self.updated,
-                self.deleted,
-                self.element_active,
-            ]
-            .map(|wash| wash.flatten(plane))
-        });
-        let luminance = |c: &Srgb| c.relative_luminance();
-        let fills = planes.into_iter().chain(washed).chain([self.control]);
-        match self.appearance {
-            Appearance::Dark => fills.max_by(|a, b| luminance(a).total_cmp(&luminance(b))),
-            Appearance::Light => fills.min_by(|a, b| luminance(a).total_cmp(&luminance(b))),
-        }
-        .unwrap_or(desktop)
+        self.overlay.opaque()
     }
 
     /// This theme as text is set on a floating card. On glass, muted and faint
     /// may be Zeron's fixed shares of the body text instead of the theme's own
     /// greys — see [`Theme::popup_ink`] — and each ink is moved in Oklch
     /// lightness, away from the card, only as far as it takes to hold over
-    /// [`Theme::popup_backdrop`]. The inks move rather than the card: a thin
-    /// card is what makes it frosted, and a faint heading is not worth giving
-    /// that up for. Lightness only, so an error still reads red and a match
+    /// `self.overlay`. Lightness only, so an error still reads red and a match
     /// still reads as the accent. An opaque theme comes back unchanged.
     pub fn for_popup(self) -> Self {
-        if !self.is_glass || self.popup_card.is_some() {
+        if !self.is_glass {
             return self;
         }
-        let fill = self.overlay_glass();
-        let card = fill.flatten(self.popup_backdrop());
+        let card = self.overlay;
         let toward = match self.appearance {
             Appearance::Dark => 1.0,
             Appearance::Light => 0.0,
@@ -1058,7 +969,6 @@ impl Theme {
             accent: legible(self.accent, POPUP_MUTED_CONTRAST),
             syntax_type: legible(self.syntax_type, POPUP_MUTED_CONTRAST),
             danger: legible(self.danger, POPUP_TEXT_CONTRAST),
-            popup_card: Some(fill),
             ..self
         }
     }
@@ -1076,10 +986,7 @@ impl Theme {
     }
 
     /// The theme's own grey or Zeron's `share` of the body text, whichever
-    /// stands further off the card's own tone: most families' own muted
-    /// already reads better than Zeron's share does, and a card the backdrop
-    /// shows through is no place to give any of that up. Judged on the opaque
-    /// tone, since how much of it the card takes is searched for from this.
+    /// stands further off the card's opaque tone.
     fn popup_ink(self, own: Srgb, share: f32) -> Srgb {
         let share = self.text.alpha(share).flatten(self.overlay);
         if contrast_ratio(share, self.overlay) > contrast_ratio(own, self.overlay) {
@@ -1156,8 +1063,6 @@ impl Theme {
             component.colors.blue = popup.accent.into();
             component.colors.muted = self.surface.into();
             component.colors.muted_foreground = self.text_muted.into();
-            // Translucent on glass only, and that is what tells gpui-component
-            // to frost its popups; opaque, they are drawn exactly as before.
             component.colors.popover = self.overlay_glass().into();
             component.colors.popover_foreground = self.text.into();
             // Both button variants are the same neutral: a dbdelve button is a grey
@@ -1169,8 +1074,8 @@ impl Theme {
             component.colors.primary_foreground = self.text.into();
             component.colors.primary_hover = control_hover.into();
             component.colors.primary_active = control_active.into();
-            // What a `Button::primary()` actually paints from in 0.8. Left unset
-            // it stays on the library's own near-black, which is a black slab in
+            // What a `Button::primary()` actually paints from. Left unset it
+            // stays on the library's own near-black, which is a black slab in
             // the light theme.
             component.colors.button_primary = self.control.into();
             component.colors.button_primary_foreground = self.text.into();
@@ -1237,10 +1142,10 @@ impl Theme {
         let style = |color: Srgb| json!({ "color": color.hex() });
         let syntax: SyntaxColors = serde_json::from_value(json!({
             "attribute": style(self.syntax_variable),
-            "boolean": style(self.syntax_number),
+            "boolean": style(self.syntax_type),
             "comment": style(self.syntax_comment),
             "comment_doc": style(self.syntax_comment),
-            "constant": style(self.syntax_number),
+            "constant": style(self.syntax_keyword),
             "constructor": style(self.syntax_type),
             "embedded": style(self.text),
             "emphasis": style(self.text),
@@ -1283,38 +1188,39 @@ impl Theme {
         // to stop the app from starting -- the test below is what catches it.
         .unwrap_or_default();
 
-        Arc::new(HighlightTheme {
-            name: "dbdelve".into(),
-            appearance: match self.appearance {
-                Appearance::Dark => ThemeMode::Dark,
-                Appearance::Light => ThemeMode::Light,
-            },
-            style: HighlightThemeStyle {
-                // Transparent, not the editor's tone. The highlighter fills the
-                // gutter and the ghost line with this, and it fills them over a
-                // page that has already painted itself -- so naming a colour
-                // here only repaints the plane, at full opacity, on top of the
-                // tint that was supposed to be showing. That is invisible in an
-                // opaque theme and is the whole editor in a glass one.
-                editor_background: Some(TRANSPARENT.into()),
-                editor_foreground: Some(self.text.into()),
-                editor_active_line: Some(self.element_hover.into()),
-                editor_line_number: Some(self.text_faint.into()),
-                editor_active_line_number: Some(self.text_muted.into()),
-                // 0.8 paints the gutter from `editor_background` when this is
-                // unset, which is transparent above, but 0.6.4 painted it
-                // opaquely, the fill the note above exists to refuse. Named
-                // transparent so the refusal survives a bump that changes
-                // what the fallback is.
-                editor_gutter_background: Some(TRANSPARENT.into()),
-                // Whitespace marks are scaffolding, not text: the same faint
-                // tone the line numbers get, one step behind `text_muted`,
-                // which is what this falls back to unset.
-                editor_invisible: Some(self.text_faint.into()),
-                status: Default::default(),
-                syntax,
-            },
-        })
+        let mut style = HighlightThemeStyle::default();
+        // Transparent, not the editor's tone. The highlighter fills the
+        // gutter and the ghost line with this, and it fills them over a
+        // page that has already painted itself -- so naming a colour
+        // here only repaints the plane, at full opacity, on top of the
+        // tint that was supposed to be showing. That is invisible in an
+        // opaque theme and is the whole editor in a glass one.
+        style.editor_background = Some(TRANSPARENT.into());
+        style.editor_foreground = Some(self.text.into());
+        style.editor_active_line = Some(self.element_hover.into());
+        style.editor_line_number = Some(self.text_faint.into());
+        style.editor_active_line_number = Some(self.text_muted.into());
+        // Named transparent so the refusal survives a bump that changes
+        // what the gutter fallback is.
+        style.editor_gutter_background = Some(TRANSPARENT.into());
+        // Whitespace marks are scaffolding, not text: the same faint
+        // tone the line numbers get, one step behind `text_muted`,
+        // which is what this falls back to unset.
+        style.editor_invisible = Some(self.text_faint.into());
+        style.status = Default::default();
+        style.syntax = syntax;
+
+        let mut theme = match self.appearance {
+            Appearance::Dark => (*HighlightTheme::default_dark()).clone(),
+            Appearance::Light => (*HighlightTheme::default_light()).clone(),
+        };
+        theme.name = "dbdelve".into();
+        theme.appearance = match self.appearance {
+            Appearance::Dark => ThemeMode::Dark,
+            Appearance::Light => ThemeMode::Light,
+        };
+        theme.style = style;
+        Arc::new(theme)
     }
 
     /// The vibrant theme: the window background is the blurred
@@ -1480,8 +1386,6 @@ impl Theme {
             syntax_type: Oklch::new(0.80, 0.10, 205.0).to_srgb(),
             syntax_variable: neutral(0.90),
             syntax_operator: neutral(0.74),
-
-            popup_card: None,
         }
     }
 
@@ -1532,8 +1436,6 @@ impl Theme {
             syntax_type: Oklch::new(0.44, 0.12, 205.0).to_srgb(),
             syntax_variable: neutral(0.28),
             syntax_operator: neutral(0.40),
-
-            popup_card: None,
         }
     }
 
@@ -2201,8 +2103,9 @@ mod tests {
     const AAA_TEXT: f32 = 7.0;
     const AA_TEXT: f32 = 4.5;
     const AA_LARGE: f32 = 3.0;
-    /// A glass card's text is held to its floor over the worst desktop, so a
-    /// tint over it can only take that down: a joined row is a passing highlight.
+    /// A floating card's text is held to its contrast floor over its surface,
+    /// so a tint over it can only take that down: a joined row is a passing
+    /// highlight.
     const WASHED_TEXT: f32 = 4.0;
     const WASHED_MUTED: f32 = 2.5;
 
@@ -2263,7 +2166,7 @@ mod tests {
             let highlight = theme.highlight_theme();
             let styles = highlighter.styles(&(0..text.len()), &*highlight);
             let color = |role| highlight.style.syntax.style(role).unwrap().color.unwrap();
-            let roles = ["property", "string", "number", "variant", "keyword"];
+            let roles = ["property", "string", "number", "boolean", "constant"];
             for (index, role) in roles.into_iter().enumerate() {
                 for previous in &roles[..index] {
                     assert_ne!(color(role), color(previous), "{}: {role}", theme.name);
@@ -2273,9 +2176,9 @@ mod tests {
                 (r#""text""#, "property"),
                 (r#""value""#, "string"),
                 ("12", "number"),
-                (":true", "variant"),
-                (":false", "variant"),
-                (":null", "keyword"),
+                (":true", "boolean"),
+                (":false", "boolean"),
+                (":null", "constant"),
                 ("{", "punctuation"),
             ] {
                 let offset = text.find(token).unwrap() + usize::from(token.starts_with(':'));
@@ -2809,20 +2712,20 @@ mod tests {
     }
 
     #[test]
-    fn a_floating_card_keeps_its_text_over_the_worst_backdrop() {
-        // A glass card is a tint over a blur of the window beneath it, and the
-        // blur softens what is under it without darkening it, so the raw-tint
-        // checks say nothing here. At every opacity the setting allows, since
-        // the card is searched for at the one in force. Asked for on the
-        // installed theme, as gpui-component does, and on `for_popup`'s, as
-        // the app's own cards do.
+    fn a_floating_card_keeps_its_text_over_its_surface() {
         for t in Theme::all().into_iter().filter(|t| t.is_glass) {
             for (asker, t, asked) in opacities()
                 .map(|opacity| t.with_opacity(opacity))
                 .flat_map(|t| [("installed", t, t), ("popup", t, t.for_popup())])
             {
                 let card = asked.overlay_glass();
-                let under = card.flatten(t.popup_backdrop());
+                assert_eq!(
+                    card,
+                    t.overlay.opaque(),
+                    "{}: floating card must stay opaque",
+                    t.name
+                );
+                let under = t.overlay;
                 let at =
                     |what: &str| format!("{what} at {:.2}, asked on the {asker} theme", t.opacity);
                 check(t, &at("text on a floating card"), t.text, under, AA_TEXT);
@@ -2840,27 +2743,16 @@ mod tests {
                     under,
                     AA_LARGE,
                 );
-                // A card that has to go solid to be read has stopped being
-                // glass, which is a palette to fix rather than a fill to accept.
-                assert!(
-                    (OVERLAY_ALPHA_FLOOR..1.0).contains(&card.a),
-                    "{}: a floating card at {:.3} of its own tone at {:.2}",
-                    t.name,
-                    card.a,
-                    t.opacity
-                );
             }
         }
     }
 
     #[test]
-    fn a_floating_cards_inks_hold_over_the_worst_backdrop() {
-        // The card is searched for its body and muted text only; faint, danger
-        // and accent are moved to hold on whatever card that leaves.
+    fn a_floating_cards_inks_hold_over_its_surface() {
         for t in Theme::all().into_iter().filter(|t| t.is_glass) {
             for t in opacities().map(|opacity| t.with_opacity(opacity)) {
                 let popup = t.for_popup();
-                let under = popup.overlay_glass().flatten(t.popup_backdrop());
+                let under = t.overlay;
                 let at = |what: &str| format!("{what} on a floating card at {:.2}", t.opacity);
                 check(t, &at("faint"), popup.text_faint, under, AA_LARGE);
                 check(t, &at("accent"), popup.accent, under, AA_LARGE);
@@ -2897,85 +2789,6 @@ mod tests {
     }
 
     #[test]
-    fn a_floating_card_is_backed_by_the_worst_fill_it_can_cover() {
-        // Built here from the tokens the way the window stacks them, rather
-        // than taken from `popup_backdrop`'s own list, so a fill that list
-        // misses fails here. Each plane under each wash a block of rows can
-        // wear, a table's header, and a button at rest. Not a hovered or
-        // pressed one: the pointer doing that is on the card instead.
-        for t in Theme::all().into_iter().filter(|t| t.is_glass) {
-            for t in opacities().map(|opacity| t.with_opacity(opacity)) {
-                let backdrop = t.popup_backdrop().relative_luminance();
-                let (desktop, worse): (Srgb, fn(f32, f32) -> bool) = match t.appearance {
-                    Appearance::Dark => (WHITE, |a, b| a > b),
-                    Appearance::Light => (BLACK, |a, b| a < b),
-                };
-                let chrome = t.frost().flatten(desktop);
-                let editor = t.panel_glass().flatten(chrome);
-                let results = t.data_glass().flatten(chrome);
-                let mut fills = vec![
-                    ("chrome".to_string(), chrome),
-                    ("the editor".to_string(), editor),
-                    ("the results".to_string(), results),
-                    (
-                        "a table's header".to_string(),
-                        t.panel_glass().flatten(results),
-                    ),
-                    ("a button".to_string(), t.control),
-                ];
-                for (plane, under) in [
-                    ("chrome", chrome),
-                    ("the editor", editor),
-                    ("the results", results),
-                ] {
-                    for (wash, over) in [
-                        ("selected", t.selection),
-                        ("edited", t.edited),
-                        ("added", t.added),
-                        ("updated", t.updated),
-                        ("deleted", t.deleted),
-                        ("hovered", t.element_hover),
-                        ("highlighted", t.element_active),
-                    ] {
-                        fills.push((format!("{wash} rows on {plane}"), over.flatten(under)));
-                    }
-                }
-                for (name, fill) in fills {
-                    assert!(
-                        !worse(fill.relative_luminance(), backdrop),
-                        "{} at {:.2}: {name} is worse than the card's backdrop",
-                        t.name,
-                        t.opacity
-                    );
-                }
-                assert!(
-                    worse(desktop.relative_luminance(), backdrop),
-                    "{} at {:.2}: a card searched against the bare desktop",
-                    t.name,
-                    t.opacity
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_floating_card_lets_the_desktop_through_at_the_default() {
-        // The complaint this exists to catch: a card searched against a white
-        // backdrop came out near-opaque and read as a solid slab beside the
-        // frosted window around it. At the default every family's card is
-        // still mostly the window behind it.
-        for t in Theme::all().into_iter().filter(|t| t.is_glass) {
-            let card = t.with_opacity(t.default_opacity()).overlay_glass();
-            assert!(
-                card.a <= 0.30,
-                "{}: a floating card at {:.3} of its own tone at the default",
-                t.name,
-                card.a
-            );
-        }
-    }
-
-    #[test]
     fn an_opaque_theme_floats_its_cards_exactly_as_before() {
         for t in Theme::all().into_iter().filter(|t| !t.is_glass) {
             assert_eq!(t.overlay_glass(), t.overlay.opaque(), "{}", t.name);
@@ -2991,12 +2804,10 @@ mod tests {
 
     #[test]
     fn a_floating_cards_muted_text_never_reads_worse_than_the_themes_own() {
-        // On the card as it is drawn over the worst backdrop, not on its
-        // opaque tone, which is what `popup_ink` already chose by.
         for t in Theme::all() {
             for t in opacities().map(|opacity| t.with_opacity(opacity)) {
                 let popup = t.for_popup();
-                let card = t.overlay_glass().flatten(t.popup_backdrop());
+                let card = t.overlay;
                 for (name, own, on_card) in [
                     ("muted", t.text_muted, popup.text_muted),
                     ("faint", t.text_faint, popup.text_faint),
@@ -3013,9 +2824,9 @@ mod tests {
         }
     }
 
-    /// A theme's diagram inks over its card, as they are drawn: the card over
-    /// the worst backdrop it can float on, and an imported or glass theme's
-    /// accent and muted inks as `for_popup` moves them.
+    /// A theme's diagram inks over its card, as they are drawn: the opaque
+    /// overlay card, with an imported or glass theme's accent and muted inks as
+    /// `for_popup` moves them.
     #[test]
     fn the_diagrams_inks_hold_on_its_cards_and_canvas_in_every_theme() {
         for base in Theme::all() {
@@ -3027,7 +2838,7 @@ mod tests {
             };
             for t in themes {
                 let inks = t.for_popup();
-                let card = t.overlay_glass().flatten(t.popup_backdrop());
+                let card = t.overlay;
                 let (text, muted) = match t.is_glass {
                     true => (POPUP_TEXT_CONTRAST, POPUP_MUTED_CONTRAST),
                     false => (AAA_TEXT, AA_TEXT),

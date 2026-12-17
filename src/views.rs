@@ -4727,7 +4727,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(crate::theme::Fonts::default());
-            cx.bind_keys(crate::keybindings::build_bindings(&overrides));
+            cx.bind_keys(crate::keybindings::build_bindings(&overrides, cx));
         });
         cx.add_window_view(|window, cx| {
             let query = cx.new(|cx| EditorState::new(window, cx).default_value("cust"));

@@ -638,7 +638,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if (modifiers.secondary() || modifiers.shift) && self.connections_node(id).is_some() {
+        if (modifiers.secondary(cx) || modifiers.shift) && self.connections_node(id).is_some() {
             self.connections.restoring = false;
             // The tree's own row is where a range or a toggle starts, whether
             // or not a modifier click has been there before.

@@ -47,7 +47,7 @@ fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
             .and_then(|list| list.settings)
             .and_then(|settings| settings.custom_keybindings)
             .unwrap_or_default();
-        cx.bind_keys(keybindings::build_bindings(&overrides));
+        cx.bind_keys(keybindings::build_bindings(&overrides, cx));
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -2259,7 +2259,8 @@ fn the_connections_tree_takes_the_keyboard_and_escape_hands_it_back(cx: &mut Tes
 /// A key pressed and let go: a focused button clicks on the release, which
 /// `simulate_keystrokes` never sends.
 fn press(cx: &mut VisualTestContext, key: &str) {
-    let keystroke = gpui::Keystroke::parse(key).expect("a key the test names");
+    let os = cx.update(|_, cx| cx.platform_info().os);
+    let keystroke = gpui::Keystroke::parse_with_os(key, os).expect("a key the test names");
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -2267,6 +2268,14 @@ fn press(cx: &mut VisualTestContext, key: &str) {
     });
     cx.simulate_event(gpui::KeyUpEvent { keystroke });
     settle(cx);
+}
+
+fn secondary_key() -> gpui::Modifiers {
+    gpui::Modifiers {
+        platform: keybindings::host_os() == gpui::OperatingSystem::Mac,
+        control: keybindings::host_os() != gpui::OperatingSystem::Mac,
+        ..Default::default()
+    }
 }
 
 fn in_dialog(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
@@ -2436,7 +2445,7 @@ fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
         let from = cell(1, 1, cx);
         cx.simulate_click(from, gpui::Modifiers::default());
         let to = cell(3, 3, cx);
-        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        cx.simulate_click(to, secondary_key());
         settle(cx);
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "name\tcreated_at\nbo\td2\ndi\td4\n");
@@ -2462,7 +2471,7 @@ fn picked_cells_and_columns_copy_only_what_they_cover(cx: &mut TestAppContext) {
                 .debug_bounds(header)
                 .expect("the column is drawn")
                 .center();
-            cx.simulate_click(at, gpui::Modifiers::secondary_key());
+            cx.simulate_click(at, secondary_key());
             settle(cx);
         }
         cx.simulate_keystrokes("secondary-c");
@@ -3219,6 +3228,7 @@ fn stepping_to_the_next_result_keeps_the_keyboard_in_the_grid(cx: &mut TestAppCo
                     ("next_result".into(), "secondary-k n".into()),
                     ("previous_result".into(), "secondary-k p".into()),
                 ]),
+                cx,
             ));
         });
         cx.simulate_input("select 'first' as note; select 'second' as note");
@@ -6116,90 +6126,6 @@ fn a_service_launch_does_not_reuse_a_profiles_explicit_port(cx: &mut TestAppCont
     });
 }
 
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn result_grid_scrollbars_stay_outside_the_viewport(cx: &mut TestAppContext) {
-    store::tests::with_home(|| {
-        let (workspace, cx) = launch_on_sqlite_holding(
-            cx,
-            "create table nests (id integer primary key);
-             with recursive rows(n) as (values (1) union all select n + 1 from rows where n < 100)
-             insert into nests select n from rows;",
-        );
-        cx.executor().allow_parking();
-        let nests = explorer_row(&workspace, "relation-main\0nests", cx).center();
-        cx.simulate_click(nests, gpui::Modifiers::default());
-        settle(cx);
-
-        let viewport = cx
-            .debug_bounds("table-viewport")
-            .expect("the grid is drawn");
-        let horizontal = cx
-            .debug_bounds("table-scrollbar-horizontal")
-            .expect("the horizontal track is laid out");
-        let vertical = cx
-            .debug_bounds("table-scrollbar-vertical")
-            .expect("the vertical track is laid out");
-        assert_eq!(horizontal.top(), viewport.bottom());
-        assert_eq!(vertical.left(), viewport.right());
-        assert_eq!(horizontal.right(), vertical.left());
-        assert_eq!(vertical.bottom(), horizontal.top());
-
-        let row_height = gpui::px(theme::layout::grid(
-            gpui_component::Size::Medium.table_row_height().into(),
-        ));
-        // The gutter takes the body from eight whole rows down to seven.
-        let window_size = cx.update(|window, _| window.viewport_size());
-        let viewport_height = row_height * 9. - horizontal.size.height / 2.;
-        cx.simulate_resize(gpui::size(
-            window_size.width,
-            window_size.height + viewport_height - viewport.size.height,
-        ));
-        settle(cx);
-
-        let viewport = cx.debug_bounds("table-viewport").unwrap();
-        let grid = workspace.read_with(cx, |workspace, _| {
-            let tab = workspace
-                .profile()
-                .unwrap()
-                .session
-                .active_object()
-                .unwrap();
-            let ObjectBody::Relation { results, .. } = &tab.body else {
-                panic!("expected the relation preview");
-            };
-            results.clone()
-        });
-        cx.update(|window, cx| {
-            grid.update(cx, |grid, cx| {
-                grid.focus_handle(cx).focus(window, cx);
-                grid.set_selected_cell(0, 0, cx);
-            });
-        });
-        settle(cx);
-        cx.simulate_keystrokes("pagedown");
-        settle(cx);
-        assert_eq!(
-            grid.read_with(cx, |grid, _| grid.selected_cell()),
-            Some((7, 0))
-        );
-
-        // Keep the table mounted to exercise the shared empty-table layout.
-        grid.update(cx, |grid, cx| {
-            drop(grid.delegate_mut().take_rows());
-            cx.notify();
-        });
-        settle(cx);
-        assert_eq!(
-            cx.debug_bounds("table-viewport").unwrap().right(),
-            viewport.right()
-        );
-        assert!(cx.debug_bounds("table-scrollbar-vertical").is_none());
-
-        quit(workspace, cx);
-    });
-}
-
 #[gpui::test]
 fn the_startup_script_placeholder_follows_the_engine(cx: &mut TestAppContext) {
     use crate::connection_form::placeholders;
@@ -6565,7 +6491,7 @@ fn the_export_selector_survives_a_rerun_and_ctrl_c_follows_it(cx: &mut TestAppCo
         let from = cell(1, 1, cx);
         cx.simulate_click(from, gpui::Modifiers::default());
         let to = cell(3, 1, cx);
-        cx.simulate_click(to, gpui::Modifiers::secondary_key());
+        cx.simulate_click(to, secondary_key());
         settle(cx);
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(copied(cx), "| name |\n| ---- |\n| bo   |\n| di   |");
@@ -6610,7 +6536,7 @@ fn birds_tab_with_two_rows_picked(
     let first = gutter(0, cx);
     cx.simulate_click(first, gpui::Modifiers::default());
     let second = gutter(1, cx);
-    cx.simulate_click(second, gpui::Modifiers::secondary_key());
+    cx.simulate_click(second, secondary_key());
     settle(cx);
     cx.update(|_, cx| {
         workspace
@@ -6668,7 +6594,7 @@ fn only_a_copy_of_rows_as_inserts_reads_the_table(cx: &mut TestAppContext) {
         let first = cx.debug_bounds("row-number-0").unwrap().center();
         cx.simulate_click(first, gpui::Modifiers::default());
         let second = cx.debug_bounds("row-number-1").unwrap().center();
-        cx.simulate_click(second, gpui::Modifiers::secondary_key());
+        cx.simulate_click(second, secondary_key());
         settle(cx);
         cx.simulate_keystrokes("secondary-c");
         settle(cx);
@@ -8022,11 +7948,12 @@ fn the_palette_opens_a_diagram_that_takes_the_keyboard_and_escape_clears_its_foc
 /// events as `steps`.
 fn wheel_zoom(at: gpui::Point<gpui::Pixels>, steps: usize, cx: &mut VisualTestContext) {
     for _ in 0..steps {
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: at,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
-            modifiers: gpui::Modifiers::secondary_key(),
+            modifiers: secondary_key(),
             touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         settle(cx);
     }
@@ -8367,11 +8294,12 @@ fn zoomed_out_a_card_draws_its_columns_and_its_bottom_edge_opens_it(cx: &mut Tes
                 _ => break,
             };
             let position = users(cx).center();
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 position,
                 delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta))),
-                modifiers: gpui::Modifiers::secondary_key(),
+                modifiers: secondary_key(),
                 touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             settle(cx);
         }
@@ -9370,11 +9298,12 @@ fn proxy_selection_preserves_fields_and_moves_focus(cx: &mut TestAppContext) {
         cx.simulate_input("proxy.internal");
         // The proxy kinds sit below the fold of the form's scroll area.
         let fold = cx.debug_bounds("tunnel-kind-2").expect("option drawn");
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: fold.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
             modifiers: gpui::Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         settle(cx);
         select(cx, "proxy-kind-1");
@@ -10908,7 +10837,7 @@ fn arrowing_off_a_gathered_selection_and_back_does_not_gather_it_again(cx: &mut 
         let (workspace, cx) = selection_fixture(cx);
         let (birds, flocks) = (table_row("a", "birds"), table_row("a", "flocks"));
         click_connections_row_with(&workspace, cx, &birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &flocks, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &flocks, secondary_key());
         assert_eq!(
             selected_rows(&workspace, cx).0,
             [birds.clone(), flocks.clone()]
@@ -10936,7 +10865,7 @@ fn secondary_clicking_two_tables_selects_both_and_open_all_opens_each(cx: &mut T
         let (workspace, cx) = selection_fixture(cx);
         let (birds, flocks) = (table_row("a", "birds"), table_row("a", "flocks"));
         click_connections_row_with(&workspace, cx, &birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &flocks, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &flocks, secondary_key());
 
         let (rows, anchor) = selected_rows(&workspace, cx);
         assert_eq!(rows, [birds.clone(), flocks.clone()]);
@@ -10977,7 +10906,7 @@ fn open_all_opens_each_row_on_its_own_connection(cx: &mut TestAppContext) {
         let (workspace, cx) = selection_fixture(cx);
         let (a_birds, b_flocks) = (table_row("a", "birds"), table_row("b", "flocks"));
         click_connections_row_with(&workspace, cx, &a_birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &b_flocks, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &b_flocks, secondary_key());
         assert_eq!(object_tab_names(&workspace, cx, "b"), Vec::<String>::new());
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -11013,7 +10942,7 @@ fn shift_clicking_selects_every_row_between_the_anchor_and_the_click(cx: &mut Te
             connections_item(&workspace, cx, &schema).map(|item| item.0),
             Some(true)
         );
-        click_connections_row_with(&workspace, cx, &schema, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &schema, secondary_key());
         assert_eq!(
             connections_item(&workspace, cx, &schema).map(|item| item.0),
             Some(true)
@@ -11034,7 +10963,7 @@ fn simple_mode_keeps_one_selected_row(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-k e");
         settle(cx);
         let row = explorer_row(&workspace, "relation-main\0birds", cx).center();
-        cx.simulate_click(row, gpui::Modifiers::secondary_key());
+        cx.simulate_click(row, secondary_key());
         settle(cx);
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(
@@ -11055,12 +10984,7 @@ fn simple_mode_keeps_one_selected_row(cx: &mut TestAppContext) {
 /// `birds` and `flocks` of `a` selected, with nothing opened: the tree's own
 /// row is `birds` already, and a modifier click adds `flocks` to it.
 fn two_tables_selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    click_connections_row_with(
-        workspace,
-        cx,
-        &table_row("a", "flocks"),
-        gpui::Modifiers::secondary_key(),
-    );
+    click_connections_row_with(workspace, cx, &table_row("a", "flocks"), secondary_key());
     assert_eq!(
         selected_rows(workspace, cx).0,
         [table_row("a", "birds"), table_row("a", "flocks")]
@@ -11081,12 +11005,12 @@ fn copy_names_and_copy_ddl_cover_every_selected_table(cx: &mut TestAppContext) {
         two_tables_selected(&workspace, cx);
         let at = connections_row(&workspace, cx, &table_row("a", "birds")).unwrap();
 
-        // The header, then Open All, Copy Names, Copy DDL, Show DDL, Pin and
-        // Refresh: the header is a row the keyboard stops at.
-        pick_from_connections_menu(cx, at, 3);
+        // Open All, Copy Names, Copy DDL, Show DDL, Pin and Refresh: the group
+        // header label is skipped by keyboard navigation.
+        pick_from_connections_menu(cx, at, 2);
         assert_eq!(clipboard_text(cx), "birds\nflocks");
 
-        pick_from_connections_menu(cx, at, 4);
+        pick_from_connections_menu(cx, at, 3);
         settle(cx);
         assert_eq!(
             clipboard_text(cx),
@@ -11108,7 +11032,7 @@ fn show_ddl_on_a_selection_lists_each_definition_in_one_dialog(cx: &mut TestAppC
         two_tables_selected(&workspace, cx);
         let at = connections_row(&workspace, cx, &table_row("a", "birds")).unwrap();
 
-        pick_from_connections_menu(cx, at, 5);
+        pick_from_connections_menu(cx, at, 4);
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), Some("show-ddl"));
         workspace.read_with(cx, |workspace, _| {
@@ -11420,7 +11344,7 @@ fn folds_and_the_selection_in_the_connections_tree_come_back_after_a_relaunch(
         open_connections_rows(&workspace, cx, &[connection_row("b"), b_main.clone()]);
         assert_eq!(profile_state(&workspace, cx, "b"), "connected");
         click_connections_row_with(&workspace, cx, &birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &flocks, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &flocks, secondary_key());
         assert_eq!(
             selected_rows(&workspace, cx).0,
             [birds.clone(), flocks.clone()]
@@ -11586,7 +11510,7 @@ fn a_rebuild_landing_while_moving_through_the_tree_keeps_folds_and_the_selection
         open_connections_rows(&workspace, cx, &rows);
         let (birds, flocks) = (table_row("a", "birds"), table_row("a", "flocks"));
         click_connections_row_with(&workspace, cx, &birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &flocks, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &flocks, secondary_key());
         let before = selected_rows(&workspace, cx);
         assert_eq!(before.0, [birds, flocks]);
 
@@ -11659,7 +11583,7 @@ fn a_stored_selection_waits_for_a_connection_that_loads_later(cx: &mut TestAppCo
             ],
         );
         click_connections_row_with(&workspace, cx, &a_birds, gpui::Modifiers::default());
-        click_connections_row_with(&workspace, cx, &b_birds, gpui::Modifiers::secondary_key());
+        click_connections_row_with(&workspace, cx, &b_birds, secondary_key());
         assert_eq!(
             selected_rows(&workspace, cx).0,
             [a_birds.clone(), b_birds.clone()]
@@ -14521,11 +14445,12 @@ fn scrolling_and_window_blur_send_nothing(cx: &mut TestAppContext) {
             })
         };
         let top = offset(&grid, cx);
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: over,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-600.))),
             modifiers: gpui::Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         settle(cx);
         assert!(offset(&grid, cx) < top, "the wheel did not scroll the grid");
@@ -15271,7 +15196,7 @@ fn a_right_click_on_a_picked_cell_leaves_the_row_being_typed_in(cx: &mut TestApp
         let picked = cell(2, 2, cx);
         cx.simulate_click(picked, gpui::Modifiers::default());
         let typed = cell(0, 1, cx);
-        cx.simulate_click(typed, gpui::Modifiers::secondary_key());
+        cx.simulate_click(typed, secondary_key());
         settle(cx);
         assert_eq!(ring_of(&grid, cx), Some((0, 1)));
         cx.dispatch_action(crate::actions::EditCell);

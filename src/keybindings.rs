@@ -19,8 +19,9 @@
 //! settings change nobody is in a hurry over.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use gpui::{KeyBinding, Keystroke};
+use gpui::{App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 
 use gpui_component::input::ShowCompletions;
 
@@ -77,14 +78,41 @@ pub(crate) fn is_modifier(key: &str) -> bool {
     matches!(key, "shift" | "control" | "alt" | "platform" | "function")
 }
 
-/// Whether GPUI can read `chord` back. `KeyBinding::new` panics on one it
+/// The host operating system, used to resolve `secondary-` outside an `App`
+/// context.
+pub(crate) fn host_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    }
+}
+
+fn parse_keystroke(stroke: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(stroke, host_os())
+}
+
+fn load_binding<A: gpui::Action>(
+    chord: &str,
+    action: A,
+    context: Option<&str>,
+    cx: &App,
+) -> Result<KeyBinding, gpui::InvalidKeystrokeError> {
+    let predicate =
+        context.map(|context| Rc::new(KeyBindingContextPredicate::parse(context).unwrap()));
+    KeyBinding::load(chord, Box::new(action), predicate, false, None, cx)
+}
+
+/// Whether GPUI can read `chord` back. `KeyBinding::load` rejects one it
 /// cannot, and the overrides come off disk -- a hand-edited `profiles.toml`
-/// gets its default back rather than a launch that dies on the keymap.
+/// gets its default back rather than a launch that fails on the keymap.
 pub(crate) fn is_parseable(chord: &str) -> bool {
-    !chord.is_empty()
+    !chord.trim().is_empty()
         && chord
             .split_whitespace()
-            .all(|stroke| Keystroke::parse(stroke).is_ok())
+            .all(|stroke| parse_keystroke(stroke).is_ok())
 }
 
 // The action is matched as a token sequence rather than an `ident` so that one
@@ -112,22 +140,29 @@ macro_rules! registry_spec {
 }
 
 macro_rules! registry_binding {
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], @macos, $($action:tt)+), $overrides:ident, $bindings:ident) => {
+    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], @macos, $($action:tt)+), $overrides:ident, $bindings:ident, $cx:ident) => {
         if cfg!(target_os = "macos") {
             let spec = registry_spec!(($id, $label, $context, [$($default),*], @macos, $($action)+));
             for chord in chords_for(&spec, $overrides) {
-                $bindings.push(KeyBinding::new(chord, $($action)+, $context));
+                if let Ok(binding) = load_binding(chord, $($action)+, $context, $cx) {
+                    $bindings.push(binding);
+                }
             }
         }
     };
-    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], $($action:tt)+), $overrides:ident, $bindings:ident) => {
-        match $overrides.get($id) {
-            Some(chord) if is_parseable(chord) => {
-                $bindings.push(KeyBinding::new(chord, $($action)+, $context))
-            }
-            _ => {
+    (($id:literal, $label:literal, $context:expr, [$($default:literal),*], $($action:tt)+), $overrides:ident, $bindings:ident, $cx:ident) => {
+        match $overrides
+            .get($id)
+            .filter(|chord| is_parseable(chord))
+            .and_then(|chord| load_binding(chord, $($action)+, $context, $cx).ok())
+        {
+            Some(binding) => $bindings.push(binding),
+            None => {
                 for default in [$($default),*] {
-                    $bindings.push(KeyBinding::new(default, $($action)+, $context));
+                    $bindings.push(
+                        load_binding(default, $($action)+, $context, $cx)
+                            .expect("shipped keybinding must parse"),
+                    );
                 }
             }
         }
@@ -142,10 +177,30 @@ macro_rules! registry {
 
         /// Every `KeyBinding` GPUI should register at startup: a user's
         /// override where one was set, the shipped defaults otherwise.
-        pub(crate) fn build_bindings(overrides: &HashMap<String, String>) -> Vec<KeyBinding> {
+        pub(crate) fn build_bindings(overrides: &HashMap<String, String>, cx: &App) -> Vec<KeyBinding> {
             let mut bindings = Vec::new();
+            // gpui-component 1.0 leaves `tab` to window focus traversal on
+            // `DataTable`; DBDelve's grid keeps spreadsheet column stepping.
+            bindings.push(
+                load_binding(
+                    "tab",
+                    gpui_base::actions::SelectNextColumn,
+                    Some("DataTable"),
+                    cx,
+                )
+                .expect("shipped keybinding must parse"),
+            );
+            bindings.push(
+                load_binding(
+                    "shift-tab",
+                    gpui_base::actions::SelectPrevColumn,
+                    Some("DataTable"),
+                    cx,
+                )
+                .expect("shipped keybinding must parse"),
+            );
             $(
-                registry_binding!(($($entry)+), overrides, bindings);
+                registry_binding!(($($entry)+), overrides, bindings, cx);
             )*
             bindings
         }
@@ -366,8 +421,8 @@ fn inert(id: &str, context: Option<&str>) -> bool {
 }
 
 fn same_chord(a: &str, b: &str) -> bool {
-    let mut a = a.split_whitespace().map(Keystroke::parse);
-    let mut b = b.split_whitespace().map(Keystroke::parse);
+    let mut a = a.split_whitespace().map(parse_keystroke);
+    let mut b = b.split_whitespace().map(parse_keystroke);
     loop {
         match (a.next(), b.next()) {
             (Some(Ok(a)), Some(Ok(b))) if a == b => {}
@@ -492,17 +547,17 @@ mod tests {
     fn a_captured_keystroke_is_stored_in_a_form_that_reads_back() {
         // What the capture stores is `Keystroke::unparse`. `to_string` is the
         // glyphs a menu draws -- `⌘⇧P` -- and nothing parses those back.
-        let captured = Keystroke::parse("cmd-shift-p").unwrap();
-        assert!(is_parseable(&captured.unparse()));
+        let captured = parse_keystroke("cmd-shift-p").unwrap();
+        assert!(is_parseable(&captured.unparse(host_os())));
     }
 
-    #[test]
-    fn an_unreadable_override_falls_back_to_the_default() {
+    #[gpui::test]
+    fn an_unreadable_override_falls_back_to_the_default(cx: &mut gpui::TestAppContext) {
         let mut overrides = HashMap::new();
         overrides.insert("quit".to_string(), "⌘⏎".to_string());
-        // `KeyBinding::new` panics on a stroke it cannot parse, so a
-        // `profiles.toml` holding one used to take the launch with it.
-        assert!(!build_bindings(&overrides).is_empty());
+        // An unreadable override in `profiles.toml` must fall back to the
+        // shipped default rather than failing startup.
+        cx.read(|cx| assert!(!build_bindings(&overrides, cx).is_empty()));
     }
 
     #[test]
@@ -521,8 +576,10 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn configured_macos_default_override_keeps_its_chord_until_removed() {
+    #[gpui::test]
+    fn configured_macos_default_override_keeps_its_chord_until_removed(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let cases: [(&str, &str, &str, &dyn gpui::Action); 3] = [
             ("minimize", "Minimize Window", "m", &Minimize),
             ("hide", "Hide DBDelve", "h", &Hide),
@@ -533,9 +590,9 @@ mod tests {
             let native = format!("cmd-{key}");
             for chord in [native.clone(), format!("secondary-{key}")] {
                 let mut overrides = HashMap::from([("run_query".to_string(), chord.clone())]);
-                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let keymap = gpui::Keymap::new(cx.read(|cx| build_bindings(&overrides, cx)));
                 let (bindings, _) =
-                    keymap.bindings_for_input(&[Keystroke::parse(&native).unwrap()], &[]);
+                    keymap.bindings_for_input(&[parse_keystroke(&native).unwrap()], &[]);
                 assert!(bindings[0].action().partial_eq(&RunQuery), "{chord}");
                 assert!(chords_for(spec, &overrides).is_empty(), "{chord}");
                 assert_eq!(conflict(&native, None, "run_query", &overrides), None);
@@ -545,9 +602,9 @@ mod tests {
                 );
 
                 overrides.remove("run_query");
-                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let keymap = gpui::Keymap::new(cx.read(|cx| build_bindings(&overrides, cx)));
                 let (bindings, _) =
-                    keymap.bindings_for_input(&[Keystroke::parse(&native).unwrap()], &[]);
+                    keymap.bindings_for_input(&[parse_keystroke(&native).unwrap()], &[]);
                 assert!(bindings[0].action().partial_eq(action), "{chord}");
                 assert_eq!(chords_for(spec, &overrides), spec.defaults.to_vec());
                 assert_eq!(conflict(&chord, None, "run_query", &overrides), Some(label));
@@ -556,28 +613,30 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_default_prefix_yields_only_to_valid_multistroke_overrides() {
+    #[gpui::test]
+    fn macos_default_prefix_yields_only_to_valid_multistroke_overrides(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let cases: [(&str, &dyn gpui::Action); 3] =
             [("m", &Minimize), ("h", &Hide), ("alt-h", &HideOthers)];
         for (key, action) in cases {
-            let first = Keystroke::parse(&format!("cmd-{key}")).unwrap();
+            let first = parse_keystroke(&format!("cmd-{key}")).unwrap();
             for chord in [format!("cmd-{key} k"), format!("secondary-{key} k")] {
                 let overrides = HashMap::from([("run_query".to_string(), chord)]);
-                let keymap = gpui::Keymap::new(build_bindings(&overrides));
+                let keymap = gpui::Keymap::new(cx.read(|cx| build_bindings(&overrides, cx)));
                 let (bindings, pending) =
                     keymap.bindings_for_input(std::slice::from_ref(&first), &[]);
                 assert!(pending);
                 assert!(bindings.is_empty());
-                let (bindings, pending) = keymap
-                    .bindings_for_input(&[first.clone(), Keystroke::parse("k").unwrap()], &[]);
+                let (bindings, pending) =
+                    keymap.bindings_for_input(&[first.clone(), parse_keystroke("k").unwrap()], &[]);
                 assert!(!pending);
                 assert!(bindings[0].action().partial_eq(&RunQuery));
             }
 
             let overrides =
                 HashMap::from([("run_query".to_string(), format!("cmd-{key} bad-key"))]);
-            let keymap = gpui::Keymap::new(build_bindings(&overrides));
+            let keymap = gpui::Keymap::new(cx.read(|cx| build_bindings(&overrides, cx)));
             let (bindings, pending) = keymap.bindings_for_input(&[first], &[]);
             assert!(!pending);
             assert!(bindings[0].action().partial_eq(action));
@@ -609,10 +668,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn save_takes_its_chord_in_the_query_editor_and_apply_edits_everywhere_else() {
-        let keymap = gpui::Keymap::new(build_bindings(&HashMap::new()));
-        let chord = [Keystroke::parse("secondary-s").unwrap()];
+    #[gpui::test]
+    fn save_takes_its_chord_in_the_query_editor_and_apply_edits_everywhere_else(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let keymap = gpui::Keymap::new(cx.read(|cx| build_bindings(&HashMap::new(), cx)));
+        let chord = [parse_keystroke("secondary-s").unwrap()];
         let path = |contexts: &[&str]| -> Vec<gpui::KeyContext> {
             contexts
                 .iter()

@@ -74,8 +74,8 @@ pub(crate) mod tests {
         let keyless = |table: usize| table % 11 == 5;
         let composite = |table: usize| table % 7 == 3;
         let mut generated = graph(tables, &[]);
-        for table in 0..tables {
-            let columns = &mut generated.tables[table].columns;
+        for (table, entry) in generated.tables.iter_mut().enumerate() {
+            let columns = &mut entry.columns;
             if composite(table) {
                 columns[0].unique = false;
                 columns.push(GraphColumn {

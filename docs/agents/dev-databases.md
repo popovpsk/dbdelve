@@ -100,8 +100,7 @@ storage tests are what exercise the `APPDATA` paths), and Linux alone runs the
 live tests, since macOS runners have no Docker. They run under nextest there,
 which retries a failing `live_` test twice and reports one that then passes as
 flaky rather than as a pass (`.config/nextest.toml`); nothing else is retried.
-The renderers' pixel tests run when a PR changes `vendor/`, and on every push
-to main. `compose.yaml` and `dev/**` are in the
+`compose.yaml` and `dev/**` are in the
 workflow's own path filters, so a change to a dev container or a seed script
 runs CI too, not only a change under `src/`.
 

@@ -893,7 +893,8 @@ impl Workspace {
                 } else {
                     // `unparse`, not `to_string` -- the latter is the glyphs
                     // a menu draws, and nothing reads those back.
-                    workspace.apply_rebind(id, keystroke.unparse(), cx);
+                    let os = cx.platform_info().os;
+                    workspace.apply_rebind(id, keystroke.unparse(os), cx);
                 }
                 cx.stop_propagation();
             })
@@ -1464,7 +1465,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
-        let window_radii = gpui_component::window_corner_radii(window);
+        let window_radii = gpui_component::window_corner_radii(window, cx);
         // The content's bottom-left is a window corner only while the sidebar
         // is folded; otherwise the sidebar owns it and this plane ends against
         // the sidebar, not the frame.

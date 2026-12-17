@@ -54,7 +54,6 @@ let
       ../Cargo.lock
       ../build.rs
       ../src
-      ../vendor
       ../plugins
       (lib.fileset.difference ../assets ../assets/screenshots)
       ../licenses
@@ -83,13 +82,6 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   strictDeps = true;
-
-  # The Nix Darwin sandbox cannot invoke Xcode's `xcrun metal` compiler;
-  # compile Metal shaders at runtime instead.
-  postPatch = lib.optionalString stdenv.hostPlatform.isDarwin /* bash */ ''
-    substituteInPlace vendor/gpui-pre-apple/Cargo.toml \
-      --replace-fail 'font-kit = [' 'font-kit = ["runtime_shaders",'
-  '';
 
   nativeBuildInputs = [
     cmake

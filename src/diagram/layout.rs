@@ -971,11 +971,8 @@ mod tests {
         let layered_bottom = (0..2)
             .map(|table| layout.cards[table].origin.y + layout.cards[table].height)
             .fold(0.0, f32::max);
-        for table in 2..5 {
-            assert!(
-                layout.cards[table].origin.y > layered_bottom,
-                "table {table}"
-            );
+        for (offset, card) in layout.cards[2..5].iter().enumerate() {
+            assert!(card.origin.y > layered_bottom, "table {}", offset + 2);
         }
         assert_eq!(layout.cards[2].origin.x, 0.0);
         assert_ne!(layout.cards[3].origin.x, layout.cards[2].origin.x);

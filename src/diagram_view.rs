@@ -1,6 +1,6 @@
 //! The ER diagram on screen: one `canvas()` that paints what `diagram` laid
 //! out, and the pointer that pans, zooms and drags it. Cards are quads, edges
-//! are tessellated paths and text is shaped by hand, because a thousand cards
+//! are vector paths and text is shaped by hand, because a thousand cards
 //! as divs would be a thousand layouts a frame (design §4.1).
 //!
 //! Nothing here runs without input: no animation, no timer. A frame is drawn
@@ -12,13 +12,12 @@ use std::sync::Arc;
 
 use gpui::{
     AppContext, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
-    DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hitbox,
-    HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder, PathStyle, PathVertex,
-    PinchEvent, Pixels, Render, ScrollWheelEvent, ShapedLine, SharedString,
-    StatefulInteractiveElement, StrokeOptions, Styled, Subscription, TextAlign, TextRun,
-    TransformationMatrix, WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, quad,
-    size,
+    DispatchPhase, Entity, EventEmitter, FillOptions, FillRule, FocusHandle, Focusable, Font,
+    FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder, PathStyle,
+    PinchEvent, Pixels, Render, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, TextAlign, TextRun, TransformationMatrix, WeakEntity, Window, canvas,
+    div, point, prelude::FluentBuilder, px, quad, size,
 };
 
 use gpui_component::{
@@ -33,7 +32,7 @@ use crate::actions::{
 };
 use crate::db::{KeyTarget, SchemaGraph};
 use crate::diagram::geometry::{
-    self, CARD_WIDTH, Detail, Direction, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
+    self, CARD_WIDTH, Detail, Direction, EdgePath, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
     MIN_CARD_WIDTH, Point, Rect, Segment, Stroke, Transform, WORLD_LIMIT,
 };
 use crate::diagram::index::{Placement, Scene};
@@ -53,16 +52,6 @@ const EDGE_WIDTH: f32 = 1.25;
 const HAIRLINE: f32 = 1.0;
 const FADED: f32 = 0.35;
 const FADED_AT: f32 = 0.15;
-/// How far a tessellated edge may stray from its curve, in screen pixels,
-/// which is where edges are built: the anti-aliasing hides half a pixel,
-/// and lyon's default of a tenth costs several times the vertices, built
-/// again every frame the edges are all on screen.
-const TOLERANCE: f32 = 0.4;
-/// How far an edge of a diagram of more than [`CROWDED`] may stray zoomed out
-/// to [`FADED_AT`] and beyond, where it is a faded hairline among thousands
-/// and its curves a few pixels across: see [`tolerance`].
-const FAR_TOLERANCE: f32 = 1.5;
-const CROWDED: usize = 4000;
 const LIT_EDGE_WIDTH: f32 = 1.75;
 /// A card's inner padding, in world units.
 const CARD_PAD: f32 = 10.0;
@@ -511,42 +500,11 @@ enum Part {
     Ring,
 }
 
+#[cfg(test)]
 const PARTS: [Part; 3] = [Part::Ink, Part::Hole, Part::Ring];
 
 /// The order the looks are painted in, so a lit edge is never under another.
 const LOOKS: [EdgeLook; 3] = [EdgeLook::Dimmed, EdgeLook::Plain, EdgeLook::Lit];
-/// The most vertices a path of merged edges holds. A buffer of more is one of
-/// macOS's large allocations, and the allocator keeps those freed in the
-/// footprint until a later one asks for the same size: a frame's buffers of
-/// millions, a little longer or shorter as the view pans, would grow it by
-/// hundreds of megabytes a frame. Buffers of up to a few megabytes are
-/// reused. GPUI copies each path twice on its way to the renderer, and the
-/// copies are cut the same.
-const PATH_VERTICES: usize = 1 << 17;
-
-/// Triangles tessellated at a zoom with no pan, and the box they fill.
-#[derive(Default)]
-struct Mesh {
-    vertices: Vec<PathVertex<Pixels>>,
-    bounds: Bounds<Pixels>,
-}
-
-impl Mesh {
-    fn add(&mut self, path: Path<Pixels>) {
-        if path.vertices.is_empty() {
-            return;
-        }
-        self.bounds = match self.vertices.is_empty() {
-            true => path.bounds,
-            false => self.bounds.union(&path.bounds),
-        };
-        self.vertices.extend(path.vertices);
-    }
-}
-
-/// One edge and its marks, a mesh per [`Part`].
-#[derive(Default)]
-struct EdgeMesh([Mesh; 3]);
 
 pub struct DiagramView {
     focus_handle: FocusHandle,
@@ -568,10 +526,13 @@ pub struct DiagramView {
     /// "+N more" by N, made once each so a frame formats none.
     more_labels: HashMap<usize, SharedString>,
     stamp: Option<Stamp>,
-    /// Edges tessellated at `paths_zoom`, with no pan, by whether they are
-    /// lit: panning offsets a copy, which merging them makes anyway, and only
-    /// a zoom tessellates again.
-    paths: HashMap<(u32, bool), EdgeMesh>,
+    /// Edge geometry computed at `paths_zoom`, with no pan: only a zoom or
+    /// layout change recomputes `EdgePath`s.
+    ///
+    /// ponytail: gpui 0.3 `Path` is opaque and carries no post-build
+    /// translation, so panning re-strokes the visible edges' `PathBuilder`s
+    /// each frame; upgrade to a translated `Path` paint once GPUI exposes one.
+    paths: HashMap<u32, EdgePath>,
     paths_zoom: f32,
     /// Keys only as asked for: the switch shows it at once, while the layout
     /// it asks for may still be on its way.
@@ -716,7 +677,7 @@ impl DiagramView {
     }
 
     /// The tab went behind another, or its profile did: drops the shaped
-    /// lines, the tessellated edges and both scenes' grids, keeping the
+    /// lines, the cached edge paths and both scenes' grids, keeping the
     /// graph, the layouts and where the cards are (design §6.6). The next
     /// paint builds what it draws again, the grid in about 5 ms on a
     /// thousand tables.
@@ -1199,7 +1160,7 @@ impl DiagramView {
                     let edges = ready.scene.move_card(card, origin).to_vec();
                     let moved = ready.scene.layout().card_rect(card, Detail::Columns, 1.0);
                     ready.bounds = ready.bounds.union(&moved);
-                    self.paths.retain(|(edge, _), _| !edges.contains(edge));
+                    self.paths.retain(|edge, _| !edges.contains(edge));
                 }
                 self.gesture = Some(Gesture::Card {
                     card,
@@ -1232,7 +1193,7 @@ impl DiagramView {
                     }
                     if (sized_width, sized_height) != ready.size_of(card) {
                         let edges = ready.resize(card, sized_width, sized_height);
-                        self.paths.retain(|(edge, _), _| !edges.contains(edge));
+                        self.paths.retain(|edge, _| !edges.contains(edge));
                         self.gesture = Some(Gesture::Resize {
                             card,
                             handle,
@@ -1350,7 +1311,7 @@ impl DiagramView {
             height = None;
         }
         let edges = ready.resize(card, width, height);
-        self.paths.retain(|(edge, _), _| !edges.contains(edge));
+        self.paths.retain(|edge, _| !edges.contains(edge));
         self.arranged_now(cx);
         cx.notify();
     }
@@ -1599,7 +1560,7 @@ impl DiagramView {
             // Every card as one draw order, stacked as painted: thousands of
             // blocks packed into the minimap would each look through all the
             // ones before them for an order of their own.
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for index in 0..layout.cards.len() as u32 {
                     let rect = layout.card_rect(index, Detail::Columns, 1.0);
                     let fill = match focus == Some(index) {
@@ -2039,7 +2000,7 @@ impl DiagramView {
     }
 
     /// Whether anything only drawing needs is held: shaped lines,
-    /// tessellated edges, a scene's grid.
+    /// cached edge paths, a scene's grid.
     #[cfg(test)]
     pub fn holds_render_caches(&self) -> bool {
         !self.lines.is_empty()
@@ -2146,10 +2107,10 @@ impl DiagramView {
         )
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-        self.transform = match event.modifiers.secondary() {
+        self.transform = match event.modifiers.secondary(cx) {
             true => self.transform.zoomed_at(
                 self.local(event.position),
                 self.transform.zoom * (dy * WHEEL_ZOOM).exp(),
@@ -2225,27 +2186,26 @@ impl DiagramView {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if !t.is_glass {
                 // The dots never overlap, so they share one draw order.
-                window.paint_layer(bounds, |window| paint_dots(bounds, transform, t, window));
+                window.paint_layer(|window| paint_dots(bounds, transform, t, window));
             }
 
             let canvas_tone: Hsla = t.panel_glass().into();
             let looks: Vec<(u32, EdgeLook)> = (visible.edges.iter())
                 .map(|&edge| (edge, edge_look(layout, focus, hover, edge)))
                 .collect();
-            for &(edge, look) in &looks {
-                let lit = look == EdgeLook::Lit;
+            for &(edge, _) in &looks {
                 paths
-                    .entry((edge, lit))
-                    .or_insert_with(|| edge_mesh(layout, edge, detail, zoom, lit));
+                    .entry(edge)
+                    .or_insert_with(|| layout.edge_path(edge, detail, zoom));
             }
-            let meshes: Vec<(EdgeLook, &EdgeMesh)> = (looks.iter())
-                .map(|&(edge, look)| (look, &paths[&(edge, look == EdgeLook::Lit)]))
+            let shapes: Vec<(EdgeLook, &EdgePath)> = (looks.iter())
+                .map(|&(edge, look)| (look, &paths[&edge]))
                 .collect();
             let pan = point(
                 origin.x + px(transform.pan.x),
                 origin.y + px(transform.pan.y),
             );
-            for (look, part, path) in merged_edges(&meshes, pan) {
+            for (look, part, path) in merged_edges(&shapes, zoom, pan) {
                 let fill = match part {
                     Part::Hole => canvas_tone,
                     Part::Ink | Part::Ring => edge_colour(t, look, zoom),
@@ -2273,8 +2233,8 @@ impl DiagramView {
                 // scene's bounds for each quad and glyph. Its parts are drawn in
                 // kind order at that order (shadow, quads, then text and icons)
                 // and quads in the order painted, which is how they stack.
-                window.paint_layer(card_bounds, |window| {
-                    if !t.is_glass && detail != Detail::Names {
+                window.paint_layer(|window| {
+                    if detail != Detail::Names {
                         window.paint_drop_shadows(
                             card_bounds,
                             radius.into(),
@@ -2574,7 +2534,7 @@ fn listen(view: &gpui::Entity<DiagramView>, hitbox: &Hitbox, window: &mut Window
     });
     window.on_mouse_event({
         let (view, hitbox) = (view.clone(), hitbox.clone());
-        move |event: &ScrollWheelEvent, phase, window, cx| {
+        move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 cx.stop_propagation();
                 view.update(cx, |view, cx| view.scroll(event, window, cx));
@@ -2632,10 +2592,9 @@ impl Render for DiagramView {
                 .size_full()
                 .overflow_hidden()
                 .bg(t.panel_glass())
-                // ponytail: gpui-pre 0.3.9 clips canvas paint to a rectangle,
+                // ponytail: gpui 0.3.0 clips canvas paint to a rectangle,
                 // so a card panned into a window corner can paint over the arc.
-                // Rounded content masks (or `set_client_corner_radii` on a
-                // newer gpui-pre) would let the canvas clip itself.
+                // Rounded content masks would let the canvas clip itself.
                 .rounded_bl(self.window_corners.bottom_left)
                 .rounded_br(self.window_corners.bottom_right);
         let note = |text: SharedString, colour: Hsla| {
@@ -3023,19 +2982,6 @@ fn faded(zoom: f32) -> f32 {
     ((geometry::NAMES_BELOW - zoom) / (geometry::NAMES_BELOW - FADED_AT)).clamp(0.0, 1.0)
 }
 
-/// How far a tessellated edge of a diagram of `edges` may stray from its
-/// curve at a zoom, in screen pixels. Zoomed out over a diagram of more than
-/// [`CROWDED`], the flattening eases from [`TOLERANCE`] to [`FAR_TOLERANCE`]
-/// as the edges fade: at the finer one, a fitted 6,000-table schema took more
-/// vertices than GPUI's 256 MB of instance data holds on a 5K display, and
-/// nothing was drawn. A smaller diagram is drawn as it always was.
-fn tolerance(zoom: f32, edges: usize) -> f32 {
-    match edges > CROWDED {
-        true => TOLERANCE + (FAR_TOLERANCE - TOLERANCE) * faded(zoom),
-        false => TOLERANCE,
-    }
-}
-
 /// An edge's colour under the focus and hover at a zoom. A lit edge keeps
 /// its full strength however far out: it is the one the user asked to see.
 fn edge_colour(t: Theme, look: EdgeLook, zoom: f32) -> Hsla {
@@ -3047,142 +2993,82 @@ fn edge_colour(t: Theme, look: EdgeLook, zoom: f32) -> Hsla {
     }
 }
 
-/// An edge and its marks tessellated at `zoom` with no pan.
-fn edge_mesh(layout: &Layout, edge: u32, detail: Detail, zoom: f32, lit: bool) -> EdgeMesh {
-    let shape = layout.edge_path(edge, detail, zoom);
-    let width = px(match lit {
-        true => LIT_EDGE_WIDTH,
-        false => resting_edge(zoom).1,
-    });
-    let tolerance = tolerance(zoom, layout.edges.len());
-    let stroke = || stroke(width, tolerance);
-    let mut mesh = EdgeMesh::default();
-    let [ink, holes, rings] = &mut mesh.0;
-    let mut line = stroke();
-    for segment in &shape.segments {
-        match *segment {
-            Segment::Move(to) => line.move_to(screen_point(to, zoom)),
-            Segment::Line(to) => line.line_to(screen_point(to, zoom)),
-            Segment::Cubic {
-                control_a,
-                control_b,
-                to,
-            } => line.cubic_bezier_to(
-                screen_point(to, zoom),
-                screen_point(control_a, zoom),
-                screen_point(control_b, zoom),
-            ),
-        }
-    }
-    if let Ok(path) = line.build() {
-        ink.add(path);
-    }
-    let mut strokes = stroke();
-    let mut circles = Vec::new();
-    for mark in &shape.marks {
-        match *mark {
-            Stroke::Line(a, b) => {
-                strokes.move_to(screen_point(a, zoom));
-                strokes.line_to(screen_point(b, zoom));
-            }
-            Stroke::Circle { centre, radius } => circles.push(
-                (0..CIRCLE_STEPS)
-                    .map(|step| {
-                        let angle = step as f32 / CIRCLE_STEPS as f32 * std::f32::consts::TAU;
-                        screen_point(
-                            Point::new(
-                                centre.x + radius * angle.cos(),
-                                centre.y + radius * angle.sin(),
-                            ),
-                            zoom,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-        }
-    }
-    if let Ok(path) = strokes.build() {
-        ink.add(path);
-    }
-    for ring in circles {
-        let mut hole = PathBuilder::fill();
-        hole.add_polygon(&ring, true);
-        if let Ok(path) = hole.build() {
-            holes.add(path);
-        }
-        let mut outline = stroke();
-        outline.add_polygon(&ring, true);
-        if let Ok(path) = outline.build() {
-            rings.add(path);
-        }
-    }
-    mesh
-}
-
 /// The visible edges as the few paths they are painted in, offset `by` the
-/// pan: per look, in [`LOOKS`] order, its ink, its holes and its rings. A path
-/// a part rather than one an edge, because each path is a primitive the scene
-/// files and the renderer copies, and a far zoom shows thousands of edges. A
-/// part is cut into paths of at most [`PATH_VERTICES`] vertices, each filed in
-/// the scene on its own, so overlapping ones are drawn in turn: GPUI takes
-/// paths sharing a draw order to have disjoint bounds.
+/// pan: per look, in [`LOOKS`] order, its ink, its holes and its rings.
 fn merged_edges(
-    edges: &[(EdgeLook, &EdgeMesh)],
+    edges: &[(EdgeLook, &EdgePath)],
+    zoom: f32,
     by: gpui::Point<Pixels>,
-) -> Vec<(EdgeLook, Part, Path<Pixels>)> {
+) -> Vec<(EdgeLook, Part, Path)> {
+    let at = |p: Point| screen_point(p, zoom) + by;
     let mut merged = Vec::new();
     for look in LOOKS {
-        for (index, part) in PARTS.into_iter().enumerate() {
-            let meshes: Vec<&Mesh> = (edges.iter())
-                .filter(|(of, _)| *of == look)
-                .map(|(_, mesh)| &mesh.0[index])
-                .filter(|mesh| !mesh.vertices.is_empty())
-                .collect();
-            let mut rest = meshes.as_slice();
-            while !rest.is_empty() {
-                let mut count = 0;
-                let taken = (rest.iter())
-                    .take_while(|mesh| {
-                        count += mesh.vertices.len();
-                        count <= PATH_VERTICES
-                    })
-                    .count()
-                    .max(1);
-                let (chunk, after) = rest.split_at(taken);
-                rest = after;
-                merged.push((look, part, merged_path(chunk, by)));
+        let width = px(match look == EdgeLook::Lit {
+            true => LIT_EDGE_WIDTH,
+            false => resting_edge(zoom).1,
+        });
+        let mut ink = PathBuilder::stroke(width);
+        let mut holes = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+            fill_rule: FillRule::NonZero,
+        }));
+        let mut rings = PathBuilder::stroke(width);
+        let mut has_ink = false;
+        let mut has_circles = false;
+
+        for (of, shape) in edges {
+            if *of != look {
+                continue;
+            }
+            for segment in &shape.segments {
+                has_ink = true;
+                match *segment {
+                    Segment::Move(to) => ink.move_to(at(to)),
+                    Segment::Line(to) => ink.line_to(at(to)),
+                    Segment::Cubic {
+                        control_a,
+                        control_b,
+                        to,
+                    } => ink.cubic_bezier_to(at(to), at(control_a), at(control_b)),
+                }
+            }
+            for mark in &shape.marks {
+                match *mark {
+                    Stroke::Line(a, b) => {
+                        has_ink = true;
+                        ink.move_to(at(a));
+                        ink.line_to(at(b));
+                    }
+                    Stroke::Circle { centre, radius } => {
+                        has_circles = true;
+                        let ring: [gpui::Point<Pixels>; CIRCLE_STEPS] =
+                            std::array::from_fn(|step| {
+                                let angle =
+                                    step as f32 / CIRCLE_STEPS as f32 * std::f32::consts::TAU;
+                                at(Point::new(
+                                    centre.x + radius * angle.cos(),
+                                    centre.y + radius * angle.sin(),
+                                ))
+                            });
+                        holes.add_polygon(&ring, true);
+                        rings.add_polygon(&ring, true);
+                    }
+                }
+            }
+        }
+
+        if has_ink && let Ok(path) = ink.build() {
+            merged.push((look, Part::Ink, path));
+        }
+        if has_circles {
+            if let Ok(path) = holes.build() {
+                merged.push((look, Part::Hole, path));
+            }
+            if let Ok(path) = rings.build() {
+                merged.push((look, Part::Ring, path));
             }
         }
     }
     merged
-}
-
-/// `meshes` as one path, offset `by` the pan, its vertices allocated once at
-/// their size.
-fn merged_path(meshes: &[&Mesh], by: gpui::Point<Pixels>) -> Path<Pixels> {
-    let mut path = Path::new(point(px(0.0), px(0.0)));
-    path.vertices = Vec::with_capacity(meshes.iter().map(|mesh| mesh.vertices.len()).sum());
-    path.bounds = meshes[0].bounds;
-    for mesh in meshes {
-        path.vertices
-            .extend(mesh.vertices.iter().map(|vertex| PathVertex {
-                xy_position: vertex.xy_position + by,
-                st_position: vertex.st_position,
-                content_mask: vertex.content_mask,
-            }));
-        path.bounds = path.bounds.union(&mesh.bounds);
-    }
-    path.bounds.origin += by;
-    path
-}
-
-/// A stroke `width` wide, flattened to `tolerance` pixels.
-fn stroke(width: Pixels, tolerance: f32) -> PathBuilder {
-    PathBuilder::stroke(width).with_style(PathStyle::Stroke(
-        StrokeOptions::default()
-            .with_line_width(f32::from(width))
-            .with_tolerance(tolerance),
-    ))
 }
 
 /// The faint dot grid behind an opaque theme's cards, in world space so it
@@ -3360,29 +3246,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_edge_is_flattened_to_a_fraction_of_a_pixel_and_no_finer() {
-        let vertices = |mut builder: PathBuilder| {
-            builder.move_to(point(px(0.0), px(0.0)));
-            builder.cubic_bezier_to(
-                point(px(300.0), px(200.0)),
-                point(px(150.0), px(0.0)),
-                point(px(150.0), px(200.0)),
-            );
-            builder.build().unwrap().vertices.len()
-        };
-        let width = px(EDGE_WIDTH);
-        let ours = vertices(stroke(width, TOLERANCE));
-        let lyons = vertices(PathBuilder::stroke(width));
-        assert!(
-            5 * ours <= 3 * lyons,
-            "{ours} vertices against lyon's {lyons}"
-        );
-    }
-
     /// A wide schema's edges at the farthest zoom, the many at rest and a
     /// few lit, half of them from a nullable key and so marked with a circle.
-    fn far_edges() -> (Vec<EdgeMesh>, Vec<EdgeLook>) {
+    fn far_edges() -> (Vec<EdgePath>, Vec<EdgeLook>) {
         let keys: Vec<(u32, u32)> = (1..3000).flat_map(|t| [(t, t / 4), (t, t / 2)]).collect();
         let mut graph = crate::diagram::tests::graph(3000, &keys);
         for table in graph.tables.iter_mut().step_by(2) {
@@ -3395,40 +3261,26 @@ mod tests {
         let detail = layout.detail(zoom);
         (0..layout.edges.len() as u32)
             .map(|edge| {
-                let lit = edge % 100 == 0;
-                let look = match lit {
+                let look = match edge % 100 == 0 {
                     true => EdgeLook::Lit,
                     false => EdgeLook::Plain,
                 };
-                (edge_mesh(&layout, edge, detail, zoom, lit), look)
+                (layout.edge_path(edge, detail, zoom), look)
             })
             .unzip()
     }
 
     #[test]
     fn edges_are_painted_as_a_few_paths_a_look_and_part_in_order() {
-        let (meshes, looks) = far_edges();
-        let edges: Vec<(EdgeLook, &EdgeMesh)> = looks.iter().copied().zip(&meshes).collect();
-        let merged = merged_edges(&edges, point(px(0.0), px(0.0)));
-        let vertices: usize = (meshes.iter().flat_map(|mesh| &mesh.0))
-            .map(|mesh| mesh.vertices.len())
-            .sum();
-        assert_eq!(
-            merged
-                .iter()
-                .map(|(.., path)| path.vertices.len())
-                .sum::<usize>(),
-            vertices
-        );
+        let (shapes, looks) = far_edges();
+        let edges: Vec<(EdgeLook, &EdgePath)> = looks.iter().copied().zip(&shapes).collect();
+        let merged = merged_edges(&edges, geometry::MIN_ZOOM, point(px(0.0), px(0.0)));
+        assert!(!merged.is_empty());
         assert!(
-            merged.len() <= 2 * PARTS.len() + vertices / PATH_VERTICES,
+            merged.len() <= 2 * PARTS.len(),
             "{} paths for {} edges",
             merged.len(),
             edges.len()
-        );
-        assert!(
-            (merged.iter()).all(|(.., path)| path.vertices.len() <= PATH_VERTICES),
-            "a path holds no more than a buffer that is reused"
         );
         let rank = |look: EdgeLook, part: Part| {
             (
@@ -3440,26 +3292,6 @@ mod tests {
             (merged.windows(2))
                 .all(|pair| rank(pair[0].0, pair[0].1) <= rank(pair[1].0, pair[1].1)),
             "every lit edge over those at rest, and every hole over the ink"
-        );
-    }
-
-    /// A small diagram is flattened as finely at every zoom; a crowded one
-    /// zoomed out coarser, to stay well inside the 256 MB of instance data
-    /// GPUI's renderers take a frame, of which a path vertex is 104 bytes.
-    #[test]
-    fn a_crowded_diagram_zoomed_out_takes_a_fraction_of_a_frames_vertices() {
-        assert_eq!(tolerance(geometry::MIN_ZOOM, CROWDED), TOLERANCE);
-        assert_eq!(tolerance(geometry::NAMES_BELOW, CROWDED + 1), TOLERANCE);
-        assert_eq!(tolerance(geometry::MIN_ZOOM, CROWDED + 1), FAR_TOLERANCE);
-        let (meshes, _) = far_edges();
-        assert!(meshes.len() > CROWDED);
-        let vertices: usize = (meshes.iter().flat_map(|mesh| &mesh.0))
-            .map(|mesh| mesh.vertices.len())
-            .sum();
-        assert!(
-            vertices * 104 < 256 << 20,
-            "{vertices} vertices for {} edges",
-            meshes.len()
         );
     }
 
